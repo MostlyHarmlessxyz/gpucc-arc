@@ -45,11 +45,34 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         throw std::invalid_argument("empty declaration batch");
     std::vector<TuDesc> desc(n);
     gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+    std::vector<int8_t> pch_ids;
+    if (pch && ids) {
+        pch_ids.resize(n);
+        gpu::memcpy(pch_ids.data(), ids, n);
+    }
+    auto pch_tokens_for = [&](size_t i) -> size_t {
+        if (!pch || pch_ids.empty()) return 0;
+        const int id = pch_ids[i];
+        if (id < 0) return 0;
+        if (uint32_t(id) < pch->pch_tok_counts.size()) return pch->pch_tok_counts[id];
+        if (uint32_t(id) < pch->num_pchs) return pch->pch_ts.total_tokens;
+        return 0;
+    };
+    std::vector<uint32_t> tu_data_cap(n);
+    std::vector<size_t> tu_data_off(n);
+    size_t total_data_bytes = 0;
     size_t tokens = 0;
-    for (const auto& td : desc) {
+    for (size_t i = 0; i < n; ++i) {
+        const auto& td = desc[i];
         if (!td.tok_count || size_t(td.tok_start) + td.tok_count > ts.total_tokens)
             throw std::runtime_error("invalid TU token range");
         tokens = std::max(tokens, size_t(td.tok_count));
+        const size_t tu_tokens = checked_add(size_t(td.tok_count), pch_tokens_for(i));
+        const uint32_t cap = checked_offset(
+            align_up(std::max<size_t>(256 * 1024, checked_mul(tu_tokens, 16)), 256), 0x3fffffffu);
+        tu_data_cap[i] = cap;
+        tu_data_off[i] = total_data_bytes;
+        total_data_bytes = checked_add(total_data_bytes, cap);
     }
     if (pch) tokens = checked_add(tokens, pch->pch_ts.total_tokens);
     // Keep small requests cheap. Large declaration environments and data
@@ -58,9 +81,9 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     sym_cap = std::max(capacity, pch ? pch->max_pch_syms : 0u);
     job_cap = std::max(4096u, capacity / 4);
     if (pch) job_cap = std::max(job_cap, pch->pch_max_jobs);
-    const uint32_t bytes = checked_offset(align_up(std::max<size_t>(256 * 1024, tokens * 16), 256),
-                                          0x3fffffffu);
-    const uint32_t name_bytes = std::max(65536u, bytes / 4);
+    const uint32_t max_bytes = checked_offset(align_up(std::max<size_t>(256 * 1024, tokens * 16), 256),
+                                              0x3fffffffu);
+    const uint32_t name_bytes = std::max(65536u, max_bytes / 4);
     const uint32_t field_cap = checked_offset(size_t(capacity)*2);
     const size_t total = checked_mul(n, capacity);
     auto env = envs.ensure(n);
@@ -69,8 +92,8 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     fields.ensure(total * 2);
     params.ensure(total * 2);
     symbols.ensure(checked_mul(n, sym_cap));
-    rodata.ensure(checked_mul(n, bytes));
-    data.ensure(checked_mul(n, bytes));
+    rodata.ensure(total_data_bytes);
+    data.ensure(total_data_bytes);
     data_relocs.ensure(total);
     names.ensure(checked_mul(n, name_bytes));
     assembly.ensure(checked_mul(n, name_bytes));
@@ -92,8 +115,8 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         e.syms = symbols.data() + i * sym_cap; e.max_syms = sym_cap;
         e.sym_hash = table + i * TU_SYM_HASH_CAP * 2;
         e.tag_hash = e.sym_hash + TU_SYM_HASH_CAP;
-        e.rodata = rodata.data() + i * bytes; e.rodata_cap = bytes;
-        e.data = data.data() + i * bytes; e.data_cap = bytes;
+        e.rodata = rodata.data() + tu_data_off[i]; e.rodata_cap = tu_data_cap[i];
+        e.data = data.data() + tu_data_off[i]; e.data_cap = tu_data_cap[i];
         e.data_relocs = data_relocs.data() + i * capacity; e.max_data_relocs = capacity;
         e.synth_names = names.data() + i * name_bytes; e.synth_cap = name_bytes;
         e.asm_text = assembly.data() + i * name_bytes; e.asm_text_cap = name_bytes;
@@ -104,10 +127,14 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     }
     const uint32_t stride = job_cap;
     auto initialize = [&] {
+        if (std::getenv("GPUCC_TRACE"))
+            std::fprintf(stderr, "[TRACE-D0] init tus=%u pch=%d data_bytes=%zu zero_tables=%d\n",
+                         n, pch != nullptr, total_data_bytes, !pch);
         queue().fill(cnt, 0u, size_t(n) + 1);
-        queue().fill(table, -1, size_t(n) * TU_SYM_HASH_CAP * 2);
-        queue().memset(data.data(), 0, size_t(n) * bytes);
-        queue().memset(rodata.data(), 0, size_t(n) * bytes);
+        if (!pch) {
+            queue().fill(table, -1, size_t(n) * TU_SYM_HASH_CAP * 2);
+            queue().memset(data.data(), 0, total_data_bytes);
+        }
         gpu::memcpy(env, host.data(), checked_bytes<TuEnv>(n));
         if (pch) clone_pch(*pch, ids, env, list, cnt, n, stride);
     };
@@ -285,6 +312,9 @@ void gpu_build_multi_pch(const GpuVfs& vfs, const std::vector<int32_t>& fids, ui
         tables->declare(pch.pch_ts, tus, n, flags);
         gpu::tag_pch(tables->envs.data(), tables->raw.data(), tables->counts.data(), n, tables->job_cap);
         ms += timer.finish();
+        gpu::memcpy(desc.data(), tus, gpu::checked_bytes<TuDesc>(n));
+        pch.pch_tok_counts.resize(n);
+        for (uint32_t i = 0; i < n; ++i) pch.pch_tok_counts[i] = desc[i].tok_count;
         pch.pch_max_jobs = tables->job_cap;
         pch.max_pch_syms = tables->sym_cap;
         pch.d_pch_envs = tables->envs.data();

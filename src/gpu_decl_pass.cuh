@@ -5096,7 +5096,12 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                         } else if (vsec == SEC_DATA) {
                             env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
                         } else if (vsec == SEC_RODATA) {
-                            env.syms[sid].val = (int64_t)tu_alloc_rodata(env, sz, al);
+                            uint32_t roff = tu_alloc_rodata(env, sz, al);
+                            if (roff != UINT32_MAX && env.rodata) {
+                                for (uint32_t z = 0; z < sz && roff + z < env.rodata_cap; ++z)
+                                    env.rodata[roff + z] = 0;
+                            }
+                            env.syms[sid].val = (int64_t)roff;
                         } else {
                             env.syms[sid].val = (int64_t)tu_alloc_bss(env, sz, al);
                         }

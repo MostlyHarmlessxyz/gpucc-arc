@@ -6027,7 +6027,14 @@ struct FuncCompilerT {
                         sr.section = ssec;
                         if (ssec >= SEC_FIRST_CUSTOM) sr.val = 0LL;
                         else if (ssec == SEC_DATA) sr.val = (int64_t)tu_alloc_data(*env, sz, al);
-                        else if (ssec == SEC_RODATA) sr.val = (int64_t)tu_alloc_rodata(*env, sz, al);
+                        else if (ssec == SEC_RODATA) {
+                            uint32_t roff = tu_alloc_rodata(*env, sz, al);
+                            if (roff != UINT32_MAX && env->rodata) {
+                                for (uint32_t z = 0; z < sz && roff + z < env->rodata_cap; ++z)
+                                    env->rodata[roff + z] = 0;
+                            }
+                            sr.val = (int64_t)roff;
+                        }
                         else sr.val = (int64_t)tu_alloc_bss(*env, sz, al);
                         if (!has_slot((uint32_t)sr.val, UINT32_MAX)) return;
                         uint32_t sym_idx = gpu::atomic_add(&env->num_syms, 1u);

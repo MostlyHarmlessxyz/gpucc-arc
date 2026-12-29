@@ -146,7 +146,7 @@ $(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend$(IMAGE).o $(OBJDIR
 test-decl: $(OBJDIR)/test_decl
 	$<
 
-$(OBJDIR)/test_codegen: $(OBJDIR)/test_codegen.o $(CODEGEN) $(XE_DECL) $(XE_PARSE)
+$(OBJDIR)/test_codegen: $(OBJDIR)/test_codegen.o $(CODEGEN) $(OBJDIR)/sycl_elf$(IMAGE).o $(XE_DECL) $(XE_PARSE)
 	$(GPU_CXX) $(GPU_LINK) $^ $(XE_LIBS) -o $@
 
 $(OBJDIR)/test_elf: $(OBJDIR)/test_elf.o $(OBJDIR)/sycl_elf$(IMAGE).o

@@ -784,7 +784,8 @@ GPUCC_INLINE int32_t tu_add_sym(
 }
 
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
-GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
+GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded,
+                                       uint32_t* prev_out = nullptr, uint32_t* end_out = nullptr) {
     if (align == 0) align = 1u;
 #ifdef GPUCC_SYCL
     // TU pools use at most 31 offset bits. Reserve UINT32_MAX for a failed
@@ -804,9 +805,16 @@ GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_
         } else if (!gpu::device_atomic(*size_ptr).compare_exchange_strong(used, next)) {
             continue;
         }
-        return fits ? uint32_t(off) : UINT32_MAX;
+        if (fits) {
+            if (prev_out) *prev_out = used;
+            if (end_out) *end_out = uint32_t(end);
+            return uint32_t(off);
+        }
+        return UINT32_MAX;
     }
 #else
+    (void)prev_out;
+    (void)end_out;
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
     if (single_threaded) {
@@ -832,7 +840,17 @@ GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_
 }
 
 GPUCC_INLINE uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+#ifdef GPUCC_SYCL
+    uint32_t prev = 0, end = 0;
+    uint32_t off = tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.serial(), &prev, &end);
+    if (off != UINT32_MAX && env.rodata) {
+        for (uint32_t i = prev; i < off; ++i) env.rodata[i] = 0;
+        for (uint32_t i = off + bytes; i < end; ++i) env.rodata[i] = 0;
+    }
+    return off;
+#else
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.serial());
+#endif
 }
 
 GPUCC_INLINE uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {

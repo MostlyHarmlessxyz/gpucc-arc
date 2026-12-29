@@ -1,4 +1,5 @@
 #include "sycl_program.hpp"
+#include "gpu_elf.cuh"
 #include "host_vfs.hpp"
 #include <sys/mman.h>
 #include <stdexcept>
@@ -66,6 +67,93 @@ void check_tiles(gpu::d::Batch& batch, gpu::d::Program& program, gpu::d::Machine
         throw std::runtime_error("tile branches or relocation offsets differ from serial encoding");
 }
 
+void check_rodata_zero_init() {
+    char path[] = "/tmp/gpucc-rodata-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) throw std::runtime_error("creating temporary rodata C source");
+    close(fd);
+    std::ofstream src(path);
+    src << R"(
+const char *g_s1 = "abc";
+int g_ro_i __attribute__((section(".rodata")));
+const char *g_s2 = "x";
+char g_ro_a __attribute__((section(".rodata"))) __attribute__((aligned(16)));
+long long g_ro_q __attribute__((section(".rodata")));
+
+int probe(void) {
+    const char *l_s1 = "defgh";
+    static int l_ro_i __attribute__((section(".rodata")));
+    const char *l_s2 = "y";
+    static char l_ro_a __attribute__((section(".rodata"))) __attribute__((aligned(16)));
+    static long long l_ro_q __attribute__((section(".rodata")));
+    return (int)(g_s1[0] + g_s2[0] + l_s1[0] + l_s2[0] + g_ro_i + g_ro_a + g_ro_q + l_ro_i + l_ro_a + l_ro_q);
+}
+)";
+    src.close();
+    if (!src) throw std::runtime_error("writing rodata C source");
+    HostVfsBuilder builder;
+    GpuVfs vfs{};
+    auto ids = builder.build_and_upload({path}, {}, "include", {}, vfs, {}, true);
+    unlink(path);
+    TuDesc desc{};
+    desc.vfs_file_id = ids.at(0);
+    gpu::DeviceBuffer<TuDesc> storage;
+    auto tus = storage.ensure(1);
+    gpu::memcpy(tus, &desc, sizeof(desc));
+    CompileProfile prof{};
+    TokenStreamSoA ts{};
+    gpu_run_frontend(vfs, tus, 1, ts, prof);
+    gpu::d::Batch batch;
+    batch.rodata.ensure(256 * 1024);
+    gpu::memset(batch.rodata.data(), 0xa5, 256 * 1024);
+    batch.declare(ts, tus, 1, CF_NONE);
+    auto n = batch.select(ts, tus, 1);
+    if (n != 1) throw std::runtime_error("expected 1 live function in rodata test");
+    gpu::d::Program program;
+    program.parse(batch, ts, {}, 1, n);
+    gpu::d::MachineCode code;
+    code.lower(batch, program, 1, n, prof);
+    CompiledObjResult out;
+    gpu::d::emit(batch, ts, {}, tus, 1, n, code.text.data(), code.relocs.data(), out, prof);
+    if (out.tu_size.size() != 1 || out.tu_size[0] < sizeof(Elf64_Ehdr_Dev))
+        throw std::runtime_error("missing ELF output in rodata test");
+    const uint8_t* elf = out.elf_buf.data();
+    const auto* eh = reinterpret_cast<const Elf64_Ehdr_Dev*>(elf);
+    const auto* sh = reinterpret_cast<const Elf64_Shdr_Dev*>(elf + eh->e_shoff);
+    const char* shstrtab = reinterpret_cast<const char*>(elf + sh[eh->e_shstrndx].sh_offset);
+    const Elf64_Shdr_Dev* ro_sh = nullptr;
+    for (uint16_t i = 0; i < eh->e_shnum; ++i) {
+        if (std::strcmp(shstrtab + sh[i].sh_name, ".rodata") == 0) {
+            ro_sh = &sh[i];
+            break;
+        }
+    }
+    if (!ro_sh || !ro_sh->sh_size || ro_sh->sh_offset + ro_sh->sh_size > out.tu_size[0])
+        throw std::runtime_error("missing or empty .rodata section in emitted ELF");
+    const uint8_t* ro = elf + ro_sh->sh_offset;
+    const size_t ro_size = ro_sh->sh_size;
+    std::vector<bool> is_string(ro_size, false);
+    for (const std::string& lit : {"abc", "x", "defgh", "y"}) {
+        bool found = false;
+        for (size_t i = 0; i + lit.size() + 1 <= ro_size; ++i) {
+            if (std::memcmp(ro + i, lit.data(), lit.size() + 1) == 0) {
+                for (size_t j = 0; j < lit.size() + 1; ++j) is_string[i + j] = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) throw std::runtime_error("missing string literal '" + lit + "' in ELF .rodata");
+    }
+    for (size_t i = 0; i < ro_size; ++i) {
+        if (!is_string[i] && ro[i] != 0)
+            throw std::runtime_error("non-zero padding or uninitialized byte in ELF .rodata at offset " +
+                                     std::to_string(i));
+    }
+    gpu_release_stream(ts);
+    gpu_frontend_release_cache();
+    HostVfsBuilder::free_gpu(vfs);
+}
+
 } // namespace
 
 int main() try {
@@ -126,6 +214,7 @@ int main() try {
     gpu_release_stream(ts);
     gpu_frontend_release_cache();
     HostVfsBuilder::free_gpu(vfs);
+    check_rodata_zero_init();
     puts("Native A750 IR, branches and switch code generation passed");
     return 0;
 } catch (const std::exception& e) {

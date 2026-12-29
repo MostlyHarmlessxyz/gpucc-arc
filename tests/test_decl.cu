@@ -695,6 +695,146 @@ void test_pch() {
     }
 }
 
+void test_packed_buffers() {
+    Project p;
+    std::string large;
+    large.reserve(10000 * 24);
+    for (unsigned i = 0; i < 6000; ++i)
+        large += "int v" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+    std::vector<std::string> paths;
+    paths.push_back(p.write("large.c", large));
+    for (unsigned i = 0; i < 7; ++i)
+        paths.push_back(p.write("small" + std::to_string(i) + ".c",
+                                "int s" + std::to_string(i) + "(void) { return " + std::to_string(i) + "; }\n"));
+    p.declare(paths);
+
+    const auto desc = read_device(p.tus.data(), paths.size());
+    size_t expected_sum = 0;
+    uint32_t max_cap = 0;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const uint32_t cap = gpu::checked_offset(
+            gpu::align_up(std::max<size_t>(256 * 1024, size_t(desc[i].tok_count) * 16), 256), 0x3fffffffu);
+        check(p.envs[i].rodata == p.batch.rodata.data() + expected_sum && p.envs[i].rodata_cap == cap,
+              "packed rodata slice mismatch for TU " + std::to_string(i));
+        check(p.envs[i].data == p.batch.data.data() + expected_sum && p.envs[i].data_cap == cap,
+              "packed data slice mismatch for TU " + std::to_string(i));
+        expected_sum += cap;
+        max_cap = std::max(max_cap, cap);
+    }
+    check(max_cap > 256 * 1024 && p.envs[1].data_cap == 256 * 1024,
+          "mixed-size wave must exercise both above-floor and floor capacities");
+    check(expected_sum < paths.size() * size_t(max_cap),
+          "packed allocation must be strictly smaller than n * max_cap");
+    check(p.batch.rodata.capacity() == expected_sum && p.batch.data.capacity() == expected_sum,
+          "Batch::declare must allocate sum(per_tu_bytes) for rodata and data");
+}
+
+void test_pch_packed_and_poisoned() {
+    Project p;
+    p.write("small_hdr.h",
+            "#ifndef SMALL_HDR\n#define SMALL_HDR\n"
+            "/*" + std::string(102400, 's') + "*/\n"
+            "static int small_seed = 11;\n#endif\n");
+    std::string big_hdr = "#ifndef BIG_HDR\n#define BIG_HDR\n";
+    big_hdr.reserve(5000 * 28 + 128);
+    for (unsigned i = 0; i < 4500; ++i)
+        big_hdr += "extern int h" + std::to_string(i) + "(void);\n";
+    big_hdr += "static int big_seed = 29;\n#endif\n";
+    p.write("big_hdr.h", big_hdr);
+
+    std::vector<std::string> paths;
+    for (uint32_t t = 0; t < 8; ++t) {
+        const std::string hdr = (t % 2) ? "big_hdr.h" : "small_hdr.h";
+        const std::string var = (t % 2) ? "big_seed" : "small_seed";
+        paths.push_back(p.write("tu" + std::to_string(t) + ".c",
+                                "#include \"" + hdr + "\"\n"
+                                "int f" + std::to_string(t) + "(void) { return " + var + "; }\n"));
+    }
+    p.declare(paths, true);
+    check(p.pch.pch_tok_counts.size() == 2, "missing per-PCH token counts");
+    const auto h_ids = read_device(p.ids.data(), paths.size());
+    const auto desc = read_device(p.tus.data(), paths.size());
+    size_t expected_sum = 0;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const int id = h_ids[i];
+        check(id == 0 || id == 1, "unexpected PCH id");
+        const size_t tu_tokens = size_t(desc[i].tok_count) + p.pch.pch_tok_counts[id];
+        const uint32_t cap = gpu::checked_offset(
+            gpu::align_up(std::max<size_t>(256 * 1024, tu_tokens * 16), 256), 0x3fffffffu);
+        check(p.envs[i].rodata == p.batch.rodata.data() + expected_sum && p.envs[i].rodata_cap == cap,
+              "packed PCH rodata slice mismatch for TU " + std::to_string(i));
+        check(p.envs[i].data == p.batch.data.data() + expected_sum && p.envs[i].data_cap == cap,
+              "packed PCH data slice mismatch for TU " + std::to_string(i));
+        expected_sum += cap;
+    }
+    check(p.envs[0].data_cap != p.envs[1].data_cap,
+          "TUs with different PCH sizes should receive different capacities");
+    check(p.batch.rodata.capacity() == expected_sum && p.batch.data.capacity() == expected_sum,
+          "multi-PCH Batch::declare must allocate sum(per_tu_bytes)");
+
+    // Poison hashes, data, and rodata and re-declare with TU 0 having id = -1
+    // to verify clone_pch initializes all TUs (including id < 0) without Batch::declare memsets.
+    std::vector<int8_t> mixed_ids = h_ids;
+    mixed_ids[0] = -1;
+    gpu::memcpy(p.ids.data(), mixed_ids.data(), mixed_ids.size());
+    gpu::memset(p.batch.hashes.data(), 0x5a,
+                gpu::checked_bytes<int32_t>(p.batch.hashes.capacity()));
+    gpu::memset(p.batch.data.data(), 0xa5, p.batch.data.capacity());
+    gpu::memset(p.batch.rodata.data(), 0xa5, p.batch.rodata.capacity());
+    p.batch.declare(p.ts, p.tus.data(), paths.size(), CF_NONE, &p.pch, p.ids.data());
+    p.envs = read_device(p.batch.envs.data(), paths.size());
+    const uint32_t no_pch_cap = gpu::checked_offset(
+        gpu::align_up(std::max<size_t>(256 * 1024, size_t(desc[0].tok_count) * 16), 256), 0x3fffffffu);
+    check(p.envs[0].data_cap == no_pch_cap && p.envs[0].rodata_cap == no_pch_cap,
+          "id < 0 TU must not include PCH tokens in capacity");
+    const auto zero_data = read_device(p.envs[0].data, p.envs[0].data_cap);
+    for (uint8_t byte : zero_data) check(byte == 0, "clone_pch failed to zero data for id < 0 TU");
+    Symbols s0(p, 0);
+    check(s0.find("f0", SYM_FUNC).is_defined, "missing f0 symbol after id < 0 clone_pch reset");
+}
+
+void test_rodata_zero_init() {
+    Project p;
+    const auto source = p.write("rodata_zero.c", R"(
+const char *s1 = "abc";
+int g_ro_i __attribute__((section(".rodata")));
+const char *s2 = "z";
+char g_ro_a __attribute__((section(".rodata"))) __attribute__((aligned(16)));
+long long g_ro_q __attribute__((section(".rodata")));
+)");
+    p.batch.rodata.ensure(256 * 1024);
+    gpu::memset(p.batch.rodata.data(), 0xa5, 256 * 1024);
+    p.declare({source});
+
+    const auto& env = p.envs[0];
+    check(env.rodata_size > 0 && env.rodata_size <= env.rodata_cap, "unexpected rodata size");
+    const auto ro = read_device(env.rodata, env.rodata_size);
+    Symbols s(p, 0);
+    const auto& sym_i = s.find("g_ro_i");
+    const auto& sym_a = s.find("g_ro_a");
+    const auto& sym_q = s.find("g_ro_q");
+    check(sym_i.section == SEC_RODATA && sym_a.section == SEC_RODATA && sym_q.section == SEC_RODATA,
+          "expected SEC_RODATA globals");
+    check(sym_i.val % 4 == 0 && sym_a.val % 16 == 0 && sym_q.val % 8 == 0,
+          "misaligned SEC_RODATA global");
+
+    std::vector<bool> is_string(ro.size(), false);
+    auto mark_str = [&](const std::string& lit) {
+        for (size_t i = 0; i + lit.size() + 1 <= ro.size(); ++i) {
+            if (std::memcmp(ro.data() + i, lit.data(), lit.size() + 1) == 0) {
+                for (size_t j = 0; j < lit.size() + 1; ++j) is_string[i + j] = true;
+                return true;
+            }
+        }
+        return false;
+    };
+    check(mark_str("abc") && mark_str("z"), "missing string literals in rodata");
+    for (size_t i = 0; i < ro.size(); ++i) {
+        if (!is_string[i])
+            check(ro[i] == 0, "non-zero padding or uninitialized rodata byte at offset " + std::to_string(i));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -708,7 +848,12 @@ int main(int argc, char** argv) try {
     test_registration();
     test_full_type_pool();
     test_declaration_limits();
-    if (argc == 1) test_pch();
+    test_packed_buffers();
+    test_rodata_zero_init();
+    if (argc == 1) {
+        test_pch();
+        test_pch_packed_and_poisoned();
+    }
     puts("D0 declaration tests passed");
     return 0;
 } catch (const std::exception& e) {

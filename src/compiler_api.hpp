@@ -127,6 +127,7 @@ struct CompiledObjResult {
 struct GpuPchContext {
 #ifdef GPUCC_SYCL
     std::shared_ptr<void> tables;
+    std::vector<uint32_t> pch_tok_counts;
 #endif
     uint32_t num_pchs      = 0;
     uint32_t pch_max_jobs  = 0;
