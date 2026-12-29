@@ -1,5 +1,6 @@
 #pragma once
 #include "compiler_api.hpp"
+#include "vfs_thread_pool.hpp"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_ir.cuh"
@@ -7,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1249,6 +1251,7 @@ inline void attach_finalizer(CompiledObjResult& out, uint32_t num_tus, bool used
                 arch_sizes.resize(st->num_tus, 0);
             }
 
+            const bool fast_notrunc = (sink.precreated && sink.dir_fd >= 0);
             auto emit_tu_bytes = [&](uint32_t t, const uint8_t* data, size_t sz, std::vector<uint8_t>* owned_move = nullptr) -> bool {
                 if (to_archive) {
                     if (owned_move) {
@@ -1261,18 +1264,24 @@ inline void attach_finalizer(CompiledObjResult& out, uint32_t num_tus, bool used
                     }
                     return true;
                 }
-                int fd = (sink.dir_fd >= 0 && t < sink.rel_names.size())
+                int fd = -1;
+                if (fast_notrunc && t < sink.rel_names.size()) {
+                    fd = ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY, 0644);
+                }
+                if (fd < 0) {
+                    fd = (sink.dir_fd >= 0 && t < sink.rel_names.size())
                              ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
                              : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                }
                 if (fd < 0) return false;
                 size_t done = 0;
                 while (done < sz) {
                     ssize_t w = ::write(fd, data + done, sz - done);
+                    if (w < 0 && errno == EINTR) continue;
                     if (w <= 0) { ::close(fd); return false; }
                     done += (size_t)w;
                 }
-                ::close(fd);
-                return true;
+                return ::close(fd) == 0;
             };
 
             // Fast LPT sort of Mini-GAS TUs (top_asm TUs FIRST, then heaviest func_cnt FIRST — ZERO pre-pass double-parsing!)
@@ -1304,21 +1313,23 @@ inline void attach_finalizer(CompiledObjResult& out, uint32_t num_tus, bool used
             std::atomic<uint64_t> max_as_us{0}, max_inp_us{0};
             if (total_jobs > 0) {
                 std::atomic<size_t> next_idx{0};
-                unsigned nthr = std::thread::hardware_concurrency();
-                if (nthr < 4) nthr = 4;
-                unsigned max_thr = to_archive ? 28u : 20u;
-                if (nthr > max_thr) nthr = max_thr;
-                if (nthr > total_jobs) nthr = (unsigned)total_jobs;
-                std::vector<std::thread> workers;
-                workers.reserve(nthr);
+                auto& pool = global_vfs_pool();
+                size_t max_thr = pool.num_workers();
+                if (!to_archive && !fast_notrunc && total_jobs >= 64) {
+                    size_t cap = std::thread::hardware_concurrency();
+                    if (cap > 6) cap = 6;
+                    if (cap < 2) cap = 2;
+                    if (max_thr > cap) max_thr = cap;
+                }
+                size_t nthr = total_jobs < max_thr ? total_jobs : max_thr;
+                if (nthr < 1) nthr = 1;
                 const char* sp = st->mini_pack.strs.data();
                 const size_t ssz = st->mini_pack.strs.size();
-                for (unsigned th = 0; th < nthr; th++) {
-                    workers.emplace_back([&]() {
+                pool.run_workers(nthr, [&](size_t) {
                         std::vector<uint8_t> inproc_obj, gas_obj, tmp_obj, merged_obj;
                         std::vector<uint32_t> all_fns, inproc_fns, gas_fns, inproc_aliases, gas_aliases;
                         while (true) {
-                            size_t idx = next_idx.fetch_add(1);
+                            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
                             if (idx >= total_jobs) break;
                             if (idx < n_full) {
                                 const auto& fi = st->full_inputs[idx];
@@ -1449,9 +1460,7 @@ inline void attach_finalizer(CompiledObjResult& out, uint32_t num_tus, bool used
                                 if (!emit_tu_bytes(t, base_elf + st->tu_off[t], st->tu_size[t])) ok = false;
                             }
                         }
-                    });
-                }
-                for (auto& w : workers) w.join();
+                });
             }
             if (!ok.load()) return false;
             auto tg_t2 = std::chrono::high_resolution_clock::now();

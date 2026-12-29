@@ -1327,6 +1327,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         OutputSink sink;
         sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
         if (!pack_once) sink.archive_path = archive_path;
+        sink.precreated = wave_precreated;
         sink.paths.resize(w_count);
         sink.rel_names.resize(w_count);
         for (uint32_t i = 0; i < w_count; i++) {

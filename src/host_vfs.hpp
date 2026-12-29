@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "vfs_thread_pool.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,102 +36,7 @@ struct MultiPchPlan {
     std::vector<int8_t>  tu_pch_id;
 };
 
-// ============================================================
-// Lightweight Reusable Host Thread Pool (zero per-level spawn overhead!)
-// ============================================================
-struct VfsThreadPool {
-    std::vector<std::thread> workers;
-    std::mutex mtx;
-    std::condition_variable cv_work;
-    std::condition_variable cv_done;
-    std::function<void(size_t)> cur_fn;
-    std::atomic<size_t> next_idx{0};
-    size_t total_items = 0;
-    size_t gen = 0;
-    size_t active_workers = 0;
-    std::exception_ptr error;
-    bool stop = false;
-
-    static unsigned default_threads() {
-        unsigned n = std::thread::hardware_concurrency();
-        if (n > 16) n = 16;
-        if (n < 2) n = 2;
-        return n;
-    }
-
-    explicit VfsThreadPool(unsigned nthr = default_threads()) {
-        workers.reserve(nthr);
-        for (unsigned t = 0; t < nthr; t++) {
-            workers.emplace_back([this]() {
-                size_t my_gen = 0;
-                while (true) {
-                    std::function<void(size_t)> fn;
-                    size_t n = 0;
-                    {
-                        std::unique_lock<std::mutex> lk(mtx);
-                        cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
-                        if (stop) return;
-                        my_gen = gen;
-                        fn = cur_fn;
-                        n = total_items;
-                    }
-                    while (true) {
-                        size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= n) break;
-                        try {
-                            fn(i);
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lk(mtx);
-                            if (!error) error = std::current_exception();
-                            break;
-                        }
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(mtx);
-                        if (--active_workers == 0) cv_done.notify_one();
-                    }
-                }
-            });
-        }
-    }
-
-    ~VfsThreadPool() {
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            stop = true;
-        }
-        cv_work.notify_all();
-        for (auto& w : workers) if (w.joinable()) w.join();
-    }
-
-    template <typename Fn>
-    void parallel_for(size_t n, Fn&& fn, size_t min_par = 8) {
-        if (n == 0) return;
-        if (n < min_par || workers.size() <= 1) {
-            for (size_t i = 0; i < n; i++) fn(i);
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            cur_fn = fn;
-            error = nullptr;
-            total_items = n;
-            next_idx.store(0, std::memory_order_relaxed);
-            active_workers = workers.size();
-            gen++;
-        }
-        cv_work.notify_all();
-        std::unique_lock<std::mutex> lk(mtx);
-        cv_done.wait(lk, [&]() { return active_workers == 0; });
-        cur_fn = nullptr;
-        if (error) std::rethrow_exception(error);
-    }
-};
-
-inline VfsThreadPool& global_vfs_pool() {
-    static VfsThreadPool* pool = new VfsThreadPool();
-    return *pool;
-}
+// VfsThreadPool and global_vfs_pool() are defined in vfs_thread_pool.hpp.
 
 // ============================================================
 // Uninitialized-Alloc Raw Byte Buffer (avoids zero-fill before read/memcpy!)
