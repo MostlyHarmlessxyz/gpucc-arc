@@ -273,6 +273,33 @@ extern char optional(char tag) __attribute__((weak));
     check(params.size() == 25, "unexpected speculative parameter allocations");
 }
 
+void test_signature_spans() {
+    // Put the semicolon at relative token 127, then 128. The second
+    // prototype must use the ordinary parser without disturbing its neighbor.
+    Project p;
+    std::string qualifiers;
+    for (unsigned i = 0; i < 119; ++i) qualifiers += "const ";
+    auto file = p.write("spans.c",
+        "extern int edge(int *" + qualifiers + "left);\n"
+        "extern int beyond(int *" + qualifiers + "const right);\n"
+        "typedef int Result; Result last(Result value) { return value; }\n");
+    p.declare({file});
+    Symbols symbols(p, 0);
+    auto params = read_device(p.envs[0].params, p.envs[0].num_params);
+    check(params.size() == 3 && p.counts[0] == 1, "signature span allocation");
+    for (auto name : {"edge", "beyond", "last"}) {
+        const auto& fn = symbols.types.at(symbols.find(name, SYM_FUNC).type_id);
+        check(fn.kind == TY_FUNC && fn.base == TID_I32 && fn.members_count == 1,
+              std::string("signature span type ") + name);
+    }
+    check(params[0].type_id == params[1].type_id && params[2].type_id == TID_I32 &&
+          symbols.types.at(params[0].type_id).kind == TY_PTR &&
+          symbols.types.at(params[0].type_id).base == TID_I32 &&
+          p.name(params[0].name_off, params[0].name_len) == "left" &&
+          p.name(params[1].name_off, params[1].name_len) == "right" &&
+          p.name(params[2].name_off, params[2].name_len) == "value", "signature span offsets");
+}
+
 void test_pch() {
     Project p;
     for (int group = 0; group < 2; ++group) {
@@ -319,6 +346,7 @@ int main(int argc, char** argv) try {
     test_small();
     test_signatures(CF_NONE);
     test_signatures(CF_UNSIGNED_CHAR);
+    test_signature_spans();
     if (argc == 1) test_pch();
     puts("D0 declaration tests passed");
     return 0;

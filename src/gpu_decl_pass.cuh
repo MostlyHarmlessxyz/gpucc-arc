@@ -4591,6 +4591,9 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
     FuncJob* my_jobs,
     uint32_t max_jobs_per_tu,
     uint32_t& out_num_jobs,
+#ifdef GPUCC_SYCL
+    const uint32_t* signatures,
+#endif
     DeclScratch* dscr = nullptr,
     uint32_t init_num_jobs = 0)
 {
@@ -4669,7 +4672,7 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
         uint32_t base_tid = 0;
 #if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
         gpu::d::XeSignature signature;
-        bool simple = gpu::d::try_xe_signature(cur, env, signature, flags);
+        bool simple = gpu::d::try_xe_signature(cur, env, signature, flags, signatures);
         if (!simple)
 #endif
             base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);

@@ -17,6 +17,7 @@ struct DeclWork {
     DeclWorker* pool;
     uint32_t n, stride;
     size_t workers;
+    const uint32_t* signatures = nullptr;
 
     void run(size_t index) const {
         auto& w = pool[index];
@@ -33,7 +34,7 @@ struct DeclWork {
             w.scratch.init();
             e.single_threaded = 1;
             uint32_t count = cnt[t];
-            run_tu_decl_pass_dev(stream, td, e, list + t*stride, stride, count, &w.scratch, count);
+            run_tu_decl_pass_dev(stream, td, e, list + t*stride, stride, count, signatures, &w.scratch, count);
 #ifdef GPUCC_XE_NATIVE
             if (stack.failed()) {
                 td.error_code = -31;

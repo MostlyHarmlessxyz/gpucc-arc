@@ -67,8 +67,7 @@ def local_prototype(tmp):
     caller.write_text("""
 int publish(int x) {
     int (adjust)(int);
-    int y = """ + "~" * 64 + """(x + 1);
-    return (adjust)(y);
+    return """ + "~" * 64 + """(x + 1);
 }
 """)
     driver.write_text(r"""

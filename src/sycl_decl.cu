@@ -3,12 +3,15 @@
 #include "gpu_pch_sycl.hpp"
 #ifdef GPUCC_XE_MODULES
 #include "gpu_native_kernel.hpp"
+#include "gpu_xe_signature.hpp"
 extern "C" const unsigned char _binary_d0_bin_start[], _binary_d0_bin_end[];
 #endif
 
 namespace gpu::d {
 
 class Declarations;
+class PlanSignatures;
+
 void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t flags,
                     const GpuPchContext* pch, const int8_t* ids) {
     if (!n || !tus || !ts.d_src || !ts.total_tokens)
@@ -92,7 +95,22 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     if (native_parser(false)) {
         static const NativeKernel kernel(_binary_d0_bin_start, _binary_d0_bin_end - _binary_d0_bin_start,
                                          "gpucc_d0");
+        // Optional syntax-only prepass. Keep the full parser available
+        // when the wave cannot fit one extra word per token.
+        DeviceBuffer<uint32_t> indices;
+        const auto plan_bytes = checked_bytes<uint32_t>(ts.total_tokens);
+        if (plan_bytes <= caps().max_alloc_bytes &&
+            checked_add(plan_bytes, sizeof(DeclWork)) <= memory_budget().available_bytes) {
+            auto* words = indices.ensure(ts.total_tokens);
+            KernelTimer::record(queue().fill(words, 0u, ts.total_tokens));
+            KernelTimer::record(queue().parallel_for<PlanSignatures>(sycl::range<1>(ts.total_tokens),
+                    [=](sycl::id<1> id) {
+                plan_signature(ts, id[0], flags, words);
+            }));
+            batch_work.signatures = words;
+        }
         kernel.run(batch_work, workers);
+        batch_work.signatures = nullptr;
         auto original = desc;
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
         run_stack = std::any_of(desc.begin(), desc.end(), [](auto& td) { return td.error_code == -31; });
