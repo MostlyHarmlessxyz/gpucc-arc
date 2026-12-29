@@ -295,6 +295,29 @@ output buffer, claims more chunks as it finishes and retries with larger
 buffers if needed. An ordered scan and gather preserve the original bytes.
 Use `GPUCC_TRACE=1` to see plan hits, misses, expansion sizes and timings.
 
+## Resident Arch D requests
+
+The SYCL daemon can retain one wave of unoptimized IR after successful
+compilation. It still expands macros on every request. Before tokenization,
+the GPU checks every preprocessed byte, the ordered file IDs and TU
+boundaries, compiler flags, parser mode, PCH table lifetime and per-TU
+PCH mapping. A change invalidates the whole wave. Reuse requires a single
+wave and enough space in the device memory budget.
+
+The saved state contains dense IR slices and the mutable tables from the
+end of D1. Read-only type and data storage stays in the resident pipeline.
+Restoration rebinds source pointers and resets the job flags, symbol values,
+section layout and relocation offsets that later stages modify. Every hit
+runs post-IR reachability, register allocation, x86 encoding, assembly,
+ELF layout and object output again.
+
+`--profile` reports `IRHits=1` on a hit. The input check and restoration
+are included in `PP`. On a hit the lexer, indexer, D0, sort and D1 times
+are zero. On a miss `ParseIR` includes device work for recording the IR.
+Set `GPUCC_NO_IR_REUSE=1` **before starting the daemon** to exercise the
+whole parser on every request. Existing VFS and directive caches still
+operate in that mode.
+
 ## Verification
 
 ```fish
@@ -305,6 +328,7 @@ uv run --no-project python -B scripts/check_backend.py --experimental --budget-m
 uv run --no-project python -B tests/test_switches.py
 uv run --no-project python -B tests/test_parser_recursion.py
 uv run --no-project python -B tests/test_parser_jobs.py
+uv run --no-project python -B tests/test_ir_reuse.py
 uv run --no-project python -B tests/test_xe_stack.py
 ```
 
@@ -399,6 +423,7 @@ end
 for parser in stack decl native
     uv run --no-project python -B scripts/bench_arc.py --gpucc build/sycl/aot/gpucc --xe-parser $parser --json build/bench-$parser.json
 end
+uv run --no-project python -B scripts/bench_arc.py --no-ir-reuse --json build/bench-full.json
 ```
 
 Each workload has a verification run, five independent processes, an explicit
@@ -420,6 +445,55 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## Tiled x86 generation and IR reuse
+
+The A750 comparison used `dd4e4ee` and `77981e8`. Each configuration ran
+in both orders, with 40 warm requests and ten new processes per workload.
+Each pair below is median / P95 compiler wall time in milliseconds,
+including object output and excluding linking. All requests completed in
+one wave and the programs matched GCC. The historical RTX 3090 reference
+used 20 warm requests on another host. No uncontended card was available
+for a new comparison.
+
+| Workload | Previous A750 | A750 without IR reuse | A750 default | Earlier RTX 3090 |
+|---|---:|---:|---:|---:|
+| C99 | 30.16 / 31.72 | 28.92 / 30.80 | 6.85 / 7.13 | 13.93 / 14.47 |
+| Kernel | 14.60 / 15.21 | 14.83 / 16.89 | 5.31 / 5.79 | 6.26 / 6.46 |
+| Inline asm | 14.18 / 15.14 | 14.19 / 15.13 | 6.60 / 7.27 | 13.34 / 13.89 |
+| Two PCHs | 10.51 / 11.33 | 10.82 / 11.89 | 4.96 / 5.75 | 4.65 / 5.63 |
+| zlib | 41.72 / 42.68 | 38.57 / 39.95 | 10.33 / 10.86 | 21.03 / 21.34 |
+| SQLite | 169.07 / 171.12 | 150.34 / 151.48 | 21.26 / 21.97 | 73.84 / 76.12 |
+
+All 40 default warm requests for each workload reused the parsed wave.
+Those medians were within 10% of the earlier CUDA times or faster.
+The CUDA implementation performed parsing on each request. With the
+parser enabled on every request, SQLite still took 2.04 times the CUDA
+reference and zlib took 1.83 times. The Kernel and two-PCH full-parse
+medians increased by 0.23 and 0.31 ms, respectively.
+
+The production D3 path assigns one SIMD32 subgroup to each 32-op tile.
+It computes the encoded sizes once, scans tile totals per function and
+emits all tiles in parallel. Each branch reads the precomputed byte
+position of its target, including the end of a function. The earlier
+sizing and lowering kernels contained 44,657 static instructions in
+the DG2 dumps. The new indexing, sizing, layout and emission kernels
+contain 27,885 in total. The former lowering kernel is still present
+in the image for direct tests. The dump builds reproduced both linked
+lowering objects byte for byte.
+
+With IR reuse disabled, median `Lower` time fell from 18.36 to 0.30 ms
+for SQLite and from 3.20 to 0.11 ms for zlib. Total compiler time fell
+11.08% and 7.55% respectively. Retaining the working buffers increased
+peak tracked USM in this mode by 42.16 MiB and 3.26 MiB. Default warm
+requests use the compacted IR and reached peaks of 2,825 and 1,122 MiB.
+
+New processes never used the snapshot. The default new-process median
+fell from 438.59 to 418.85 ms on SQLite and from 250.15 to 244.71 ms on
+zlib. For 20 additional daemon requests with a different SQLite version
+string each time, every request missed both caches. Median / P95 wall
+time fell from 270.88 / 271.90 to 253.90 / 255.47 ms. Each shell reported
+the updated version and reproduced the reference queries.
 
 ## Parallel parameter construction and field layout
 
@@ -859,9 +933,8 @@ column reports whole-card NVML samples, including driver memory.
   the leaf of a longer chain and produced a call to address zero. The
   regression links and executes the chain across two translation units.
 * Offline extraction of the JIT executable with `clang-offload-extract`
-  yielded 19 SPIR-V modules with 124 kernel entries. The two extra range
-  wrappers for Plan and Validate disappeared when these kernels switched
-  to explicit work-groups. Neither these modules nor the two native
+  yielded 20 SPIR-V modules with 134 kernel entries, including the
+  new sizing, emission and IR snapshot kernels. Neither these modules nor the two native
   workers' SPIR-V inputs requested Float64
   or contained a double-precision type. To check the images at runtime
   with `spirv-dis` from SPIRV-Tools, run
