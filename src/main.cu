@@ -443,7 +443,6 @@ struct WriteJob {
     std::vector<uint32_t> tu_size;
     OutputSink sink;
     bool append_archive = false;
-    bool precreated = false;
 };
 
 static void write_all_parallel(const WriteJob& j, bool& err) {
@@ -461,7 +460,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
         return;
     }
 
-    const bool fast_notrunc = (j.precreated && j.sink.dir_fd >= 0);
+    const bool fast_notrunc = (j.sink.precreated && j.sink.dir_fd >= 0);
     auto write_one = [&](size_t i) -> bool {
         int fd = -1;
         if (fast_notrunc && i < j.sink.rel_names.size()) {
@@ -1392,7 +1391,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         const bool used_pinned = (obj_out.pinned_buf && obj_out.total_bytes > 0 &&
                                   obj_out.total_bytes <= obj_out.pinned_cap && obj_out.elf_buf.empty());
         if (do_trace) {
-            const bool fast_notrunc = (!has_finalizer && wave_precreated &&
+            const bool fast_notrunc = (sink.precreated &&
                                        sink.dir_fd >= 0 && sink.archive_path.empty());
             fprintf(stderr, "[TRACE-OUT %u] tus=%u async=%d precreated=%d fast_notrunc=%d pinned=%d\n",
                     w, w_count, int(async_output), int(wave_precreated), int(fast_notrunc), int(used_pinned));
@@ -1427,7 +1426,6 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             job.tu_size = std::move(obj_out.tu_size);
             job.sink    = std::move(sink);
             job.append_archive = append_ar;
-            job.precreated = wave_precreated;
 
             if (async_output) {
                 start_writer([this, j = std::move(job)]() {

@@ -84,8 +84,8 @@ def check_multi_wave_outdir(tmp, gpucc, client, budget_mb=None):
     require(asm_waves == 5, f"expected 5 waves for 36 TUs, got {asm_waves}")
     asm_rows = parse_trace_out(asm_res.stderr)
     require(len(asm_rows) == asm_waves, f"expected {asm_waves} TRACE-OUT lines, got {asm_rows}")
-    require(all(r["async"] == 1 and r["precreated"] == 1 and r["pinned"] == 1 for r in asm_rows),
-            f"expected async+precreated+pinned on all asm waves: {asm_rows}")
+    require(all(r["async"] == 1 and r["precreated"] == 1 and r["fast_notrunc"] == 1 and r["pinned"] == 1
+                for r in asm_rows), f"expected async+precreated+fast_notrunc+pinned on all asm waves: {asm_rows}")
     asm_exe = tmp / "asm_linked"
     run(["gcc", asm_driver, *(asm_out / name for name in asm_members), "-o", asm_exe])
     compare(asm_exe, asm_expected)
