@@ -128,6 +128,23 @@ inline void plan_chain(const TokenStreamSoA& ts, const FuncJob& job, SplitPlan& 
     }
 }
 
+// A complete braced if/else can precede the assignment suffix as one
+// independent task. Keep both arms and their condition together.
+inline uint32_t preceding_branch(const TokenStreamSoA& ts, uint32_t lb, uint32_t end) {
+    const auto* k = ts.d_kind;
+    const auto* match = ts.d_match;
+    if (k[end - 1] != TK_RBRACE) return end;
+    const uint32_t second = match[end - 1];
+    if (second <= lb + 2 || second >= end || k[second - 1] != TK_ELSE ||
+        k[second - 2] != TK_RBRACE) return end;
+    const uint32_t first = match[second - 2];
+    if (first <= lb + 1 || first >= second || k[first - 1] != TK_RPAREN) return end;
+    const uint32_t cond = match[first - 1];
+    if (cond <= lb + 1 || cond >= first || k[cond - 1] != TK_IF) return end;
+    const auto before = k[cond - 2];
+    return before == TK_LBRACE || before == TK_SEMI || before == TK_RBRACE ? cond - 1 : end;
+}
+
 // A long suffix of simple assignments needs no control-flow dispatch.
 // Compile the expressions in parallel and concatenate their IR in source
 // order. The generated program still observes every data dependency.
@@ -173,6 +190,14 @@ inline void plan_assignments(const TokenStreamSoA& ts, const FuncJob& job, Split
         }
     }
     if (first != rb || count < 2 || rb - plan.starts[0] < job.tok_len / 2) return;
+    if (count < PAR_MAX_CHUNKS_PER_FUNC && plan.starts[0] - lb > target) {
+        const uint32_t branch = preceding_branch(ts, lb, plan.starts[0]);
+        if (plan.starts[0] - branch >= target) {
+            for (uint32_t c = count; c; --c) plan.starts[c] = plan.starts[c - 1];
+            plan.starts[0] = branch;
+            ++count;
+        }
+    }
     plan.left = lb;
     plan.right = rb;
     plan.mode = PAR_SEQ;

@@ -176,13 +176,26 @@ void fill(int *a, int x) {
 }
 int main(void) {
     int a[360];
-    fill(a, 19);
-    for (int i = 0; i < 360; ++i) printf("%d\n", a[i]);
+    for (int x = -19; x <= 19; x += 38) {
+        fill(a, x);
+        for (int i = 0; i < 360; ++i) printf("%d\n", a[i]);
+    }
     return 0;
 }
 """)
     chunks = check_split(gpucc, source, "chains=0 sequences=1")
     print(f"PASS 360 dependent assignments and stores, {chunks} chunks")
+
+    # Change only the prefix. A full, large branch gets one extra task,
+    # while an unbraced enclosing conditional must retain control of it.
+    branch = "if (x > 0) {" + "x += 2;" * 96 + "} else {" + "x -= 3;" * 96 + "}"
+    original = source.read_text()
+    for prefix, extra in [(branch, 1), ("if (x < 0) " + branch, 0)]:
+        source.write_text(original.replace(stores, prefix + "\n" + stores))
+        actual = check_split(gpucc, source, "chains=0 sequences=1")
+        if actual != chunks + extra:
+            raise RuntimeError(f"expected {chunks + extra} tasks for branch prefix, got {actual}")
+    print("PASS assignment suffix with independent and nested branch prefixes")
 
 
 def statements(gpucc, root):
