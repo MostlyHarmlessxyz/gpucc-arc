@@ -1,0 +1,6 @@
+// Only the kernel ABI uses C++ for OpenCL. The separately compiled OpenMP
+// worker owns all recursive code and accepts an ordinary generic pointer.
+extern "C" void gpucc_worker(void*, unsigned);
+extern "C" __kernel void GPUCC_ENTRY(__global void* args) {
+    gpucc_worker(args, get_global_id(0));
+}

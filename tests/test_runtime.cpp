@@ -60,6 +60,19 @@ static void test_device() {
     check(b.reserved_bytes >= (512u << 20) && b.reserved_bytes * 20 >= c.vram_bytes * 3, "VRAM reserve");
     check(b.free_bytes >= b.reserved_bytes && b.available_bytes <= b.free_bytes - b.reserved_bytes,
           "available VRAM");
+#ifdef GPUCC_XE_MODULES
+    // No native handles have been created yet. The planner must leave
+    // headroom for their stacks before allocating any worker buffers.
+    const size_t base = std::max<size_t>(512u << 20, (c.vram_bytes * 3 + 19) / 20);
+    for (const char* mode : {"stack", "decl", "native"}) {
+        check(setenv("GPUCC_XE_PARSER", mode, 1) == 0, "setting parser mode");
+        size_t handles = !strcmp(mode, "stack") ? 0 : !strcmp(mode, "decl") ? 1 : 2;
+        check(gpu::memory_budget().reserved_bytes == base + handles * (512u << 20),
+              "native stack reserve");
+    }
+    unsetenv("GPUCC_XE_PARSER");
+    check(gpu::memory_budget().reserved_bytes == base + (1024u << 20), "automatic stack reserve");
+#endif
     expect_error<gpu::MemoryError>([&] { gpu::malloc_device<uint8_t>(c.max_alloc_bytes + 1); },
                                    "single allocation");
     printf("%s, %u EUs, %zu MiB VRAM, %zu MiB free, single allocation <= %zu B\n",

@@ -367,6 +367,7 @@ struct IrOutput {
     uint32_t reloc_cap;
 };
 
+#ifndef GPUCC_XE_NATIVE
 struct IrWarp32 {
 #ifdef GPUCC_SYCL
     sycl::sub_group sg;
@@ -1329,3 +1330,4 @@ __global__ void k_arch_d_ir_errors(const FuncJob* jobs, uint32_t count, uint32_t
         atomicMax(first, count - jid); // zero means no error, largest value gives smallest job ID
 }
 #endif
+#endif // GPUCC_XE_NATIVE

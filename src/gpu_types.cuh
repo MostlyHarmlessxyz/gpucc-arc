@@ -337,7 +337,7 @@ GPUCC_INLINE uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
 #ifdef GPUCC_SYCL
             uint32_t prev = UINT32_MAX;
             gpu::device_atomic(env.types[base].ptr_tid).compare_exchange_strong(
-                prev, id, sycl::memory_order::acq_rel, sycl::memory_order::acquire);
+                prev, id, gpu::memory_order::acq_rel, gpu::memory_order::acquire);
 #else
             __threadfence();
             uint32_t prev = gpu::atomic_cas(&env.types[base].ptr_tid, UINT32_MAX, id);
@@ -743,13 +743,13 @@ GPUCC_INLINE int32_t tu_add_sym(
     uint32_t slot = (uint32_t)(rec.name_hash & (TU_SYM_HASH_CAP - 1));
 #ifdef GPUCC_SYCL
     auto head = gpu::device_atomic(htab[slot]);
-    int32_t old = head.load(sycl::memory_order::acquire);
+    int32_t old = head.load(gpu::memory_order::acquire);
     // A failed strong CAS implies a different insertion succeeded. The list
     // only grows, so retries are bounded by the number of allocated symbols.
     do {
         env.syms[idx].next_hash = old;
-    } while (!head.compare_exchange_strong(old, (int32_t)idx, sycl::memory_order::acq_rel,
-                                            sycl::memory_order::acquire));
+    } while (!head.compare_exchange_strong(old, (int32_t)idx, gpu::memory_order::acq_rel,
+                                            gpu::memory_order::acquire));
 #else
     // Proper lock-free CAS prepend with threadfence so readers NEVER see uninitialized next_hash!
     int32_t old = *((volatile int32_t*)&htab[slot]);
@@ -881,9 +881,9 @@ GPUCC_INLINE uint8_t tu_publish_custom_section(
     for (uint32_t i = 0; i < env.max_custom_secs; ++i) {
         CustomSecRec& cs = env.custom_secs[i];
         auto key = gpu::device_atomic(cs.published_name);
-        uint64_t previous = key.load(sycl::memory_order::acquire);
-        if (!previous && key.compare_exchange_strong(previous, name, sycl::memory_order::acq_rel,
-                                                       sycl::memory_order::acquire)) {
+        uint64_t previous = key.load(gpu::memory_order::acquire);
+        if (!previous && key.compare_exchange_strong(previous, name, gpu::memory_order::acq_rel,
+                                                       gpu::memory_order::acquire)) {
             cs.name_hash = fnv1a_hash(nm, name_len);
             cs.name_off = name_off;
             cs.name_len = name_len;

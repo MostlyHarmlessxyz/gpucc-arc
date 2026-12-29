@@ -612,7 +612,26 @@ def lower(module, source, methods):
     return file.render(0, len(source))
 
 
-def generate(src, work, compiler):
+def guarded(module, source, methods):
+    """Keep the original calls in the OpenMP image and bound each recursive entry."""
+    from check_xe_stack import LIMIT_KIB, frame_bytes
+
+    file = Edits(source)
+    for name, method in methods.items():
+        stack = {"ensure_type_complete": "ts->parser_stack",
+                 "parse_struct_body_fields_dev": "ts.parser_stack",
+                 "resolve_expr_type_id": "tc.ts->parser_stack"}.get(name, "cur.ts->parser_stack")
+        end = "cur.pos = cur.end; " if stack.startswith("cur.") else ""
+        value = {"void": "", "uint32_t": " TID_I32"}.get(result_type(method), " {}")
+        body = children(method, "CompoundStmt")[0]
+        file.insert(start(body) + 1, f"""
+    gpu::NativeFrame frame_limit(*{stack}, {frame_bytes(module, name)});
+    if (!frame_limit.ok({LIMIT_KIB * 1024})) {{ {end}return{value}; }}
+""")
+    return file.render(0, len(source))
+
+
+def generate(src, work, compiler, native=False):
     # Latin-1 is a one-to-one byte mapping. Clang's source offsets count
     # bytes, including UTF-8 comments, rather than Unicode code points.
     headers = ["common.cuh", "gpu_types.cuh", "gpu_x86_enc.cuh", "gpu_ir.cuh", *GROUPS]
@@ -624,12 +643,16 @@ def generate(src, work, compiler):
     clang = [compiler, "-std=c++17", "-x", "c++", "-fsyntax-only", "-DGPUCC_ARCH_D_ONLY",
              "-I.", "-I", str(src), "-I", str(ROOT / "src")]
     generated = {}
-    for module in GROUPS:
+    for module in (DECL, FUNC) if native else GROUPS:
         source = (work / module).read_bytes().decode("latin1")
-        generated[module] = lower(module, source, parse(module, clang, work))
+        methods = parse(module, clang, work)
+        generated[module] = (guarded if native else lower)(module, source, methods)
 
     for name, text in generated.items():
         (work / name).write_bytes((BANNER + text).encode("latin1"))
+
+    if native:
+        return generated.keys()
 
     check = b"""
 #include "gpu_func_codegen.cuh"
@@ -646,6 +669,7 @@ def main():
     parser.add_argument("--src", type=Path, default=ROOT / "src", help="directory of original headers")
     parser.add_argument("--out", type=Path, required=True, help="directory for generated headers")
     parser.add_argument("--clang", default="clang++", help="Clang C++ driver")
+    parser.add_argument("--native", action="store_true", help="guard recursive OpenMP device calls")
     args = parser.parse_args()
     src, out = args.src.resolve(), args.out.resolve()
     try:
@@ -656,12 +680,15 @@ def main():
                     f"{path}: refusing to replace an existing source file")
         with tempfile.TemporaryDirectory(prefix="gpucc-parser-") as tmp:
             work = Path(tmp)
-            names = generate(src, work, args.clang)
+            names = generate(src, work, args.clang, args.native)
             out.mkdir(parents=True, exist_ok=True)
             for name in names:
                 shutil.copyfile(work / name, out / name)
-        calls = sum(n for groups in GROUPS.values() for n, _ in groups)
-        print(f"Lowered {calls} recursive parser calls into {out}")
+        if args.native:
+            print(f"Generated bounded native parser headers in {out}")
+        else:
+            calls = sum(n for groups in GROUPS.values() for n, _ in groups)
+            print(f"Lowered {calls} recursive parser calls into {out}")
     except (KeyError, IndexError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
 

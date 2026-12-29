@@ -1,15 +1,14 @@
 #include "sycl_d.hpp"
-#include <gpu_decl_pass.cuh>
+#include "gpu_decl_worker.hpp"
 #include "gpu_pch_sycl.hpp"
+#ifdef GPUCC_XE_MODULES
+#include "gpu_native_kernel.hpp"
+extern "C" const unsigned char _binary_d0_bin_start[], _binary_d0_bin_end[];
+#endif
 
 namespace gpu::d {
 
 class Declarations;
-struct alignas(16) DeclWorker {
-    unsigned char arena[256 * 1024];
-    DeclScratch scratch;
-};
-
 void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t flags,
                     const GpuPchContext* pch, const int8_t* ids) {
     if (!n || !tus || !ts.d_src || !ts.total_tokens)
@@ -49,10 +48,6 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     items.ensure(checked_mul(n, MAX_CDATA_ITEMS_TU));
     auto list = raw.ensure(checked_mul(n, job_cap));
     auto cnt = counts.ensure(size_t(n) + 1);
-    queue().fill(cnt, 0u, size_t(n) + 1);
-    queue().fill(table, -1, size_t(n) * TU_SYM_HASH_CAP * 2);
-    queue().memset(data.data(), 0, size_t(n) * bytes);
-    queue().memset(rodata.data(), 0, size_t(n) * bytes);
 
     std::vector<TuEnv> host(n);
     for (size_t i = 0; i < n; ++i) {
@@ -77,42 +72,45 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         e.cdata_items = items.data() + i * MAX_CDATA_ITEMS_TU;
         e.max_cdata_items = MAX_CDATA_ITEMS_TU;
     }
-    gpu::memcpy(env, host.data(), checked_bytes<TuEnv>(n));
     const uint32_t stride = job_cap;
-    if (pch) clone_pch(*pch, ids, env, list, cnt, n, stride);
+    auto initialize = [&] {
+        queue().fill(cnt, 0u, size_t(n) + 1);
+        queue().fill(table, -1, size_t(n) * TU_SYM_HASH_CAP * 2);
+        queue().memset(data.data(), 0, size_t(n) * bytes);
+        queue().memset(rodata.data(), 0, size_t(n) * bytes);
+        gpu::memcpy(env, host.data(), checked_bytes<TuEnv>(n));
+        if (pch) clone_pch(*pch, ids, env, list, cnt, n, stride);
+    };
+    initialize();
 
-    const size_t workers = worker_count(n, 1, 16, 0, sizeof(DeclWorker));
+    const size_t workers = worker_count(n, 1, 8, 0, sizeof(DeclWorker));
     DeviceBuffer<DeclWorker> storage;
     auto pool = storage.ensure(workers);
-    KernelTimer::record(queue().parallel_for<Declarations>(sycl::nd_range<1>(workers, 1),
-        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-        auto& w = pool[item.get_global_linear_id()];
-        for (size_t t = item.get_global_linear_id(); t < n; t += workers) {
-            auto stream = ts;
-            ParserStack stack(w.arena, sizeof(w.arena));
-            stream.parser_stack = &stack;
-            auto& td = tus[t];
-            auto& e = env[t];
-            w.scratch.init();
-            e.single_threaded = 1;
-            uint32_t count = cnt[t];
-            run_tu_decl_pass_dev(stream, td, e, list + t*stride, stride, count, &w.scratch, count);
-            if (stack.error() != ParserStack::Error::none) {
-                td.error_code = -31;
-                td.error_line = stack.failed_routine();
-            } else if (e.num_types > e.max_types || e.num_fields > e.max_fields ||
-                       e.num_params > e.max_params || e.num_syms > e.max_syms ||
-                       e.data_size > e.data_cap || e.rodata_size > e.rodata_cap ||
-                       e.num_data_relocs > e.max_data_relocs || e.synth_used > e.synth_cap ||
-                       e.asm_text_used > e.asm_text_cap || e.bss_size > INT32_MAX ||
-                       e.num_custom_secs > e.max_custom_secs || e.num_cdata_items > e.max_cdata_items ||
-                       count > stride) {
-                td.error_code = -32;
-            }
-            td.func_count = cnt[t] = count;
+    DeclWork batch_work{ts, tus, env, list, cnt, pool, n, stride, workers};
+    bool run_stack = true;
+#ifdef GPUCC_XE_MODULES
+    if (native_parser(false)) {
+        static const NativeKernel kernel(_binary_d0_bin_start, _binary_d0_bin_end - _binary_d0_bin_start,
+                                         "gpucc_d0");
+        kernel.run(batch_work, workers);
+        auto original = desc;
+        gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+        run_stack = std::any_of(desc.begin(), desc.end(), [](auto& td) { return td.error_code == -31; });
+        if (run_stack) {
+            gpu::memcpy(tus, original.data(), checked_bytes<TuDesc>(n));
+            initialize();
         }
-    }));
-    gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+        if (std::getenv("GPUCC_TRACE"))
+            std::fprintf(stderr, "[TRACE-D0] native workers=%zu retry=%d\n", workers, run_stack);
+    }
+#endif
+    if (run_stack) {
+        KernelTimer::record(queue().parallel_for<Declarations>(sycl::nd_range<1>(workers, 1),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
+            batch_work.run(item.get_global_linear_id());
+        }));
+        gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+    }
     for (const auto& td : desc) {
         if (td.error_code == -31)
             throw MemoryError("D0 TU " + std::to_string(td.tu_id) +

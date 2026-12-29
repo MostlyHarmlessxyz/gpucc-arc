@@ -61,9 +61,9 @@ inline DeviceCaps query_caps(const sycl::device& dev) {
         throw std::runtime_error("invalid A750 EU topology reported by Level Zero");
 
     auto widths = dev.get_info<info::sub_group_sizes>();
-    for (size_t width : {16, 32})
+    for (size_t width : {8, 16, 32})
         if (std::find(widths.begin(), widths.end(), width) == widths.end())
-            throw std::runtime_error("A750 requires SIMD16 and SIMD32 subgroups");
+            throw std::runtime_error("A750 requires SIMD8, SIMD16 and SIMD32 subgroups");
     return {dev.get_info<info::name>(), dev.get_info<intel::device_id>(), eus, threads, eus / per_core,
             dev.get_info<info::global_mem_size>(), dev.get_info<info::max_mem_alloc_size>(),
             dev.get_info<info::local_mem_size>(), dev.get_info<info::max_work_group_size>(),
@@ -132,6 +132,14 @@ struct Runtime {
         // our own live allocations once, even if the query already includes them.
         size_t free_bytes = std::min(reported, caps.vram_bytes - allocated);
         size_t reserve = std::max<size_t>(512u << 20, (caps.vram_bytes * 3 + 19) / 20);
+#ifdef GPUCC_XE_MODULES
+        // Native kernel handles allocate 512 MiB each for private stacks.
+        // Reserve before planning waves, even if the daemon creates the
+        // second handle on a later request. Explicit stacks use only USM.
+        const char* parser = std::getenv("GPUCC_XE_PARSER");
+        if (!parser || std::strcmp(parser, "stack"))
+            reserve += size_t(parser && !std::strcmp(parser, "decl") ? 512 : 1024) << 20;
+#endif
         size_t usable = free_bytes > reserve ? free_bytes - reserve : 0;
         return {free_bytes, reserve, std::min(usable, limit - allocated), allocated, peak};
     }

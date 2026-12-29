@@ -9,7 +9,11 @@ ICPX ?= $(or $(shell command -v icpx 2>/dev/null),$(firstword $(wildcard /opt/in
 OBJDIR := build/sycl/$(SYCL_MODE)
 SYCL_FLAGS := -std=c++17 -O2 -fsycl -fsycl-device-code-split=per_source
 ifeq ($(SYCL_MODE),aot)
-SYCL_FLAGS += -fsycl-targets=spir64_gen
+SYCL_FLAGS += -fsycl-targets=spir64_gen -DGPUCC_XE_MODULES
+XE_LIBS := -lze_loader
+XE_DIR := $(OBJDIR)/native
+XE_DECL := $(XE_DIR)/d0.o
+XE_PARSE := $(XE_DIR)/d1.o
 SYCL_LINK := -Xs "-device acm-g10"
 # Cache AOT images for reuse by the compiler and standalone stage tests.
 IMAGE := .image
@@ -41,7 +45,7 @@ ifeq ($(BACKEND),cuda)
 OBJS += $(addprefix $(OBJDIR)/,arch_abc.o arch_d.o)
 else
 DEVICE_UNITS := sycl_decl sycl_parse sycl_lower sycl_elf sycl_assembly sycl_abc
-OBJS += $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,$(DEVICE_UNITS)) sycl_backend.o)
+OBJS += $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,$(DEVICE_UNITS)) sycl_backend.o) $(XE_DECL) $(XE_PARSE)
 endif
 
 all: build/gpucc build/gpucc-client
@@ -56,7 +60,7 @@ $(OBJDIR)/%.o: src/%.cu Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -MMD -MP -c $< -o $@
 
 $(OBJDIR)/gpucc: $(OBJS)
-	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+	$(GPU_CXX) $(GPU_LINK) $^ $(XE_LIBS) -o $@
 
 # Keep /proc/self/exe next to ../include for builtin header lookup.
 build/gpucc: $(OBJDIR)/gpucc FORCE
@@ -99,20 +103,49 @@ PARSER_DEPS := $(PARSER_SRC) gpu_ir.cuh gpu_types.cuh gpu_x86_enc.cuh gpu_parser
 $(addprefix $(PARSERS)/,$(PARSER_SRC)) &: scripts/lower_device_recursion.py $(addprefix src/,$(PARSER_DEPS))
 	uv run --no-project python -B $< --out $(PARSERS)
 
+ifeq ($(SYCL_MODE),aot)
+# Compile just the two recursive workers in OpenMP device mode. A tiny
+# OpenCL C++ entry supplies the kernel ABI for the existing SYCL queue.
+XE_TOOLS := $(dir $(realpath $(shell command -v $(ICPX))))compiler
+XE_HEADERS := $(addprefix $(XE_DIR)/,gpu_decl_pass.cuh gpu_func_codegen.cuh)
+$(XE_HEADERS) &: scripts/lower_device_recursion.py scripts/check_xe_stack.py $(addprefix src/,$(PARSER_DEPS))
+	uv run --no-project python -B $< --native --out $(XE_DIR)
+
+$(XE_PARSE): XE_FLAGS := -DGPUCC_ARCH_D_ONLY
+$(XE_DIR)/%.o: src/xe_worker.cpp src/xe_entry.clcpp src/gpu_xe_device.hpp src/gpu_decl_worker.hpp \
+               src/gpu_parse_worker.hpp $(XE_HEADERS) Makefile
+	mkdir -p $(@D)/$*
+	$(ICPX) -std=c++17 -O2 -fiopenmp -fopenmp-targets=spir64 --offload-device-only \
+	    -mllvm -switch-to-lookup=false -fno-vectorize -fno-slp-vectorize -c -emit-llvm \
+	    -DGPUCC_XE_NATIVE -DGPUCC_SYCL $(XE_FLAGS) -I$(XE_DIR) -Isrc $< -o $(@D)/$*/worker.bc
+	$(XE_TOOLS)/clang++ -x clcpp -cl-std=CLC++2021 -target spir64 -emit-llvm -c -O2 \
+	    -DGPUCC_ENTRY=gpucc_$* src/xe_entry.clcpp -o $(@D)/$*/entry.bc
+	cd $(@D)/$* && $(XE_TOOLS)/llvm-link entry.bc worker.bc -o linked.bc
+	cd $(@D)/$* && $(XE_TOOLS)/llvm-spirv --spirv-allow-unknown-intrinsics=llvm.usub.sat \
+	    --spirv-ext=+SPV_INTEL_vector_compute linked.bc -o worker.spv
+	cd $(@D)/$* && rm -f OCL_*_entry_*.asm && IGC_DumpToCurrentDir=1 IGC_VISAOptions=-output \
+	    ocloc compile -device acm-g10 -file worker.spv -spirv_input \
+	    -internal_options '-cl-intel-private-memory-minimal-size-per-thread 16384' -o $*.bin
+	uv run --no-project python -B scripts/check_xe_stack.py $(@D)/$* --kernel gpucc_$*
+	cd $(@D)/$* && objcopy -I binary -O elf64-x86-64 -B i386:x86-64 \
+	    --rename-section .data=.rodata,alloc,load,readonly,data,contents \
+	    --add-section .note.GNU-stack=/dev/null $*.bin ../$*.o
+endif
+
 $(OBJDIR)/sycl_decl.o: $(PARSERS)/gpu_decl_pass.cuh
 $(OBJDIR)/sycl_parse.o: $(PARSERS)/gpu_func_codegen.cuh $(PARSERS)/gpu_parse_lean.cuh
 $(OBJDIR)/sycl_abc.o: $(PARSERS)/gpu_func_codegen.cuh
 $(OBJDIR)/sycl_decl.o $(OBJDIR)/sycl_parse.o $(OBJDIR)/sycl_abc.o: GPU_COMPILE += -I$(PARSERS) -Isrc
 CODEGEN := $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,frontend sycl_decl sycl_parse sycl_lower))
 
-$(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend$(IMAGE).o $(OBJDIR)/sycl_decl$(IMAGE).o
-	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+$(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend$(IMAGE).o $(OBJDIR)/sycl_decl$(IMAGE).o $(XE_DECL)
+	$(GPU_CXX) $(GPU_LINK) $^ $(XE_LIBS) -o $@
 
 test-decl: $(OBJDIR)/test_decl
 	$<
 
-$(OBJDIR)/test_codegen: $(OBJDIR)/test_codegen.o $(CODEGEN)
-	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+$(OBJDIR)/test_codegen: $(OBJDIR)/test_codegen.o $(CODEGEN) $(XE_DECL) $(XE_PARSE)
+	$(GPU_CXX) $(GPU_LINK) $^ $(XE_LIBS) -o $@
 
 $(OBJDIR)/test_elf: $(OBJDIR)/test_elf.o $(OBJDIR)/sycl_elf$(IMAGE).o
 	$(GPU_CXX) $(GPU_LINK) $^ -o $@

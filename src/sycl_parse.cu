@@ -2,40 +2,16 @@
 #define GPUCC_ARCH_D_ONLY
 #endif
 #include "sycl_program.hpp"
-#include <gpu_func_codegen.cuh>
+#include "gpu_parse_worker.hpp"
 #include "gpu_algorithms.hpp"
+#ifdef GPUCC_XE_MODULES
+#include "gpu_native_kernel.hpp"
+extern "C" const unsigned char _binary_d1_bin_start[], _binary_d1_bin_end[];
+#endif
 
 namespace gpu::d {
 namespace {
-using Compiler = FuncCompilerT<X64IrRec, true, true>;
 static_assert(sizeof(IrOp) == 16);
-constexpr uint32_t none = UINT32_MAX;
-
-struct alignas(16) ParseWorker {
-    unsigned char frames[256 * 1024];
-    FuncScratch scratch;
-};
-
-struct Task {
-    // In the skeleton phase chunk names the first child. In the next
-    // phase it identifies a single ParChunkResult.
-    uint32_t job, split, chunk, offset, bound;
-};
-
-struct SplitPlan {
-    uint32_t left, right, count;
-    uint32_t starts[PAR_MAX_CHUNKS_PER_FUNC];
-};
-
-struct Failure {
-    int32_t code;
-    uint32_t token, routine;
-};
-
-enum ParseError : int32_t {
-    bad_job = -90, bad_cursor = -91, bad_stack = -92, bad_capacity = -93,
-    bad_target = -94, bad_delimiter = -95, bad_ir = -98
-};
 
 class Match;
 class Plan;
@@ -221,7 +197,7 @@ void reject(const FuncJob& job, const Failure& failure) {
 } // namespace
 
 void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
-                    uint32_t n, uint32_t functions) {
+                    uint32_t n, uint32_t functions, bool allow_native) {
     capacity = 0;
     sort_ms = 0;
     if (!functions) return;
@@ -299,6 +275,11 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     std::vector<Failure> failed(functions);
     auto check = [&] {
         gpu::memcpy(failed.data(), status, checked_bytes<Failure>(functions));
+#ifdef GPUCC_XE_MODULES
+        if (allow_native && native_parser(true) &&
+            std::any_of(failed.begin(), failed.end(), [](auto& f) { return f.code == bad_stack; }))
+            throw RetryParse{};
+#endif
         for (uint32_t j = 0; j < functions; ++j)
             if (failed[j].code) reject(host[j], failed[j]);
     };
@@ -340,7 +321,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     auto* fragments = scratch_ir.ensure(checked_offset(temporary, INT32_MAX));
     const size_t max_tasks = std::max(primary.size(), chunks.size());
     auto* tasks = list.ensure(max_tasks);
-    const size_t workers = worker_count(max_tasks, 1, 16, 0, sizeof(ParseWorker));
+    const size_t workers = worker_count(max_tasks, 1, 8, 0, sizeof(ParseWorker));
     DeviceBuffer<ParseWorker> storage;
     auto* pool = storage.ensure(workers);
 
@@ -350,78 +331,24 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         if (work.empty()) return;
         const size_t count = work.size(), active = std::min(count, workers);
         gpu::memcpy(tasks, work.data(), checked_bytes<Task>(count));
+        ParseWork batch_work{ts, pch_ts, envs, jobs, ir, fragments, metadata, pool, tasks, plan,
+                             desc, completed, status, count, active, compile_chunks};
+#ifdef GPUCC_XE_MODULES
+        if (allow_native && native_parser(true)) {
+            static const NativeKernel kernel(_binary_d1_bin_start, _binary_d1_bin_end - _binary_d1_bin_start,
+                                             "gpucc_d1");
+            kernel.run(batch_work, active);
+            if (std::getenv("GPUCC_TRACE"))
+                std::fprintf(stderr, "[TRACE-D1] native workers=%zu tasks=%zu\n", active, count);
+            // Unsplit jobs publish their errors directly in status. Validate
+            // skips failed rows, so the final check covers them in one copy.
+            if (!split.empty()) check();
+            return;
+        }
+#endif
         KernelTimer::record(queue().parallel_for<Parse>(sycl::nd_range<1>(active, 1),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-            auto& worker = pool[item.get_global_linear_id()];
-            auto& sc = worker.scratch;
-            sc.memo_epoch = sc.cache_epoch = 0;
-            for (unsigned i = 0; i < 256; ++i) sc.const_memo[i].epoch = 0;
-            for (unsigned i = 0; i < 64; ++i) sc.sym_cache[i].epoch = sc.field_cache[i].pad = 0;
-            for (size_t i = item.get_global_linear_id(); i < count; i += active) {
-                const auto t = tasks[i];
-                auto* pd = t.split == none ? nullptr : desc + t.split;
-                auto* part = compile_chunks ? completed + t.chunk : nullptr;
-                if (part) {
-                    if (!pd->skel_ok) continue;
-                    const uint32_t c = t.chunk - pd->chunk_base;
-                    part->par_fid = t.split;
-                    part->chunk_idx = c;
-                    part->tok_start = plan[t.job].starts[c];
-                    part->tok_end = c + 1 < pd->num_chunks ? plan[t.job].starts[c + 1] : pd->split_rbrace;
-                    part->ir_off = t.offset;
-                } else if (pd) {
-                    const auto& choice = plan[t.job];
-                    pd->jid = t.job;
-                    pd->mode = PAR_SWITCH;
-                    pd->skel_ok = 0;
-                    pd->split_lbrace = choice.left;
-                    pd->split_rbrace = choice.right;
-                    pd->seq_start_tok = choice.starts[0];
-                    pd->seq_end_tok = choice.right;
-                    pd->chunk_base = t.chunk;
-                    pd->num_chunks = choice.count;
-                    pd->skel_ir_off = t.offset;
-                }
-                auto& job = jobs[t.job];
-                ParserStack stack(worker.frames, sizeof(worker.frames));
-                auto wave = ts;
-                auto pch = pch_ts;
-                wave.parser_stack = pch.parser_stack = &stack;
-                sc.dscr.init();
-                sc.if_jmp_sp = 0;
-                for (unsigned k = 0; k < 256; ++k) sc.local_hash[k] = -1;
-                const uint32_t begin = part ? part->tok_start : job.body_start;
-                const uint32_t end = part ? part->tok_end : job.body_end + 1;
-                Compiler fc{};
-                fc.cur = TokCursor{job.func_flags & 256u ? &pch : &wave, begin, end, &sc.dscr};
-                fc.wave_ts = &wave;
-                fc.pch_ts = pch.d_src ? &pch : nullptr;
-                fc.env = envs + job.tu_id;
-                fc.a = {(pd ? fragments : ir) + t.offset, 0, t.bound, 0, false, 0};
-                fc.sc = &sc;
-                fc.func_sym_id = job.sym_id;
-                fc.func_type_id = job.type_id;
-                fc.tu_id = job.tu_id;
-                if (part) fc.compile_par_chunk(*pd, *part);
-                else {
-                    fc.par_desc = pd;
-                    fc.compile_function();
-                }
-                int32_t code = fc.err_code;
-                if (stack.error() != ParserStack::Error::none || stack.used()) code = bad_stack;
-                else if (!code && (fc.a.overflow || fc.a.pos > t.bound)) code = bad_ir;
-                else if (!code && fc.cur.pos != end) code = bad_cursor;
-                if (part) {
-                    if (code) part->abort_flag = 1;
-                } else if (pd) {
-                    if (code) pd->skel_ok = 0;
-                } else if (code) {
-                    job.error_code = code;
-                    status[t.job] = {code, fc.cur.pos, stack.failed_routine()};
-                } else {
-                    metadata[t.job].ir_len = fc.a.pos;
-                }
-            }
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
+            batch_work.run(item.get_global_linear_id());
         }));
     };
     submit(primary, false);
