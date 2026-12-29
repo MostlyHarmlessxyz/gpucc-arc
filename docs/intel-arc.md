@@ -134,6 +134,45 @@ space for the kernel and the callee that first hits the guard. A different
 compiler or register allocation can change these sizes. Review the
 reported frames before changing the bounds.
 
+### Inspecting DG2 assembly
+
+The AOT build retains IGC's `*_entry_*.asm` files alongside the native
+images. On a separate test host, copy those directories from the build
+host together with the matching executable. To inspect the largest
+routines, run
+
+```fish
+uv run --no-project python -B scripts/inspect_xe.py build/sycl/aot/native/d0 build/sycl/aot/native/d1 --top 12
+uv run --no-project python -B tests/test_xe_isa.py
+```
+
+The tool checks the instruction total against `.instCount` and prints
+the assembly line where each routine starts. Call targets separate
+routines, including compiler-generated clones. `load` and `store` count
+UGM instructions, with byte loads also listed under `byte`. `spill` and
+`fill` count annotated frame accesses, including register saves across
+calls. `stack` and `local` count call sites using the stack and local
+calling conventions. A site may execute many times or never execute.
+Use the stage timers to measure its effect on compilation.
+
+The native declaration image has exclusive access to its TU tables.
+The function image uses concurrent publication, and neither image uses
+the CUDA declaration cache. Specializing these choices removes repeated
+mode loads and branches. The shared parser retains runtime selection for
+other backends. After a length check, D0 compares names four bytes at a
+time, overlapping the last word to avoid reading beyond the name.
+
+The D1 planner now assigns 128 work-items to a function. They check
+delimiter pairs and reduce eligibility flags and switch spans together.
+Ties select the earliest switch. Tag resolution and fragment boundaries
+stay in source order. The IR checker uses the same group size to validate
+branch destinations. The native parser also recognizes empty statements
+and discarded integer literals from disabled assertions directly in the
+block loop. It still evaluates calls and other expressions with side
+effects. Falling off the end of `int main` returns zero.
+
+### Stack recovery
+
 When a function hits a guard, the driver checks whether its body only
 uses scalar parameters, literals and supported expressions or branches.
 If every failed job qualifies, the explicit-stack worker retries just
@@ -345,6 +384,70 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## DG2 instruction counts and parallel checks
+
+The native SIMD8 dumps for the same A750 target give these static counts.
+Each row includes the entry point and its called routines. The two
+columns for frame accesses are subsets of stores and loads.
+
+| Image | Instructions | UGM loads | UGM stores | Spill sites | Fill sites | Sync sites |
+|---|---:|---:|---:|---:|---:|---:|
+| D0 before | 253,191 | 11,140 | 5,386 | 684 | 1,047 | 18,809 |
+| D0 after | 205,714 | 8,120 | 4,443 | 673 | 1,009 | 12,716 |
+| D1 before | 576,895 | 31,309 | 20,101 | 1,319 | 1,915 | 47,510 |
+| D1 after | 503,207 | 25,768 | 18,453 | 1,285 | 1,849 | 38,716 |
+
+In the signature lookup loop the original DG2 code loaded both names
+with `load.ugm.d8u32.a64.ca.ca`. For names of four or more bytes the
+new loop uses `load.ugm.d32.a64.ca.ca`. Register saves are still substantial.
+The number of D0 stack call sites stayed at 149. Despite fewer spill
+and fill sites, IGC's `.spill size` rose from 33,280 to 33,600 bytes for
+D0 and from 83,584 to 83,712 bytes for D1. This field sums scratch frames
+across routines. The checks on individual frames and live call chains
+still passed with the same 128 KiB stack allocations.
+
+Separate diagnostic builds kept the native parser images fixed and
+timed the D1 checks with queue events. Across seven runs per build in
+alternating order, median SQLite planning time fell from 18.176 to
+1.079 ms and IR verification from 5.927 to 0.132 ms. On zlib these
+times fell from 5.843 to 0.516 ms and from 1.376 to 0.036 ms. The
+planner itself grew from 14,519 to 16,084 static instructions as it
+distributed the scans and reduced the results across each group.
+
+The complete AOT comparison used `351f816` and `1be448e`. Running the
+two builds in opposite orders gave 40 warm requests and ten new processes
+per build and workload. Each pair shows median / P95 compiler wall time
+in milliseconds with object writes included and linking measured separately.
+All samples completed in one wave and the executables matched GCC.
+
+| Workload | Warm before | Warm after | New process before | New process after |
+|---|---:|---:|---:|---:|
+| C99 | 36.23 / 37.16 | 34.72 / 36.47 | 253.39 / 284.48 | 254.91 / 279.99 |
+| Kernel | 16.18 / 17.26 | 16.27 / 17.74 | 228.49 / 235.47 | 219.51 / 228.30 |
+| Inline asm | 15.19 / 16.03 | 15.08 / 16.56 | 224.81 / 256.47 | 223.14 / 238.57 |
+| Two PCHs | 11.08 / 13.18 | 11.00 / 12.09 | 220.64 / 247.78 | 212.11 / 238.65 |
+| zlib | 61.82 / 65.40 | 52.92 / 54.81 | 288.03 / 304.74 | 274.24 / 300.03 |
+| SQLite | 269.68 / 275.40 | 227.86 / 236.62 | 547.96 / 597.38 | 514.32 / 568.66 |
+
+On SQLite, warm median D0 time fell from 129.80 to 113.98 ms and D1
+from 79.22 to 54.03 ms. On zlib they fell from 15.20 to 13.93 ms and
+from 25.09 to 17.71 ms. The Kernel warm median increased by 0.09 ms.
+Warm P95 rose on Kernel and inline asm, and the C99 new-process median
+increased by 1.52 ms. Peak tracked USM stayed within 0.02 MiB of the
+previous values on both library workloads.
+
+In a separate run with tracing enabled, changing the SQLite version
+string on every request forced 20 directive cache misses per build.
+The resulting shells reported the requested version and matched the
+GCC query results. Median / P95 compiler time fell from 374.63 / 378.05
+to 330.47 / 333.83 ms.
+
+For the CUDA 11.8 `sm_86` build, comparison of the five extracted device
+images with the preceding regression build found identical contents in
+all 178 `.text.*` and 207 `.nv.constant*` sections. The standalone
+preprocessor also matched the 13,925-byte A750 output and passed the
+overflow, boundary and recovery checks on a 3090.
 
 ## Parallel array initialization and function parsing
 
@@ -580,8 +683,10 @@ column reports whole-card NVML samples, including driver memory.
   the leaf of a longer chain and produced a call to address zero. The
   regression links and executes the chain across two translation units.
 * Offline extraction of the JIT executable with `clang-offload-extract`
-  yielded 19 SPIR-V modules with 126 kernel entries. Neither these
-  modules nor the two native workers' SPIR-V inputs requested Float64
+  yielded 19 SPIR-V modules with 124 kernel entries. The two extra range
+  wrappers for Plan and Validate disappeared when these kernels switched
+  to explicit work-groups. Neither these modules nor the two native
+  workers' SPIR-V inputs requested Float64
   or contained a double-precision type. To check the images at runtime
   with `spirv-dis` from SPIRV-Tools, run
   `uv run --no-project python -B scripts/check_backend.py --gpucc build/sycl/jit/gpucc --check-spirv`
