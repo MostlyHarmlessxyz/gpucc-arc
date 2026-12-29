@@ -136,10 +136,9 @@ number of local retries or a full replay. Both paths run on the GPU.
   visible. The queue is in order and profiling is enabled.
 * The host packs the file closure into one transfer. Both preprocessors
   check allocation and output limits before gathering expanded chunks.
-  The Intel preprocessor uses the general directive interpreter and an
-  iterative expander. The lexer scans nine-state transitions in source
-  order. The structural index uses stable radix sorting and sizes the pair
-  key for the TU count and brace depth.
+  The lexer scans nine-state transitions in source order. The structural
+  index uses stable radix sorting and sizes the pair key for the TU count
+  and brace depth.
 * For the explicit stack, `scripts/lower_device_recursion.py` reads Clang's JSON
   AST and rewrites 317 calls in 11 groups of mutually recursive parser
   routines into bounded dispatch loops. A worker has a private view of its
@@ -176,6 +175,27 @@ number of local retries or a full replay. Both paths run on the GPU.
   cap device USM in MiB. The reported peak tracks the process's USM
   allocations. Driver allocations can add to the physical peak.
 
+## Preprocessing on Arc
+
+The directive and expansion kernels use SIMD8. The VFS pass decodes short
+`#if` and `#elif` chains in parallel. It recognizes up to four identifier
+or `defined` tests joined by a single kind of logical operator. The
+interpreter resolves names at their current macro epoch and falls back
+to the general evaluator for expressions outside that subset. Simple
+integer macros retain the value and signedness parsed at definition time.
+
+An unchanged VFS snapshot can reuse the last wave's macro history, chunk
+boundaries and TU ranges. The ordered file IDs and PCH mapping must match.
+The daemon also checks source and include directories. Writing new files
+into a tracked input directory can invalidate the snapshot, so use a
+separate output directory when measuring repeated compiles.
+Saving or refreshing PCH state, replacing the VFS, or a failed preprocessing
+pass invalidates reuse. Multi-wave requests can replace the saved wave.
+The expander still runs on every request. Each worker starts with a 16 KiB
+output buffer, claims more chunks as it finishes and retries with larger
+buffers if needed. An ordered scan and gather preserve the original bytes.
+Use `GPUCC_TRACE=1` to see plan hits, misses, expansion sizes and timings.
+
 ## Verification
 
 ```fish
@@ -188,6 +208,11 @@ uv run --no-project python -B tests/test_parser_recursion.py
 uv run --no-project python -B tests/test_parser_jobs.py
 uv run --no-project python -B tests/test_xe_stack.py
 ```
+
+To compare the preprocessor with an earlier executable, run
+`uv run --no-project python -B tests/test_pp_equivalence.py --reference /path/to/previous/gpucc --benchmarks`.
+It compares the bytes emitted by `-E` and checks diagnostics for invalid
+active directives. Omit `--benchmarks` to use only generated fixtures.
 
 The parser test compares objects from both paths, checks nested expressions
 and declarations against GCC, and requires traces of native execution and
@@ -278,6 +303,35 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## Preprocessor measurements
+
+These A750 AOT runs compare `9eaccac` and `7c66646`. Two full benchmark
+runs per build provide 40 warm daemon samples and ten new processes per
+workload. The table shows pooled medians in milliseconds. PP is device
+time for preprocessing. Warm compiler time includes object output and
+excludes linking. Both builds reuse the validated VFS on unchanged
+requests. The new build also reuses the most recent directive plan.
+
+| Workload | Warm PP before | Warm PP after | Warm compiler before | Warm compiler after | Cold PP before | Cold PP after |
+|---|---:|---:|---:|---:|---:|---:|
+| C99 | 31.31 | 1.99 | 74.13 | 35.36 | 53.02 | 35.14 |
+| Kernel | 14.88 | 1.23 | 31.81 | 17.54 | 30.56 | 21.18 |
+| Inline asm | 12.03 | 0.49 | 28.26 | 17.69 | 28.53 | 21.81 |
+| Two PCHs | 0.60 | 0.26 | 13.77 | 11.67 | 0.46 | 0.41 |
+| zlib | 46.53 | 3.64 | 119.51 | 73.43 | 69.38 | 48.95 |
+| SQLite | 160.88 | 7.62 | 650.34 | 497.07 | 202.57 | 134.34 |
+
+Host load varied during the runs. SQLite new-process wall time fell from
+943.70 to 875.58 ms at the median, while P95 increased from 1127.32 to
+1274.64 ms. The zlib new-process medians were close at 364.16 and
+361.77 ms. The warm speedups depend on an unchanged input snapshot.
+
+In a separate five-process comparison alternating the two executables
+with `-E`, SQLite device time fell from 191.19 to 128.42 ms and zlib
+from 60.82 to 43.26 ms. Peak device USM for `-E` fell from 2295 to
+1009 MiB for SQLite and from 2276 to 989 MiB for zlib. Every output
+matched byte for byte.
 
 ## Parallel signature planning and independent stack limits
 
@@ -410,7 +464,7 @@ column reports whole-card NVML samples, including driver memory.
   visiting reachable functions. The former 64-round post-IR limit dropped
   the leaf of a longer chain and produced a call to address zero. The
   regression links and executes the chain across two translation units.
-* The JIT image check inspected 18 SPIR-V modules with 123 kernel
+* The JIT image check inspected 19 SPIR-V modules with 125 kernel
   entries. No module requested Float64 or contained a double-precision
   type. To repeat the check with `spirv-dis` from SPIRV-Tools, run
   `uv run --no-project python -B scripts/check_backend.py --gpucc build/sycl/jit/gpucc --check-spirv`
@@ -423,6 +477,11 @@ column reports whole-card NVML samples, including driver memory.
   Its results are distinct from the tracked SYCL allocation totals.
 
 ## Limitations
+
+The byte comparisons preserve two existing frontend limitations. A
+`#line` directive does not change the physical source location used for
+`__LINE__` and `__FILE__`. A computed include can fail when its expanded
+target is missing from the host-discovered file closure.
 
 The A750 port retains scalar type resolution and expression parsing.
 CUDA retains additional specialized warp paths and an optional Lean
