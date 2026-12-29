@@ -2018,13 +2018,22 @@ GPUCC_INLINE bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
 
 // Shared SysV AMD64 struct/union byte & bitfield layout helper (used by Phase 3A, on-demand, AND Phase 3B-Layout!)
 GPUCC_INLINE bool layout_struct_fields_dev(
-    TuEnv& env, uint32_t tid, bool is_union, bool packed, uint16_t salign, bool force_complete,
+    TuEnv& env, uint32_t tid, bool is_union, bool packed, uint16_t salign,
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+    uint8_t pack_align, const FieldRec* pending, const TokenStreamSoA* ts)
+#else
+    bool force_complete,
     uint8_t pack_align = 0, const DeferredStructDef* d_def_structs = nullptr, uint8_t pass_tag = 0)
+#endif
 {
     TypeRec& st = env.types[tid];
     uint32_t fstart = st.members_start;
     uint32_t nf     = st.members_count;
 
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+    // Native D0 owns the TU and has no deferred struct dependencies.
+    constexpr const DeferredStructDef* d_def_structs = nullptr;
+#else
     // Helper: in parallel Phase 3B-Layout (d_def_structs != nullptr, pass_tag >= 2), a deferred dependency
     // is ONLY considered ready if it completed in an EARLIER kernel launch (1 <= done < pass_tag)!
     // That guarantees 100% L1/L2 coherence across all SMs with zero atomics and zero races!
@@ -2079,14 +2088,28 @@ GPUCC_INLINE bool layout_struct_fields_dev(
         }
     }
 
+#endif
     uint32_t cur_off = 0;
     uint32_t cur_bit = 0;
     uint32_t max_align = (salign > 0) ? salign : 1;
     uint32_t max_size = 0;
 
     for (uint32_t i = 0; i < nf && fstart + i < env.max_fields; i++) {
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+        // Complete array elements before consuming their layout. Most
+        // fields need only one type lookup and one final record store.
+        FieldRec f = pending[i];
+        TypeRec& ft = env.types[f.type_id];
+        if (ft.kind == TY_ARRAY) {
+            const TypeRec& elem = env.types[ft.base];
+            if (elem.kind == TY_ARRAY) ensure_type_complete(env, ts, ft.base, nullptr, 1);
+            ft.align = elem.align ? elem.align : 1;
+            if (ft.is_complete) ft.size = elem.size * ft.array_len;
+        }
+#else
         FieldRec& f = env.fields[fstart + i];
         const TypeRec& ft = env.types[f.type_id];
+#endif
         uint32_t field_align_ov = f.offset;
         bool field_packed = packed || ((f.pad & 1) != 0);
         f.pad = 0;
@@ -2130,6 +2153,9 @@ GPUCC_INLINE bool layout_struct_fields_dev(
                 cur_off += fsz;
             }
         }
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+        env.fields[fstart + i] = f;
+#endif
     }
 
     if (!is_union) {
@@ -3135,6 +3161,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
     // Layout struct/union fields per System V AMD64 ABI (including bitfields!)
     uint32_t fstart = env.serial() ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
                                           : gpu::atomic_add(&env.num_fields, (uint32_t)nf);
+#if !defined(GPUCC_XE_NATIVE) || defined(GPUCC_ARCH_D_ONLY)
     for (int i = 0; i < nf; i++) {
         if (env.serial()) {
             uint32_t ftid = lfields[i].type_id;
@@ -3148,10 +3175,14 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
         }
         if (fstart + (uint32_t)i < env.max_fields) env.fields[fstart + (uint32_t)i] = lfields[i];
     }
+#endif
     uint32_t stored_nf = (fstart < env.max_fields) ? ((fstart + (uint32_t)nf <= env.max_fields) ? (uint32_t)nf : (env.max_fields - fstart)) : 0;
     TypeRec& st = env.types[tid];
     st.members_start = (stored_nf > 0) ? fstart : 0;
     st.members_count = stored_nf;
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+    layout_struct_fields_dev(env, tid, is_union, packed, salign, env.pack_align, lfields, cur.ts);
+#else
     if (env.serial()) {
         layout_struct_fields_dev(env, tid, is_union, packed, salign, true, env.pack_align);
     } else {
@@ -3172,6 +3203,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
             }
         }
     }
+#endif
     if (ds) ds->field_sp = fmark;
     return tid;
 }
@@ -4662,6 +4694,11 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
     uint32_t n_jobs = init_num_jobs;
 
     while (cur.pos < cur.end && cur.kind() != TK_EOF) {
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+        gpu::d::register_signatures(cur, env, td, plans, my_jobs, max_jobs_per_tu, n_jobs);
+        if (td.error_code) return;
+        if (cur.kind() == TK_EOF) break;
+#endif
         if (cur.match(TK_SEMI)) continue;
         if (cur.kind() == TK_STATIC_ASSERT) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); cur.match(TK_SEMI); continue;
@@ -4729,12 +4766,7 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
         uint16_t flags = 0, align_ov = 0;
         DeclAttrInfo base_attr{};
         uint32_t base_tid = 0;
-#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
-        gpu::d::XeSignature signature;
-        bool simple = gpu::d::try_xe_signature(cur, env, signature, flags, plans);
-        if (!simple)
-#endif
-            base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);
+        base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);
 
         // Standalone struct/union/enum definition (`struct Foo { ... };`)
         if (cur.match(TK_SEMI)) {
@@ -4748,13 +4780,6 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
             uint16_t dflags = flags;
             uint16_t dalign = align_ov;
             uint32_t decl_tid;
-#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
-            if (simple && first_decl) {
-                name_tok = signature.name_tok;
-                decl_tid = signature.type_id;
-                cur.pos = signature.end;
-            } else
-#endif
             {
                 decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
                 skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
@@ -4819,6 +4844,9 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                         sr.type_id = decl_tid; sr.kind = SYM_TYPEDEF; sr.is_defined = 1;
                         tu_add_sym(env, env.sym_hash, sr);
                     } else {
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+                        if (plans && gpu::d::rebinds_typedef(td, env.syms[ex], decl_tid)) return;
+#endif
                         env.syms[ex].type_id = decl_tid;
                         tu_hot_update_sym(env, nh, nl, ex, SYM_TYPEDEF, decl_tid);
                     }
@@ -4839,6 +4867,9 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+                        if (plans && gpu::d::rebinds_typedef(td, env.syms[sid], decl_tid)) return;
+#endif
                         env.syms[sid].type_id = decl_tid;
                         env.syms[sid].linkage = link;
                         env.syms[sid].section = fsec;
@@ -4947,6 +4978,9 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                         if (is_alias) sr.is_defined = 1;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+                        if (plans && gpu::d::rebinds_typedef(td, env.syms[sid], decl_tid)) return;
+#endif
                         if (env.types[decl_tid].is_complete) env.syms[sid].type_id = decl_tid;
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                         if (is_reg) { env.syms[sid].section = SEC_REGVAR; env.syms[sid].linkage = LINK_LOCAL; env.syms[sid].is_defined = 0; }

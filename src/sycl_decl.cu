@@ -13,7 +13,8 @@ namespace gpu::d {
 
 class Declarations;
 class PlanDeclarations;
-class WriteLiteralArrays;
+class FinishDeclarations;
+class FinishPointers;
 class CharacterValues;
 
 // Plain char signedness is a translation-unit option. Resolve it once on
@@ -122,22 +123,22 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     if (native_parser(false)) {
         static const NativeKernel kernel(_binary_d0_bin_start, _binary_d0_bin_end - _binary_d0_bin_start,
                                          "gpucc_d0");
-        // D0 writes array destinations into the plan. Only enable that
-        // handoff when each token has a single TU owner and a dense TU ID.
-        bool arrays = ts.d_depth && ts.d_match && ts.total_tokens >= min_literal_count * 2;
-        for (uint32_t i = 0; arrays && i < n; ++i)
-            arrays = desc[i].tu_id == i &&
-                     (!i || desc[i - 1].tok_start + desc[i - 1].tok_count <= desc[i].tok_start);
+        // Only publish parameter slices and array destinations when
+        // each token has a single TU owner and a dense TU ID.
+        bool exclusive = ts.d_depth && ts.d_match;
+        for (uint32_t i = 0; exclusive && i < n; ++i)
+            exclusive = desc[i].tu_id == i &&
+                        (!i || desc[i - 1].tok_start + desc[i - 1].tok_count <= desc[i].tok_start);
         // The full parser remains available without the extra word per token.
         DeviceBuffer<uint32_t> indices;
         const auto plan_bytes = checked_bytes<uint32_t>(ts.total_tokens);
-        if (plan_bytes <= caps().max_alloc_bytes &&
+        if (exclusive && capacity <= parameter_type_limit && plan_bytes <= caps().max_alloc_bytes &&
             checked_add(plan_bytes, sizeof(DeclWork)) <= memory_budget().available_bytes) {
             auto* words = indices.ensure(ts.total_tokens);
             KernelTimer::record(queue().fill(words, 0u, ts.total_tokens));
             KernelTimer::record(queue().parallel_for<PlanDeclarations>(sycl::range<1>(ts.total_tokens),
                     [=](sycl::id<1> id) {
-                if (arrays && ts.d_kind[id[0]] == TK_LBRACE)
+                if (ts.d_kind[id[0]] == TK_LBRACE)
                     plan_literal_array(ts, id[0], words);
                 else
                     plan_signature(ts, id[0], flags, words);
@@ -148,17 +149,42 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         batch_work.plans = nullptr;
         auto original = desc;
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+        if (indices.data() &&
+            std::none_of(desc.begin(), desc.end(), [](const auto& td) { return td.error_code; })) {
+            const auto* words = indices.data();
+            KernelTimer::record(queue().parallel_for<FinishDeclarations>(
+                    sycl::range<1>(ts.total_tokens), [=](sycl::id<1> id) {
+                const uint32_t p = id[0];
+                constexpr uint32_t ready = signature_bit | parameter_bit;
+                if ((words[p] & ready) == ready) {
+                    const auto t = words[p + 1];
+                    if (!fill_parameters(ts, p, words + p, env[t]))
+                        gpu::device_atomic(tus[t].error_code).store(retry_parameters);
+                } else write_literal(ts, p, words, env);
+            }));
+            KernelTimer::record(queue().parallel_for<FinishPointers>(
+                    sycl::nd_range<1>(size_t(n) * 32, 32),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const auto t = it.get_group_linear_id();
+                finish_pointers(env[t], tus[t], it.get_sub_group());
+            }));
+            gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+        }
+        // Rebuild from the original PCH and empty tables, with plans disabled.
+        // A speculative K&R identifier may not have denoted a typedef.
+        if (std::any_of(desc.begin(), desc.end(), [](const auto& td) {
+                return td.error_code == retry_parameters;
+            })) {
+            if (std::getenv("GPUCC_TRACE")) std::fprintf(stderr, "[TRACE-D0] retrying parameters\n");
+            gpu::memcpy(tus, original.data(), checked_bytes<TuDesc>(n));
+            initialize();
+            kernel.run(batch_work, scalar_groups(workers));
+            gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+        }
         run_stack = std::any_of(desc.begin(), desc.end(), [](auto& td) { return td.error_code == -31; });
         if (run_stack) {
             gpu::memcpy(tus, original.data(), checked_bytes<TuDesc>(n));
             initialize();
-        } else if (arrays && indices.data() &&
-                   std::none_of(desc.begin(), desc.end(), [](const auto& td) { return td.error_code; })) {
-            const auto* words = indices.data();
-            gpu::wait(KernelTimer::record(queue().parallel_for<WriteLiteralArrays>(
-                    sycl::range<1>(ts.total_tokens), [=](sycl::id<1> id) {
-                write_literal(ts, id[0], words, env);
-            })));
         }
         if (std::getenv("GPUCC_TRACE"))
             std::fprintf(stderr, "[TRACE-D0] native workers=%zu retry=%d\n", workers, run_stack);

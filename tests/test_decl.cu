@@ -226,6 +226,24 @@ void check_tables(const Symbols& s) {
     s.bits("calculated", 64 * 8, 8, 5);
 }
 
+// The same declaration resolves Pair locally in each TU or through a cloned PCH.
+constexpr char pair_prototype[] = "static Pair *choose_pair(Pair item, Pair *);\n";
+
+void check_pair_prototype(const Symbols& s, uint32_t tu, uint32_t expected) {
+    const auto& env = s.project.envs.at(tu);
+    const auto params = read_device(env.params, env.num_params);
+    const auto& fn = s.types.at(s.find("choose_pair", SYM_FUNC).type_id);
+    const auto& ret = s.types.at(fn.base);
+    check(fn.kind == TY_FUNC && fn.members_count == 2 && ret.kind == TY_PTR && ret.base == expected,
+          "Pair prototype in TU " + std::to_string(tu));
+    const auto& item = params.at(fn.members_start);
+    const auto& other = params.at(fn.members_start + 1);
+    check(item.type_id == expected && !(item.name_off & 0x40000000u) &&
+          s.project.name(item.name_off, item.name_len) == "item" &&
+          other.type_id == fn.base && !other.name_len && !other.name_hash && !other.name_off,
+          "Pair parameters in TU " + std::to_string(tu));
+}
+
 void test_small() {
     Project p;
     // Force late fallback for expressions and designators after the same long literal prefix.
@@ -252,7 +270,8 @@ static inline int leaf(int x) { return x + result; }
 int entry(int x) { return leaf(x); }
 unsigned char bytes[] = {)" + values + "'\\n','Z',};\n"
         "unsigned short halves[521] = {" + values + "0xabcd};\n"
-        "unsigned expr[] = {" + values + "SCALE * 5,19};\n");
+        "unsigned expr[] = {" + values + "SCALE * 5,19};\n"
+        "typedef unsigned short Pair;\n" + pair_prototype);
     std::string chain = "static inline int f0(void) { return 5; }\n";
     for (int i = 1; i < 40; ++i)
         chain += "static inline int f" + std::to_string(i) + "(void) { return f" +
@@ -264,9 +283,13 @@ unsigned char bytes[] = {)" + values + "'\\n','Z',};\n"
              "unsigned extent = sizeof(wide);\n"
              "unsigned sparse[] = {" + values + "[516]=300,77};\n";
     chain += table_initializers();
+    chain += "typedef double Pair;\n";
+    chain += pair_prototype;
     p.declare({source, p.write("chain.c", chain)});
 
     Symbols a(p, 0), b(p, 1);
+    check_pair_prototype(a, 0, TID_U16);
+    check_pair_prototype(b, 1, TID_F64);
     check_literal_arrays(a, b);
     check_tables(b);
     const auto& rec = a.find("record");
@@ -335,6 +358,9 @@ void test_signatures(uint32_t flags) {
 typedef char Row[4];
 typedef int Handler(char);
 extern char *probe(char, Row, Handler);
+extern Row *transfer(Row ***dest, Row **, Row ***, Handler cb, Row items, Handler *);
+__typeof__(transfer(0, 0, 0, 0, 0, 0)) returned;
+extern Row *transfer(Row ***dest, Row **, Row ***, Handler *cb, char *items, Handler *);
 extern unsigned long long int ***widths(signed char a, unsigned char b, signed short int c,
                                         unsigned short d, signed e, unsigned int f,
                                         long long int g, unsigned long *const **h);
@@ -379,6 +405,15 @@ long long octets[] = {)" + chars + "};\n");
     check(s.find("probe", SYM_FUNC).linkage == LINK_EXTERN && !s.find("probe", SYM_FUNC).is_defined &&
           pointee(probe.base) == ch && param(probe, 0, "") == ch && param(probe, 1, "") == probe.base &&
           pointee(param(probe, 2, "")) == s.find("Handler", SYM_TYPEDEF).type_id, "prototype parameter decay");
+    const auto& transfer = function("transfer", 6);
+    check(s.find("returned").type_id == transfer.base &&
+          pointee(transfer.base) == s.find("Row", SYM_TYPEDEF).type_id, "immediate typeof call result");
+    const auto dest = param(transfer, 0, "dest");
+    check(dest == param(transfer, 2, "") && pointee(dest) == param(transfer, 1, "") &&
+          pointee(dest, 2) == transfer.base, "shared pointer layers for array typedef");
+    check(param(transfer, 3, "cb") == param(transfer, 5, "") &&
+          param(transfer, 3, "cb") == param(probe, 2, "") &&
+          param(transfer, 4, "items") == probe.base, "compatible typedef redeclaration");
     const auto& widths = function("widths", 8);
     check(pointee(widths.base, 3) == TID_U64 && param(widths, 0, "a") == TID_I8 &&
           param(widths, 1, "b") == TID_U8 && param(widths, 2, "c") == TID_I16 &&
@@ -412,7 +447,7 @@ long long octets[] = {)" + chars + "};\n");
     const auto& weak = function("optional", 1);
     check(s.find("optional", SYM_FUNC).is_weak && weak.base == ch && param(weak, 0, "tag") == ch,
           "trailing weak attribute");
-    check(params.size() == 36, "unexpected speculative parameter allocations");
+    check(params.size() == 48, "unexpected speculative parameter allocations");
 }
 
 std::string int_fields(unsigned count) {
@@ -502,6 +537,29 @@ void test_signature_spans() {
           p.name(params[2].name_off, params[2].name_len) == "value", "signature span offsets");
 }
 
+void test_parameter_publication() {
+    Project p;
+    // None of these pointer types exist before the first parameter.
+    // Repeat across several subgroups and a partial final subgroup.
+    constexpr uint32_t count = 257;
+    std::string declarations;
+    for (uint32_t i = 0; i < count; ++i)
+        declarations += "int f" + std::to_string(i) + "(int ***p, int **, int *);\n";
+    p.declare({p.write("pointers.c", declarations)});
+    Symbols s(p, 0);
+    const auto params = read_device(p.envs[0].params, p.envs[0].num_params);
+    check(params.size() == 3 * count && s.types.size() == TID_FIRST_CUSTOM + count + 3,
+          "duplicate pointer reservations");
+    uint32_t type = TID_I32;
+    for (uint32_t level = 1; level <= 3; ++level) {
+        const auto next = s.types.at(type).ptr_tid;
+        check(s.types.at(next).kind == TY_PTR && s.types.at(next).base == type, "pointer cache");
+        for (uint32_t i = 0; i < count; ++i)
+            check(params[3 * i + 3 - level].type_id == next, "noncanonical parameter pointer");
+        type = next;
+    }
+}
+
 void test_pch() {
     Project p;
     for (int group = 0; group < 2; ++group) {
@@ -518,7 +576,7 @@ void test_pch() {
         const auto id = std::to_string(t);
         paths.push_back(p.write(id + ".c", "#include \"shared" + std::to_string(t % 2) + ".h\"\n"
                                 "Pair local = {" + id + ", INDEX(" + id + ")};\n"
-                                "int entry(void) { return adjust(local.index); }\n"));
+                                "int entry(void) { return adjust(local.index); }\n" + pair_prototype));
     }
     p.declare(paths, true);
     auto count = p.batch.select(p.ts, p.tus.data(), paths.size(), &p.pch);
@@ -529,6 +587,7 @@ void test_pch() {
         const uint32_t base = t % 2 ? 53 : 37;
         check(p.counts[t] == 2 && (symbols.find("Pair", SYM_TYPEDEF).name_off & 0x40000000u),
               "missing cloned typedef or job in TU " + std::to_string(t));
+        check_pair_prototype(symbols, t, symbols.find("Pair", SYM_TYPEDEF).type_id);
         symbols.bits("seed", 0, 4, base * 2);
         symbols.bits("local", 0, 1, t);
         symbols.bits("local", 4, 4, base + t);
@@ -549,6 +608,7 @@ int main(int argc, char** argv) try {
     test_signatures(CF_NONE);
     test_signatures(CF_UNSIGNED_CHAR);
     test_signature_spans();
+    test_parameter_publication();
     test_declaration_limits();
     if (argc == 1) test_pch();
     puts("D0 declaration tests passed");

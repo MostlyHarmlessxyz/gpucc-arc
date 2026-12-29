@@ -239,6 +239,30 @@ int main(void) {
     print("PASS empty statements, direct and shadowed calls, postfix and comma side effects")
 
 
+def parameter_replay(tmp, gpucc):
+    # An identifier in an old-style definition cannot refer to a typedef
+    # introduced later. A repeated array typedef can replace a type in place.
+    cases = [
+        ("int twice(v) { return v+v; } typedef double v;",
+         "return twice(5) != 10;"),
+        ("typedef int A[4]; int get(A *a); typedef int A[4]; "
+         "int get(A *a) { return (*a)[1]; }",
+         "A a = {1,2,3,4}; return get(&a) != 2;"),
+    ]
+    for declarations, body in cases:
+        source = tmp / "parameters.c"
+        source.write_text(f"{declarations}\nint main(void) {{ {body} }}\n")
+        expected = reference(tmp, ["-std=gnu11", "-Wno-implicit-int", source])
+        for mode in ("native", "stack"):
+            exe = tmp / mode
+            env = {**ENV, "GPUCC_XE_PARSER": mode, "GPUCC_TRACE": "1"}
+            log = run([gpucc, "--arch=D", source, "-o", exe], env).stderr
+            require(log.count(b"[TRACE-D0] retrying parameters") == int(mode == "native"),
+                    f"unexpected parameter replay in {mode}: {log!r}")
+            compare(exe, expected)
+    print("PASS parameter replay for late and rebound typedefs")
+
+
 def delimiter_order(tmp, gpucc):
     # Two unmatched closers straddle a 128-item scan boundary. Lane zero
     # sees the later error, so the diagnostic must use the minimum position.
@@ -275,5 +299,7 @@ if __name__ == "__main__":
         variadic_typedefs(Path(directory), compiler)
     with tempfile.TemporaryDirectory(prefix="gpucc-empty-") as directory:
         empty_statements(Path(directory), compiler)
+    with tempfile.TemporaryDirectory(prefix="gpucc-parameters-") as directory:
+        parameter_replay(Path(directory), compiler)
     with tempfile.TemporaryDirectory(prefix="gpucc-delimiters-") as directory:
         delimiter_order(Path(directory), compiler)
