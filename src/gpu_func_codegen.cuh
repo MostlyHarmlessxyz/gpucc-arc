@@ -7477,6 +7477,33 @@ struct FuncCompilerT {
         stmt_terminated = false;
     }
 
+#ifdef GPUCC_XE_NATIVE
+    // NDEBUG and disabled trace macros commonly leave discarded integer
+    // literals in a block. Avoid a recursive statement and expression walk.
+    GPUCC_INLINE bool consume_empty_statement() {
+        const auto k = cur.kind();
+        if (k == TK_SEMI) {
+            ++cur.pos;
+        } else if (k == TK_LPAREN && cur.end - cur.pos >= 5) {
+            const auto* p = cur.kinds + cur.pos;
+            const bool outer = p[1] == TK_LPAREN;
+            const unsigned cast = unsigned(outer);
+            if (p[cast + 1] != TK_VOID || p[cast + 2] != TK_RPAREN) return false;
+            unsigned pos = cast + 3;
+            const bool wrapped = p[pos] == TK_LPAREN;
+            pos += unsigned(wrapped);
+            if (cur.end - cur.pos < pos + 2 + unsigned(wrapped) + cast || p[pos++] != TK_INT)
+                return false;
+            if (wrapped && p[pos++] != TK_RPAREN) return false;
+            if (outer && p[pos++] != TK_RPAREN) return false;
+            if (p[pos] != TK_SEMI) return false;
+            cur.pos += pos + 1;
+        } else return false;
+        stmt_terminated = false;
+        return true;
+    }
+#endif
+
     // ---- Statement Codegen ----
     GPUCC_NOINLINE void gen_stmt(int depth) {
         stmt_terminated = false;
@@ -7581,6 +7608,9 @@ struct FuncCompilerT {
                         block_dead = false;
                     }
                 }
+#ifdef GPUCC_XE_NATIVE
+                if (consume_empty_statement()) continue;
+#endif
                 if (is_local_or_global_type_start()) {
                     gen_local_decl(depth + 1);
                     stmt_terminated = false;
@@ -8260,6 +8290,16 @@ struct FuncCompilerT {
 #endif
         if (unpatched && !err_code) err_code = FC_ERR_JUMP;
 
+#ifdef GPUCC_SYCL
+        // Falling off the end of main returns zero, regardless of the last
+        // discarded expression. Explicit returns jump past this instruction.
+        if (!stmt_terminated && ret_tid == TID_I32) {
+            const auto& fn = env->syms[func_sym_id];
+            if (fn.name_len == 4 && fn.name_hash == decl_fnv1a_cstr("main") &&
+                dev_streq_cstr(tu_str_ptr(*env, cur.src, fn.name_off), 4, "main"))
+                a.mov_ri32(RAX, 0);
+        }
+#endif
         // Epilogue (all return statements jump here!)
         uint32_t epi_pos = a.pos;
         for (uint32_t r = 0; r < num_rets; r++) a.patch_branch(sc->ret_patches[r], epi_pos);
@@ -8460,6 +8500,9 @@ struct FuncCompilerT {
                         block_dead = false;
                     }
                 }
+#ifdef GPUCC_XE_NATIVE
+                if (consume_empty_statement()) continue;
+#endif
                 if (is_local_or_global_type_start()) {
                     par_chunk_abort = true;
                     break;

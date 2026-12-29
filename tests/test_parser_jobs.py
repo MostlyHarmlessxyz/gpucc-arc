@@ -187,6 +187,36 @@ int main(void) { return read_args(7, square, 1.75); }
     print("PASS block-scope typedefs for variadic callbacks and floating arguments")
 
 
+def empty_statements(tmp, gpucc):
+    source = tmp / "empty.c"
+    # The integer and closing parentheses alone do not end a statement.
+    source.write_text(r"""
+extern int printf(const char *, ...);
+static int calls;
+int mark(int digit) { calls = 10 * calls + digit; return digit; }
+int main(void) {
+    int x = 3;
+    ;;; (void)0; (void)mark(1);
+    ((void)0); ((void)(x++));
+    (void)(0); (void)(0 + mark(2));
+    ((void)(0)); ((void)(0)), mark(3);
+    (((void)((0)))); (void)(0, ++x);
+    printf("%d %d\n", x, calls);
+    (void)0;
+}
+""")
+    expected = reference(tmp, [source])
+    for mode in ("stack", "native"):
+        exe = tmp / mode
+        env = {**ENV, "GPUCC_XE_PARSER": mode, "GPUCC_TRACE": "1"}
+        log = run([gpucc, "--arch=D", source, "-o", exe], env).stderr
+        require((b"[TRACE-D1] native workers=" in log) == (mode == "native") and
+                b"native stack limit" not in log and b"replaying wave" not in log,
+                f"unexpected {mode} dispatch for empty statements: {log!r}")
+        compare(exe, expected)
+    print("PASS empty statements and side effects next to discarded literals")
+
+
 def delimiter_order(tmp, gpucc):
     # Two unmatched closers straddle a 128-item scan boundary. Lane zero
     # sees the later error, so the diagnostic must use the minimum position.
@@ -221,5 +251,7 @@ if __name__ == "__main__":
         check_scheduling(Path(directory), compiler)
     with tempfile.TemporaryDirectory(prefix="gpucc-variadic-") as directory:
         variadic_typedefs(Path(directory), compiler)
+    with tempfile.TemporaryDirectory(prefix="gpucc-empty-") as directory:
+        empty_statements(Path(directory), compiler)
     with tempfile.TemporaryDirectory(prefix="gpucc-delimiters-") as directory:
         delimiter_order(Path(directory), compiler)
