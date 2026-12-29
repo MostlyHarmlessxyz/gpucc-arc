@@ -1,5 +1,7 @@
 #pragma once
 
+#include "daemon_security.h"
+
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -101,6 +103,14 @@ static inline bool read_str_fd(int fd, std::string& out, size_t& rem_bytes) {
     return true;
 }
 
+static inline void send_error_response(int fd, const std::string& msg) {
+    std::vector<uint8_t> resp;
+    write_u32(resp, 1u);
+    write_str(resp, "");
+    write_str(resp, msg);
+    write_all_fd(fd, resp.data(), resp.size());
+}
+
 static inline bool read_daemon_compile_request(int fd,
                                                DaemonCompileRequest& req,
                                                size_t max_bytes = MAX_DAEMON_REQ_BYTES) {
@@ -112,6 +122,10 @@ static inline bool read_daemon_compile_request(int fd,
     uint32_t nenv = 0;
     if (!read_str_fd(fd, req.cwd, rem_bytes) || !read_u32_fd(fd, nenv)) return false;
     if (nenv > MAX_DAEMON_ENVS) return false;
+    if (nenv > GPUCC_DAEMON_ENV_KEY_COUNT) {
+        send_error_response(fd, "gpucc: daemon rejected request: too many environment variables\n");
+        return false;
+    }
 
     for (uint32_t i = 0; i < nenv; i++) {
         std::string key, val;

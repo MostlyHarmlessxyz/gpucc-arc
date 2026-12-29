@@ -53,10 +53,16 @@ all: build/gpucc build/gpucc-client
 build $(OBJDIR):
 	mkdir -p $@
 
-build/gpucc-client: src/gpucc_client.c | build
+build/gpucc-client: src/gpucc_client.c src/daemon_security.h | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
-build/test_daemon_ipc: tests/test_daemon_ipc.cpp src/daemon_ipc.hpp | build
+build/test_daemon_security: tests/test_daemon_security.cpp src/daemon_security.h | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Isrc $< -o $@
+
+test-daemon-security: build/test_daemon_security build/gpucc-client
+	./build/test_daemon_security ./build/gpucc-client
+
+build/test_daemon_ipc: tests/test_daemon_ipc.cpp src/daemon_ipc.hpp src/daemon_security.h | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread $< -o $@
 
 test-daemon-ipc: build/test_daemon_ipc build/gpucc-client
@@ -202,4 +208,4 @@ clean:
 	rm -rf build/sycl build/cuda
 	rm -f build/*.o build/gpucc build/gpucc-client build/test_*
 
-.PHONY: all test clean FORCE
+.PHONY: all test test-daemon-security clean FORCE
