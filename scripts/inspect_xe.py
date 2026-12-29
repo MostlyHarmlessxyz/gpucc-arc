@@ -3,7 +3,9 @@
 
 Pass a D0 or D1 directory, or the *_entry_*.asm file itself. Instruction
 sites include all paths, even cold ones. Use the stage timers for runtime
-comparisons. Spill and fill counts include saves across calls.
+comparisons. Spill and fill counts include saves across calls. The byte
+columns sum the encoded payload widths once per site, without weighting
+by how many times each path executes.
 """
 import argparse
 from collections import Counter
@@ -12,6 +14,9 @@ import re
 import subprocess
 
 from check_xe_stack import CALL, require
+
+
+FP_MESSAGE = re.compile(r"(load|store)\.ugm\.d32x(8|16|32|64)t\.a32")
 
 
 def routines(path):
@@ -61,10 +66,14 @@ def count_sites(lines, kernel, labels):
             match = CALL.search(code)
             require(match, f"unknown call format on line {number}")
             current["stack" if match[1] == "r127.0" else "local"] += 1
-        if "spill to FP[" in comment:
-            current["spill"] += 1
-        if "fill from FP[" in comment:
-            current["fill"] += 1
+        if "spill to FP[" in comment or "fill from FP[" in comment:
+            spill = "spill to FP[" in comment
+            match = FP_MESSAGE.fullmatch(op)
+            require(match and match[1] == ("store" if spill else "load"),
+                    f"unknown frame transfer on line {number}: {op}")
+            key = "spill" if spill else "fill"
+            current[key] += 1
+            current[key + "_B"] += 4 * int(match[2])
     total = sum(counts.values(), Counter())
     require(starts.keys() == counts.keys(), f"{kernel}: missing targets {counts.keys() - starts.keys()}")
     require(expected == total["insn"], f"{kernel}: counted {total['insn']} instructions, expected {expected}")
@@ -82,7 +91,7 @@ def inspect(path, top):
     labels = sorted(counts, key=lambda k: (-counts[k]["insn"], starts[k]))[:top]
     symbols = [re.sub(r"_GenXClone(?:_\d+)?$", "", re.sub(r"^L_f\d+_", "", k)) for k in labels]
     names = subprocess.check_output(["c++filt", "--no-params", *symbols], text=True).splitlines() if labels else []
-    columns = ("insn", "load", "byte", "store", "spill", "fill", "sync", "stack", "local")
+    columns = ("insn", "load", "byte", "store", "spill", "fill", "spill_B", "fill_B", "sync", "stack", "local")
     print(path)
     print(" ".join(f"{key:>7}" for key in columns), "   line  function")
     print(" ".join(f"{total[key]:7}" for key in columns), f"      -  {kernel} (total)")
