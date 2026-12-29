@@ -1,14 +1,18 @@
 #pragma once
 #include "gpu_pp_vfs.cuh"
+#include "gpu_pp_conditions.hpp"
 #include "gpu_pp_split.cuh"
 #include "gpu_algorithms.hpp"
 
 namespace gpu::pp {
 
+class Conditions;
+
 // Pass 0 runs once for the uploaded VFS. Only tables used by the template
 // and TU passes live in the cache. Per-chunk and tile workspaces are transient.
 struct Index {
     DeviceBuffer<VfsDirEntry> dirs;
+    DeviceBuffer<IfBcInst> conditions;
     DeviceBuffer<uint32_t> first, last, base_line, predefs, global_bloom, gap_count, gap_offset;
     DeviceBuffer<uint8_t> pure_guard;
     DeviceBuffer<VfsMacroDef> defs;
@@ -80,6 +84,26 @@ inline void Index::build(const GpuVfs& vfs, AlgorithmScratch& scratch) {
     k_vfs_classify_gaps(vfs, dirs.data(), owner.data(), first.data(), n_dirs, global_bloom.data(), heavy.data());
     split(vfs, scratch, owner.data(), heavy.data(), states.data(), lines.data());
     gpu::wait(k_vfs_link_if_and_guards(vfs, dirs.data(), first.data(), last.data(), undef.data(), pure_guard.data()));
+
+    // Fold only after include-guard detection. A negative global Bloom
+    // lookup rules out a definition in every file and on the command line.
+    const size_t slots = checked_mul(n_dirs, max_terms);
+    if (!slots || checked_bytes<IfBcInst>(slots) > std::min(caps().max_alloc_bytes,
+                                                            memory_budget().available_bytes / 8)) return;
+    auto* code = conditions.ensure(slots);
+    auto* entries = dirs.data();
+    auto* bloom = global_bloom.data();
+    KernelTimer::record(q.parallel_for<Conditions>(sycl::range<1>(n_dirs), [=](sycl::id<1> id) {
+        auto& dir = entries[id[0]];
+        if (dir.kind == DIR_IFDEF || dir.kind == DIR_IFNDEF) {
+            if (!bloom_test(bloom, PP_GBLOOM_MASK, dir.arg_hash))
+                dir.kind = dir.kind == DIR_IFDEF ? DIR_IF_0 : DIR_IF_1;
+        } else if (dir.kind == DIR_IF || dir.kind == DIR_ELIF) {
+            const uint32_t off = uint32_t(id[0] * max_terms);
+            dir.macro_def_id = dir._pad[0] && compile_condition(dir, vfs.d_data, code + off)
+                               ? off : UINT32_MAX;
+        }
+    }));
 }
 
 inline void Index::macros(const GpuVfs& vfs, const int32_t* owner, uint32_t* undef, uint32_t* heavy) {

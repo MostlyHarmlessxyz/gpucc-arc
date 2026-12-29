@@ -339,6 +339,10 @@ def daemon(tmp, gpucc, client):
         profile(result, 32, pchs=2, daemon=True)
         hits = re.findall(rb"Tier-(\d+) VRAM PCH cache HIT", result.stderr)
         require(hits == ([] if tier is None else [str(tier).encode()]), result.stderr.decode())
+        if b"Device=Intel" in result.stdout:
+            plans = re.findall(rb"\[TRACE-PP\] plan (hit|miss) tus=32 ", result.stderr)
+            require(plans == [b"hit" if tier == 1 else b"miss"], result.stderr.decode())
+            require(b"[TRACE-PP] expansion chunks=" in result.stderr, "macro expansion was skipped")
         compare(exe, expected)
 
     server = subprocess.Popen([gpucc, "--daemon", "--daemon-sock", sock], cwd=ROOT, env=env)

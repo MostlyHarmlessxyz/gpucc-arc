@@ -4621,10 +4621,9 @@ GPUCC_NOINLINE int pp_if_eval_special_func(
     PpIfVal& out_val, int32_t& out_push_mid)
 {
     if (m.flags & VMD_FUNC_CONST) {
-        if (m.body_len > 0 && pp_parse_simple_int_lit(sh->text + m.body_off, m.body_len, out_val)) {
-            return 1;
-        }
-        return 0;
+        if (!(m.extra_flags & VMDX_FUNC_CONST_INT)) return 0;
+        out_val = {m.simple_int_val, bool(m.extra_flags & VMDX_INT_UNSIGNED)};
+        return 1;
     }
     uint8_t ifk = m.if_kind;
     if (ifk >= IFK_IS_ENABLED && ifk <= IFK_IS_REACHABLE) {
@@ -4686,10 +4685,8 @@ GPUCC_NOINLINE int pp_if_eval_special_func(
             int32_t kmid = pp_if_lookup_active(st, sh, nm, nlen, fnv1a_hash(nm, nlen));
             if (kmid < 0) { ov = 0; return true; }
             const VfsMacroDef& dm = sh->defs[st->macros[kmid].def_id];
-            PpIfVal tv;
-            if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT) &&
-                pp_parse_simple_int_lit(sh->text + dm.body_off, dm.body_len, tv)) {
-                ov = tv.val; return true;
+            if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT)) {
+                ov = dm.simple_int_val; return true;
             }
             return false;
         };
@@ -4713,8 +4710,8 @@ GPUCC_NOINLINE int pp_if_eval_special_func(
         int32_t pmid = pp_if_lookup_active(st, sh, pbuf, pl + al, fnv1a_hash(pbuf, pl + al));
         if (pmid < 0) { out_val = {0, false}; return 1; }
         const VfsMacroDef& dm = sh->defs[st->macros[pmid].def_id];
-        if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT) &&
-            pp_parse_simple_int_lit(sh->text + dm.body_off, dm.body_len, out_val)) {
+        if (dm.num_params < 0 && (dm.flags & VMD_SIMPLE_INT)) {
+            out_val = {dm.simple_int_val, bool(dm.extra_flags & VMDX_INT_UNSIGNED)};
             return 1;
         }
         if (dm.num_params < 0 && !(dm.flags & VMD_HAS_HASH)) {
@@ -4878,12 +4875,9 @@ GPUCC_NOINLINE bool pp_eval_if_iterative(
                         if (m.num_params < 0) {
                             if (m.flags & VMD_EMPTY) continue;
                             if (m.flags & VMD_SIMPLE_INT) {
-                                PpIfVal sv;
-                                if (pp_parse_simple_int_lit(sh->text + m.body_off, m.body_len, sv)) {
-                                    if (!push_val(sv.val, sv.is_u)) return false;
-                                    expect_val = false;
-                                    continue;
-                                }
+                                if (!push_val(m.simple_int_val, m.extra_flags & VMDX_INT_UNSIGNED)) return false;
+                                expect_val = false;
+                                continue;
                             }
                             if (!(m.flags & VMD_HAS_HASH) && csp < 3) {
                                 cstk[csp++] = {s, n, p, cur_mid};
@@ -5616,11 +5610,8 @@ GPUCC_NOINLINE int64_t pp_eval_if_expr(
                 }
                 const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
                 if (m.num_params < 0 && (m.flags & VMD_SIMPLE_INT)) {
-                    PpIfVal sv;
-                    if (pp_parse_simple_int_lit(sh.text + m.body_off, m.body_len, sv)) {
-                        if (p_dir_cnt) (*p_dir_cnt)++;
-                        return neg ? (sv.val == 0 ? 1 : 0) : sv.val;
-                    }
+                    if (p_dir_cnt) (*p_dir_cnt)++;
+                    return neg ? (m.simple_int_val == 0 ? 1 : 0) : m.simple_int_val;
                 }
             }
         }

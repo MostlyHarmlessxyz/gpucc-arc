@@ -64,9 +64,15 @@ struct Cache {
     const char* data = nullptr;
     uint32_t forced_size = 0;
 
+    // The VFS cache owns exactly one wave's macro epochs and split list.
+    // Root order and PCH slots are the only per-wave inputs to the interpreter.
+    std::vector<int32_t> planned_files;
+    std::vector<int8_t> planned_pchs;
+    uint32_t planned_chunks = 0;
+
     PpVfsShared shared() const {
         return {index.defs.data(), index.params.data(), index.text.data(), forced_text.data(), forced_size,
-                nullptr, index.segments.data()};
+                index.conditions.data(), index.segments.data()};
     }
 
     void clone(PpTuState* dst, const int8_t* ids, uint32_t n, uint32_t words) {
@@ -112,10 +118,9 @@ struct Cache {
         struct alignas(16) Stack {
             PpIncFrame files[PP_MAX_INC_DEPTH];
             uint32_t branches[PP_MAX_IF_DEPTH];
-            int64_t values[16];
             char bytes[256 * 1024];
         };
-        const size_t workers = worker_count(n, 1, 16, 0, sizeof(Stack));
+        const size_t workers = worker_count(n, 1, 8, 0, sizeof(Stack));
         auto stacks = reinterpret_cast<Stack*>(scratch.ensure(checked_mul(workers, sizeof(Stack))));
         uint32_t limit = std::min(65536u, std::max(256u, nd + 32));
         for (;;) {
@@ -127,8 +132,8 @@ struct Cache {
             } else {
                 clone(states, ids, n, words);
             }
-            gpu::KernelTimer::record(queue().parallel_for<Skeleton>(sycl::nd_range<1>(workers, 1),
-                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto event = KernelTimer::record(queue().parallel_for<Skeleton>(sycl::nd_range<1>(workers, 1),
+                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
                 auto& stack = stacks[item.get_global_linear_id()];
                 for (size_t t = item.get_global_linear_id(); t < n; t += workers) {
                     PpScratch tmp{stack.bytes, 0, sizeof(stack.bytes)};
@@ -139,7 +144,7 @@ struct Cache {
                         run_pp_skeleton_one(t, tmpl ? -1 : tus[t].vfs_file_id, tmpl, vfs, sh, state, tmp,
                                             dirs, nd, begin, end, lines, guards, defs, np,
                                             chunks + t*limit, limit, count, stack.files, stack.branches,
-                                            nullptr, ids && ids[t] >= 0, nullptr, {}, stack.values);
+                                            ids && ids[t] >= 0);
                     states[t] = state;
                     sizes[t] = count;
                     status[t] = state.err_code ? state.err_code : tmp.err_code;
@@ -147,6 +152,9 @@ struct Cache {
             }));
             std::vector<int32_t> result(n);
             gpu::memcpy(result.data(), status, n * sizeof(int32_t));
+            if (std::getenv("GPUCC_TRACE"))
+                std::fprintf(stderr, "[TRACE-PP] directives template=%d tus=%u time=%.3fms\n",
+                             tmpl, n, elapsed_ms(event));
             bool retry = false;
             for (uint32_t t = 0; t < n; ++t) {
                 if (result[t] == PP_ERR_CHUNKS && limit < 65536) retry = true;
@@ -193,13 +201,15 @@ struct Cache {
         auto where = starts.ensure(n);
         struct Progress {
             uint64_t used;
-            uint32_t needed;
+            uint32_t needed, next;
             int32_t error;
             uint32_t tu;
         };
         DeviceBuffer<Progress> progress;
         auto result = progress.ensure(1);
-        uint32_t output_bytes = 384 * 1024;
+        // Most inputs are short split pieces. Grow on overflow before any
+        // result is published. A large expansion can also reduce the pool.
+        uint32_t output_bytes = 16 * 1024;
         size_t stage_bytes = std::clamp<size_t>(size_t(n) * 4096, 1 << 16, 8 << 20);
         constexpr uint32_t stack_bytes = sizeof(PpIterFrame) * PP_ITER_MAX_STK;
         constexpr uint32_t scratch_bytes = 256 * 1024;
@@ -207,19 +217,22 @@ struct Cache {
             auto buf = stage.ensure(stage_bytes);
             size_t cap = stage.capacity();
             size_t stride = align_up(size_t(output_bytes) + stack_bytes + scratch_bytes, 16);
-            size_t wanted = worker_count(n, 1, 16, 0, 0);
+            size_t wanted = worker_count(n, 1, 8, 0, 0);
             const size_t room = std::min(caps().max_alloc_bytes,
                                          checked_add(memory_budget().available_bytes / 2, scratch.capacity()));
             size_t workers = std::min(wanted, room / stride);
             if (!workers) throw MemoryError("preprocessor expansion cannot fit one worker");
             auto work = scratch.ensure(checked_mul(workers, stride));
             queue().memset(result, 0, sizeof(Progress));
-            gpu::KernelTimer::record(queue().parallel_for<Expand>(sycl::nd_range<1>(workers, 1),
-                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            auto event = KernelTimer::record(queue().parallel_for<Expand>(sycl::nd_range<1>(workers, 1),
+                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
                 auto base = work + item.get_global_linear_id() * stride;
                 auto stack = reinterpret_cast<PpIterFrame*>(base);
                 auto tmp = base + stack_bytes + scratch_bytes;
-                for (size_t i = item.get_global_linear_id(); i < n; i += workers) {
+                // Claim later chunks as workers finish. Indexed lengths and
+                // positions keep output in source order, including continuations.
+                for (size_t i = item.get_global_linear_id(); i < n;
+                     i = workers < n ? workers + atomic_add(&result->next, 1u) : n) {
                     const auto c = chunks[i];
                     if (c.flags & CHK_CONT_PREV) { len[i] = 0; continue; }
                     if (c.flags & CHK_TU_END) { len[i] = 1; continue; }
@@ -274,11 +287,15 @@ struct Cache {
                 }
             }));
             auto done = read(result);
+            if (std::getenv("GPUCC_TRACE"))
+                std::fprintf(stderr, "[TRACE-PP] expansion chunks=%u workers=%zu output=%u time=%.3fms\n",
+                             n, workers, output_bytes, elapsed_ms(event));
             if (done.error)
                 throw std::runtime_error("preprocessor expansion TU " + std::to_string(done.tu) +
                                          ": " + pp_error_message(done.error));
             if (done.used <= cap && !done.needed) break;
-            if (done.needed) output_bytes = checked_offset(align_up(done.needed, 64), INT32_MAX);
+            if (done.needed)
+                output_bytes = checked_offset(align_up(std::max(384u * 1024, done.needed), 64), INT32_MAX);
             if (done.used > cap) stage_bytes = checked_offset(done.used, INT32_MAX);
         }
         queue().fill(len + n, uint64_t(0), 1);
@@ -325,9 +342,31 @@ struct Cache {
     void run(const GpuVfs& vfs, TuDesc* tus, uint32_t n, TokenStreamSoA* tokens,
              bool save_pchs, const int8_t* ids) {
         auto& pool = save_pchs ? pchs : wave;
-        const auto limit = skeleton(vfs, tus, n, ids, pool);
-        if (!tokens) return; // Refresh macro state only.
-        const uint32_t total = partition(n, limit);
+        uint32_t total;
+        if (save_pchs) {
+            // Refresh and save both change the state behind a PCH slot.
+            planned_chunks = 0;
+            const auto limit = skeleton(vfs, tus, n, ids, pool);
+            if (!tokens) return;
+            total = partition(n, limit);
+        } else {
+            std::vector<TuDesc> desc(n);
+            gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
+            std::vector<int32_t> files(n);
+            for (uint32_t i = 0; i < n; ++i) files[i] = desc[i].vfs_file_id;
+            std::vector<int8_t> mapping(ids ? n : 0);
+            if (ids) gpu::memcpy(mapping.data(), ids, n);
+            const bool hit = planned_chunks && files == planned_files && mapping == planned_pchs;
+            if (!hit) {
+                const auto limit = skeleton(vfs, tus, n, ids, pool);
+                planned_chunks = partition(n, limit);
+                planned_files = std::move(files);
+                planned_pchs = std::move(mapping);
+            }
+            total = planned_chunks;
+            if (std::getenv("GPUCC_TRACE"))
+                std::fprintf(stderr, "[TRACE-PP] plan %s tus=%u chunks=%u\n", hit ? "hit" : "miss", n, total);
+        }
         const uint32_t bytes = expand(vfs, split.data(), total, pool.states.data());
         if (bytes + 64 > tokens->src_cap) {
             tokens->src_cap = tokens->src_size = 0;

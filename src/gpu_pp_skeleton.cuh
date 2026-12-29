@@ -1,5 +1,8 @@
 #pragma once
 #include "gpu_pp_expand.cuh"
+#ifdef GPUCC_SYCL
+#include "gpu_pp_conditions.hpp"
+#endif
 
 // ============================================================
 // Pass 1: Persistent Work-Stealing O(1) Directive-Jumping Skeleton
@@ -125,6 +128,16 @@ GPUCC_NOINLINE void run_pp_skeleton_one(
     uint32_t& out_nchunks,
     PpIncFrame* inc_stk,
     uint32_t* if_endif_stk,
+#ifdef GPUCC_SYCL
+    bool skip_tmpl_blob)
+{
+    // The SYCL path reuses the whole wave's directive plan. Keep CUDA's
+    // optional recording, counters and bytecode out of this scalar kernel.
+    constexpr uint32_t* d_p1_prof = nullptr;
+    constexpr uint32_t* d_tmpl_fids = nullptr;
+    constexpr PpP1HdrCache p1h{};
+    constexpr PpIfFbCache iffb{};
+#else
     uint32_t* d_tmpl_fids = nullptr,
     bool skip_tmpl_blob = false,
     uint32_t* d_p1_prof = nullptr,
@@ -132,6 +145,7 @@ GPUCC_NOINLINE void run_pp_skeleton_one(
     int64_t* s_if_vals = nullptr,
     PpIfFbCache iffb = {})
 {
+#endif
     uint32_t nchunks = 0;
     uint64_t t_tu0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
     uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0, t_if_fb = 0;
@@ -208,8 +222,10 @@ GPUCC_NOINLINE void run_pp_skeleton_one(
     int inc_sp = 0;
     int if_sp  = 0;
     uint32_t total_includes = 0;
+#ifndef GPUCC_SYCL
     PpIfFastCache if_fc;
     if_fc.init();
+#endif
 
     // Cross-#if/#else/#endif unbalanced-paren macro continuation state (e.g. malloc(\n#ifdef...\n#else...\n#endif\n);)
     int      cont_pbal   = 0;
@@ -422,6 +438,7 @@ GPUCC_NOINLINE void run_pp_skeleton_one(
     while (inc_sp > 0 && !scr.err_code && !st.err_code) {
         PpIncFrame& fr = inc_stk[inc_sp - 1];
 
+#ifndef GPUCC_SYCL
         // Ultra-fast tight-loop ftlc-style header macro-batch replay (ZERO d_dirs reads, ZERO #if evals!)
         if (fr.act_end > 0u) {
             uint32_t aidx = fr.act_idx;
@@ -478,6 +495,7 @@ GPUCC_NOINLINE void run_pp_skeleton_one(
             continue;
         }
 
+#endif
         if (fr.dir_idx >= fr.dir_end) {
             if (fr.pos < fr.len) {
                 uint32_t tail_did = (fr.file_id >= 0) ? (total_dirs + (uint32_t)fr.file_id) : UINT32_MAX;
@@ -694,6 +712,7 @@ GPUCC_NOINLINE void run_pp_skeleton_one(
                     uint32_t* p_fc = d_p1_prof ? &n_if_fb  : nullptr;
                     uint64_t* p_fk = d_p1_prof ? &t_if_fb  : nullptr;
                     uint64_t prev_fk = t_if_fb;
+#ifndef GPUCC_SYCL
                     int64_t bc_val = 0;
                     if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
                         pp_eval_if_bc(st, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals)) {
@@ -743,7 +762,13 @@ GPUCC_NOINLINE void run_pp_skeleton_one(
                                 }
                             }
                         }
-                    } else if (bd._pad[0] != 0) {
+                    } else
+#else
+                    if (gpu::pp::test_condition(bd, st, sh, vfs.d_data, cond)) {
+                        // A complete chain was evaluated against the active definitions.
+                    } else
+#endif
+                    if (bd._pad[0] != 0) {
                         if (rec_this_if) rec_ok = false;
                         // Clean single-line #if/#elif (no comments, no \\\n): ZERO scr.alloc, ZERO pp_strip_comments_and_splice!
                         int64_t ev = pp_eval_if_expr(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,

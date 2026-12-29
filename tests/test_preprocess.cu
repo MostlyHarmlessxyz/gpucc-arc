@@ -185,6 +185,19 @@ void test_small() {
     expect(out[1], "int forced=5;int branch=1;int other=7;", "conditional directives and isolation");
     expect(out[2], "int forced=5;int conditional=5;", "directives inside a macro call");
     check(batch.run("warm") == out, "warm preprocessing changed bytes");
+#ifdef GPUCC_SYCL
+    if (!dump_pp) {
+        // All requests use the same uploaded files and the same wave size.
+        // An ID permutation or duplicate still changes the macro epochs.
+        const auto saved = batch.files;
+        batch.files = {saved[2], saved[1], saved[0]};
+        check(batch.run("reordered") == Strings{out[2], out[1], out[0]}, "reordered file IDs");
+        batch.files = {saved[1], saved[1], saved[0]};
+        check(batch.run("duplicates") == Strings{out[1], out[1], out[0]}, "duplicate file IDs");
+        batch.files = saved;
+        check(batch.run("restored") == out, "original file order");
+    }
+#endif
     pp_invalidate_cache();
     check(batch.run("cold") == out, "cache invalidation changed bytes");
 
@@ -239,6 +252,18 @@ void test_pch() {
             for (int g = 0; g < 2; ++g) expect(saved[ids[g]], markers[g], label + " header");
         }
         Strings tails = batch.run(label + "-tails", Mode::normal, ids);
+#ifdef GPUCC_SYCL
+        if (!dump_pp) {
+            check(batch.run(label + "-warm", Mode::normal, ids) == tails, "repeated PCH mapping");
+            auto partial = ids;
+            partial[0] = -1;
+            auto mixed = batch.run(label + "-mixed", Mode::normal, partial);
+            check(mixed[0] != tails[0] && mixed[1] == tails[1], "changed PCH mapping");
+            check(batch.run(label + "-mapped", Mode::normal, ids) == tails, "restored PCH mapping");
+            batch.run(label + "-refresh-again", Mode::refresh);
+            check(batch.run(label + "-after-refresh", Mode::normal, ids) == tails, "PCH refresh");
+        }
+#endif
         Strings full = batch.run(label + "-full");
         for (size_t i = 0; i < ids.size(); ++i) {
             std::string value = i % 2 ? "53" : (pass == 2 ? "71" : "37");
