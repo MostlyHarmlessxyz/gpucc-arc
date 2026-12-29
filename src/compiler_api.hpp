@@ -15,6 +15,7 @@ struct OutputSink {
     std::vector<std::string> rel_names; // basenames for openat() and GNU ar member names
     int dir_fd = -1;                    // >= 0 when writing into --outdir via openat()
     std::string archive_path;           // non-empty when --emit-archive <file.a> is used
+    bool precreated = false;            // true when OutdirPrecreator already created 0-byte files
 };
 
 // Fast Zero-Copy GNU `ar` archive writer via writev() (1 sequential pass, ZERO 100MB buffer copy!)
