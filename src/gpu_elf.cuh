@@ -187,8 +187,49 @@ struct ElfLayoutStorage {
     uint32_t fn_off[256];
     uint32_t fn_roff[256];
     uint8_t  fn_sec[256];
+    uint32_t cd_doff[MAX_CDATA_ITEMS_TU];
+    uint32_t cd_idx[MAX_CDATA_ITEMS_TU];
+    uint32_t cd_count;
+    uint32_t cd_overflow;
+    uint32_t asm_overflow;
     uint32_t tot_loc, tot_glb, tot_str;
 };
+
+static constexpr uint32_t ELF_ASM_HASH_PROBE_LIMIT = 128u;
+
+GPUCC_INLINE int32_t elf_find_asm_linear(
+    const TuEnv& env, const char* d_src, uint32_t nsyms, const char* name, uint32_t len)
+{
+    int32_t best = -1;
+    for (uint32_t k = 0u; k < nsyms; ++k) {
+        const SymRec& candidate = env.syms[k];
+        if (candidate.asm_name_len == len &&
+            dev_streq(tu_str_ptr(env, d_src, candidate.asm_name_off), len, name, len)) {
+            if (!candidate.is_alias && candidate.is_defined) return (int32_t)k;
+            if (best < 0) best = (int32_t)k;
+        }
+    }
+    return best;
+}
+
+GPUCC_INLINE int32_t elf_find_asm_hash(
+    const TuEnv& env, const char* d_src, uint64_t h, const char* name, uint32_t len)
+{
+    uint32_t mask = TU_SYM_HASH_CAP - 1u;
+    uint32_t slot = (uint32_t)(h & mask);
+    int32_t best = -1;
+    for (uint32_t p = 0u; p < ELF_ASM_HASH_PROBE_LIMIT; ++p) {
+        int32_t cand = env.tag_hash[(slot + p) & mask];
+        if (cand < 0) break;
+        const SymRec& cs = env.syms[cand];
+        if (cs.asm_name_len == len &&
+            dev_streq(tu_str_ptr(env, d_src, cs.asm_name_off), len, name, len)) {
+            if (!cs.is_alias && cs.is_defined) return cand;
+            if (best < 0) best = cand;
+        }
+    }
+    return best;
+}
 
 struct ElfEmitStorage {
     uint32_t warp[8];
@@ -366,6 +407,9 @@ GPUCC_ELF_KERNEL k_elf_layout_tus(
         local.trelocs = 0u;
         local.drelocs = 0u;
         local.has_cust_exec = 0u;
+        local.cd_count = 0u;
+        local.cd_overflow = 0u;
+        local.asm_overflow = 0u;
     }
     for (uint32_t c = tid; c < nc; c += 256u) {
         local.csec_size[c]  = 0u;
@@ -488,9 +532,11 @@ GPUCC_ELF_KERNEL k_elf_layout_tus(
     }
 
     // 2. Pack custom data/bss section items sequentially with alignment (ncd <= 512)
+    //    and build a shared-memory index sorted by data_off for O(log ncd) reloc remapping.
     uint32_t ncd = (env.cdata_items && env.num_cdata_items <= env.max_cdata_items)
                    ? env.num_cdata_items : (env.cdata_items ? env.max_cdata_items : 0u);
     if (ncd > 0u && tid == 0u) {
+        uint32_t cd_n = 0u;
         for (uint32_t i = 0u; i < ncd; i++) {
             CustomDataItem& it = env.cdata_items[i];
             if (it.sec_idx >= nc) continue;
@@ -503,7 +549,29 @@ GPUCC_ELF_KERNEL k_elf_layout_tus(
                 env.syms[it.sym_id].val = (int64_t)sz;
             }
             local.csec_size[cidx] = sz + it.size;
+            if (it.data_off != UINT32_MAX && it.size > 0u) {
+                if (cd_n < MAX_CDATA_ITEMS_TU) {
+                    uint32_t doff = it.data_off;
+                    if (cd_n == 0u || doff >= local.cd_doff[cd_n - 1u]) {
+                        local.cd_doff[cd_n] = doff;
+                        local.cd_idx[cd_n]  = i;
+                    } else {
+                        uint32_t pos = cd_n;
+                        while (pos > 0u && local.cd_doff[pos - 1u] > doff) {
+                            local.cd_doff[pos] = local.cd_doff[pos - 1u];
+                            local.cd_idx[pos]  = local.cd_idx[pos - 1u];
+                            --pos;
+                        }
+                        local.cd_doff[pos] = doff;
+                        local.cd_idx[pos]  = i;
+                    }
+                    cd_n++;
+                } else {
+                    local.cd_overflow = 1u;
+                }
+            }
         }
+        local.cd_count = cd_n;
     }
     group.sync();
 
@@ -512,18 +580,37 @@ GPUCC_ELF_KERNEL k_elf_layout_tus(
     if (nc == 0u) {
         if (tid == 0u) local.drelocs = ndr;
     } else if (ndr > 0u) {
+        uint32_t cd_n = local.cd_count;
+        bool cd_use_bsearch = (local.cd_overflow == 0u);
         uint32_t my_dr = 0u;
         for (uint32_t r = tid; r < ndr; r += 256u) {
             RelocRec& rr = env.data_relocs[r];
             if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
                 uint8_t cidx = rr.src_sec - SEC_FIRST_CUSTOM;
                 elf_add(local.csec_reloc[cidx], 1u);
-                for (uint32_t i = 0u; i < ncd; i++) {
-                    const CustomDataItem& it = env.cdata_items[i];
-                    if (it.sec_idx == cidx && it.data_off != UINT32_MAX &&
-                        rr.offset >= it.data_off && rr.offset < it.data_off + it.size) {
-                        rr.offset = it.sec_off + (rr.offset - it.data_off);
-                        break;
+                if (cd_use_bsearch) {
+                    if (cd_n > 0u) {
+                        uint32_t lo = 0u, hi = cd_n;
+                        while (lo < hi) {
+                            uint32_t mid = lo + ((hi - lo) >> 1);
+                            if (local.cd_doff[mid] <= rr.offset) lo = mid + 1u;
+                            else hi = mid;
+                        }
+                        if (lo > 0u) {
+                            const CustomDataItem& it = env.cdata_items[local.cd_idx[lo - 1u]];
+                            if (it.sec_idx == cidx && (rr.offset - it.data_off) < it.size) {
+                                rr.offset = it.sec_off + (rr.offset - it.data_off);
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < ncd; i++) {
+                        const CustomDataItem& it = env.cdata_items[i];
+                        if (it.sec_idx == cidx && it.data_off != UINT32_MAX &&
+                            rr.offset >= it.data_off && (rr.offset - it.data_off) < it.size) {
+                            rr.offset = it.sec_off + (rr.offset - it.data_off);
+                            break;
+                        }
                     }
                 }
             } else {
@@ -546,30 +633,30 @@ GPUCC_ELF_KERNEL k_elf_layout_tus(
     // 4 & 5 FUSED: Parallel alias resolution + ELF symbol & strtab counting in ONE pass!
     uint32_t nsyms = env.num_syms;
     uint32_t my_loc = 0u, my_glb = 0u, my_str = 0u;
+    bool my_asm_miss = false;
     for (uint32_t i = tid; i < nsyms; i += 256u) {
         SymRec& s = env.syms[i];
         if (s.is_alias && s.alias_len > 0u) {
             // Follow immutable alias names, never another lane's in-progress
             // definition. The symbol count bounds malformed cycles.
             const SymRec* target = &s;
+            bool missed = false;
             for (uint32_t depth = 0u; depth < nsyms; ++depth) {
                 const char* name = tu_str_ptr(env, d_src, target->alias_off);
                 uint32_t len = target->alias_len;
                 int32_t id = tu_find_sym_ro(env, d_src, env.sym_hash, fnv1a_hash(name, len), name, len);
                 if (id < 0) {
-                    for (uint32_t k = 0u; k < nsyms; ++k) {
-                        const SymRec& candidate = env.syms[k];
-                        if (candidate.asm_name_len == len &&
-                            dev_streq(tu_str_ptr(env, d_src, candidate.asm_name_off), len, name, len)) {
-                            id = (int32_t)k;
-                            break;
-                        }
-                    }
+                    missed = true;
+                    break;
                 }
-                target = id < 0 ? nullptr : &env.syms[id];
-                if (!target || !target->is_alias || !target->alias_len) break;
+                target = &env.syms[id];
+                if (!target->is_alias || !target->alias_len) break;
             }
-            if (target && (!target->is_alias || !target->alias_len) && target->is_defined) {
+            if (missed) {
+                my_asm_miss = true;
+                s.is_defined = 0;
+                s.section = SEC_UNDEF;
+            } else if (target && (!target->is_alias || !target->alias_len) && target->is_defined) {
                 s.section = target->section;
                 s.val = target->val;
                 s.is_defined = 1;
@@ -585,6 +672,64 @@ GPUCC_ELF_KERNEL k_elf_layout_tus(
         uint32_t alen = gpu::load(&s.asm_name_len);
         uint32_t nlen = (alen > 0u) ? alen : gpu::load(&s.name_len);
         my_str += nlen + 1u;
+    }
+
+    // Lazy O(S + A) asm_name resolution pass: only runs if an alias missed env.sym_hash.
+    if (group.any(my_asm_miss)) {
+        bool use_hash = (env.tag_hash != nullptr);
+        if (use_hash) {
+            uint32_t mask = TU_SYM_HASH_CAP - 1u;
+            for (uint32_t slot = tid; slot < TU_SYM_HASH_CAP; slot += 256u) {
+                env.tag_hash[slot] = -1;
+            }
+            if (tid == 0u) local.asm_overflow = 0u;
+            group.sync();
+            for (uint32_t k = tid; k < nsyms; k += 256u) {
+                uint32_t alen = gpu::load(&env.syms[k].asm_name_len);
+                if (alen > 0u) {
+                    const char* anm = tu_str_ptr(env, d_src, gpu::load(&env.syms[k].asm_name_off));
+                    uint32_t slot = (uint32_t)(fnv1a_hash(anm, alen) & mask);
+                    bool inserted = false;
+                    for (uint32_t p = 0u; p < ELF_ASM_HASH_PROBE_LIMIT; ++p) {
+                        uint32_t idx = (slot + p) & mask;
+                        if (gpu::atomic_cas(&env.tag_hash[idx], -1, (int32_t)k) == -1) {
+                            inserted = true;
+                            break;
+                        }
+                    }
+                    if (!inserted) elf_add(local.asm_overflow, 1u);
+                }
+            }
+            group.sync();
+            if (local.asm_overflow != 0u) use_hash = false;
+        }
+        for (uint32_t i = tid; i < nsyms; i += 256u) {
+            SymRec& s = env.syms[i];
+            if (s.is_alias && s.alias_len > 0u && !s.is_defined) {
+                const SymRec* target = &s;
+                for (uint32_t depth = 0u; depth < nsyms; ++depth) {
+                    const char* name = tu_str_ptr(env, d_src, target->alias_off);
+                    uint32_t len = target->alias_len;
+                    uint64_t h = fnv1a_hash(name, len);
+                    int32_t id = tu_find_sym_ro(env, d_src, env.sym_hash, h, name, len);
+                    if (id < 0) {
+                        id = use_hash
+                            ? elf_find_asm_hash(env, d_src, h, name, len)
+                            : elf_find_asm_linear(env, d_src, nsyms, name, len);
+                    }
+                    target = id < 0 ? nullptr : &env.syms[id];
+                    if (!target || !target->is_alias || !target->alias_len) break;
+                }
+                if (target && (!target->is_alias || !target->alias_len) && target->is_defined) {
+                    s.section = target->section;
+                    s.val = target->val;
+                    s.is_defined = 1;
+                } else {
+                    s.is_defined = 0;
+                    s.section = SEC_UNDEF;
+                }
+            }
+        }
     }
 
     uint32_t w_loc = group.warp_sum(my_loc);
