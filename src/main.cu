@@ -1009,6 +1009,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         };
         std::vector<std::thread> ths;
         std::array<Progress, nthr> progress;
+        std::atomic<bool> failed{false};
         size_t total_files = 0;
         bool active = false;
 
@@ -1024,7 +1025,8 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
                 ths.emplace_back([this, dir_fd, &rel_names, t]() {
                     for (size_t i = t; i < total_files; i += nthr) {
                         int fd = ::openat(dir_fd, rel_names[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                        if (fd >= 0) ::close(fd);
+                        if (fd < 0 || ::close(fd) != 0)
+                            failed.store(true, std::memory_order_relaxed);
                         progress[t].next.store(i + nthr, std::memory_order_release);
                     }
                 });
@@ -1039,7 +1041,8 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
                     std::this_thread::yield();
                 }
             }
-            return true;
+            // Keep waiting for all creators before falling back to O_TRUNC.
+            return !failed.load(std::memory_order_relaxed);
         }
         void join_all() {
             for (auto& th : ths) if (th.joinable()) th.join();
@@ -1055,7 +1058,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
 #ifdef GPUCC_SYCL
     if (daemon) {
         h_pinned_cap = daemon->h_pinned_cap;
-    } else if (num_waves > 1 || total_tus >= 16) {
+    } else if (total_tus > 1) {
         bool high_vram = (gpu::caps().vram_bytes >= (20ULL << 30));
         size_t cap_hi = std::min<size_t>(high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024),
                                          gpu::caps().max_alloc_bytes);
@@ -1255,7 +1258,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             if (daemon) {
                 obj_out.pinned_buf = daemon->h_pinned[slot].data();
                 obj_out.pinned_cap = daemon->h_pinned[slot].capacity();
-            } else if (h_pinned_cap > 0) {
+            } else if (h_pinned_cap > 0 && (w_count < total_tus || total_tus >= 16)) {
                 obj_out.ensure_pinned_ready = [this, slot](uint8_t*& pbuf, size_t& pcap) {
                     if (!h_pinned[slot].data()) {
                         try {
