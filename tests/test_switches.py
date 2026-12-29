@@ -32,7 +32,9 @@ def test(gpucc, root, n, retry=False, single=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GPUCC_")}
     env["GPUCC_TRACE"] = "1"
     if single:
-        env["GPUCC_VRAM_BUDGET_MB"] = "7"
+        # With the smaller preprocessor output buffers, 7 MiB admits three
+        # workers for the 830-arm fixture. Keep all nine chunks on one.
+        env["GPUCC_VRAM_BUDGET_MB"] = "6"
     previous = None
     for _ in range(2):
         log = run([gpucc, "-nostdinc", "-c", source, "-o", obj], env).stderr.decode()
