@@ -111,6 +111,20 @@ lookup, type allocation and symbol registration still follow source order.
 The general parser handles unsupported syntax, unresolved types and waves
 without room for that buffer.
 
+The same prepass recognizes file-scope integer arrays with 64 to 4,096
+integer or character literals. D0 still resolves types, completes inferred
+lengths, checks the extent and reserves zeroed storage in source order.
+Only after every TU succeeds does a separate kernel write each accepted
+element to its own location. Expressions, designators, nested lists and
+other element types use the ordinary initializer. Both parser paths
+resolve plain character signedness and wide escapes before consuming
+the tokens.
+
+The SYCL declaration tests check inferred lengths, zero padding, late
+fallback to the general initializer and both plain character modes.
+An explicit file-scope array whose dimension or byte size would wrap
+the 32-bit layout fields is rejected before publishing an object.
+
 The native workers use SIMD8. Each hardware thread has separate 128 KiB
 scratch and private stacks. The guards track them independently, with
 limits of 116 KiB and 96 KiB respectively. The build checks each charge
@@ -159,13 +173,17 @@ number of local retries or a full replay. Both paths run on the GPU.
   widened to the token representation. The target uses x86 SSE instructions.
   The existing binary64 computation convention for `long double` remains.
   No FP64 driver emulation is needed.
-* D uses the general declaration and function parsers. It follows reachable
-  functions to a fixed point and sorts jobs by length. Large eligible
-  switches run in finite skeleton, chunk, stitch and retry passes. Failed
-  speculative splits use the ordinary parser. Storage exhaustion and
-  unresolved jumps are errors. Only identical optimized IR without
-  relocations is eligible for sharing machine-code generation. Each
-  emitted function keeps its own symbol and address.
+* D follows reachable functions to a fixed point and sorts jobs by length.
+  It can split large switches, braced `if` / `else if` chains and long
+  runs of assignments. The skeleton records the surrounding control flow
+  and visible locals. Once those snapshots are ready, fragments can run
+  alongside ordinary functions. Each stitch group copies IR in source
+  order and resolves branches, including named jumps between fragments.
+  A failed split that could have published symbols or data causes a fresh
+  declaration pass and a replay with the extended splitting rules disabled.
+  Isolated switch failures still retry locally. Only identical optimized
+  IR without relocations is eligible for sharing machine-code generation.
+  Each emitted function keeps its own symbol and address.
 * Architectures A, B and C are experimental direct encoders. A assigns a
   TU to a work-item, B distributes a TU's functions over a SIMD16
   subgroup, and C schedules functions in descending token-count order.
@@ -235,6 +253,16 @@ execution and forced retry. With a 6 MiB USM budget, one worker handles
 all nine chunks of the 830-arm switch. The mixed scheduling test checks
 67 functions across three TUs with two split switches. A 20 MiB budget
 reduced the worker pool from 67 to nine and preserved the GCC results.
+Further cases check nested switches, fallthrough, transfers across
+fragment boundaries, local static bindings after a jump, and replay after
+static storage and strings have been allocated. The conditional-chain
+test exercises 321 arms and a final `else`. The assignment test compares
+all 360 stores with GCC to check ordering.
+
+The variadic test passes a function pointer and a double through local
+typedefs. Resolving `va_arg` against only file-scope types previously
+truncated the SQLite shell's logging callback. The regression checks
+the pointer and the floating value before invoking the callback.
 
 The separate preprocessor check uses GCC to compile both the source and
 the expanded `.i` file to isolate frontend behavior. It supplies GCC's
@@ -317,6 +345,43 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## Parallel array initialization and function parsing
+
+These runs compare A750 AOT builds of `50f5ed3` and `40a2a08`. The
+new build includes the declaration changes in `6a34a00`. Two runs in
+opposite order gave 40 unchanged daemon requests and ten new processes
+per build and workload. Each pair shows median / P95 compiler wall time
+in milliseconds, including object writes and excluding linking. Every
+request completed in one wave, and every executable matched GCC.
+
+| Workload | Warm before | Warm after | New process before | New process after |
+|---|---:|---:|---:|---:|
+| C99 | 37.38 / 39.77 | 36.18 / 38.03 | 255.21 / 276.14 | 256.94 / 267.02 |
+| Kernel | 16.29 / 18.49 | 16.09 / 17.16 | 217.76 / 259.82 | 224.12 / 244.60 |
+| Inline asm | 15.10 / 17.04 | 14.86 / 16.23 | 211.80 / 232.73 | 213.19 / 244.45 |
+| Two PCHs | 11.03 / 13.04 | 10.43 / 11.39 | 204.69 / 243.53 | 207.02 / 217.85 |
+| zlib | 69.82 / 72.96 | 60.61 / 67.05 | 287.73 / 309.05 | 290.58 / 305.16 |
+| SQLite | 351.88 / 358.31 | 266.39 / 270.76 | 638.05 / 662.56 | 551.63 / 574.58 |
+
+SQLite warm median time fell 24.3%. D0 fell from 144.71 to 129.07 ms
+and D1 from 144.43 to 78.28 ms. The 3,017-function trace showed five
+switches, two conditional chains and two runs of assignments split into
+128 fragments without replay. A separate test changed the SQLite version
+string before every daemon request and queried it in each linked shell.
+All 20 timed requests missed the directive cache. With tracing enabled,
+compiler time fell from 447.13 / 450.41 to 366.09 / 370.92 ms.
+
+The zlib trace showed 12 fragments across `inflate` and `inflateBack`.
+D1 fell from 31.12 to 24.70 ms. The callback test verified the decoded
+bytes at four compression levels and four input chunk sizes. The SQLite
+shell also matched GCC on pragmas, command processing, recursive queries,
+window functions, triggers and the diagnostic for a missing table.
+
+New-process medians rose by 1.39 to 6.36 ms on all workloads except
+SQLite. The extra fragment storage increased peak tracked USM from
+2,791 to 2,818 MiB for SQLite and from 1,118 to 1,121 MiB for zlib.
+The earlier RTX 3090 reference in the next section used a different host.
 
 ## Scalar work-group scheduling
 
@@ -514,9 +579,11 @@ column reports whole-card NVML samples, including driver memory.
   visiting reachable functions. The former 64-round post-IR limit dropped
   the leaf of a longer chain and produced a call to address zero. The
   regression links and executes the chain across two translation units.
-* The JIT image check inspected 19 SPIR-V modules with 125 kernel
-  entries. No module requested Float64 or contained a double-precision
-  type. To repeat the check with `spirv-dis` from SPIRV-Tools, run
+* Offline extraction of the JIT executable with `clang-offload-extract`
+  yielded 19 SPIR-V modules with 126 kernel entries. Neither these
+  modules nor the two native workers' SPIR-V inputs requested Float64
+  or contained a double-precision type. To check the images at runtime
+  with `spirv-dis` from SPIRV-Tools, run
   `uv run --no-project python -B scripts/check_backend.py --gpucc build/sycl/jit/gpucc --check-spirv`
   after building the JIT compiler. The test unsets the FP64 emulation
   overrides before compiling a program containing floating constants.
@@ -536,9 +603,10 @@ target is missing from the host-discovered file closure.
 The A750 port retains scalar type resolution and expression parsing.
 CUDA retains additional specialized warp paths and an optional Lean
 parser. The benchmark harness leaves the CUDA Lean parser disabled.
-The Intel scheduler currently splits eligible
-large switches. Functions with object-level side effects use ordinary
-compilation, and oversized unsplittable bodies can hit parser limits.
+Extended splitting requires a region covering at least half the function
+and a body of at least 3,600 tokens. Kernel-model code, inline assembly,
+packing pragmas, computed jumps and other unsupported constructs stay on
+the conservative path. Oversized unsplittable bodies can hit parser limits.
 The type walker falls back to the ABI memory class when an aggregate
 exceeds its traversal limit. Interoperability beyond that limit is
 untested. The host linker can warn about unused declarations such as
