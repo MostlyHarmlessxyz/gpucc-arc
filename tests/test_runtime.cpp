@@ -1,7 +1,12 @@
 #include "../src/gpu_runtime.hpp"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+
+// Constructed before the first runtime use. Its destructor must still have
+// the queue and allocation bookkeeping needed to release outstanding work.
+static gpu::DeviceBuffer<int> global_cache;
 
 static void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -59,6 +64,21 @@ static void test_device() {
                                    "single allocation");
     printf("%s, %u EUs, %zu MiB VRAM, %zu MiB free, single allocation <= %zu B\n",
            c.name.c_str(), c.eu_count, c.vram_bytes >> 20, b.free_bytes >> 20, c.max_alloc_bytes);
+}
+
+static void test_budget() {
+    constexpr size_t budget = 1u << 20;
+    check(gpu::memory_budget().available_bytes == budget, "forced VRAM budget");
+    check(gpu::worker_count(50, 256, 32, 0, budget / 4) == 4, "worker scratch budget");
+    auto* device = gpu::malloc_device<uint8_t>(budget - 1, 256);
+    check((uintptr_t)device % 256 == 0, "explicit device alignment");
+    check(gpu::memory_budget().available_bytes == 0, "aligned allocation budget");
+    expect_error<gpu::MemoryError>([] { gpu::malloc_device<uint8_t>(1); }, "VRAM budget");
+    check(gpu::memory_budget().allocated_bytes == budget, "failed allocation accounting");
+    auto* host = gpu::malloc_host<int>(16);
+    gpu::free(host);
+    gpu::free(device);
+    check(gpu::memory_budget().available_bytes == budget, "VRAM budget after free");
 }
 
 class RuntimeTransform;
@@ -124,20 +144,32 @@ static void test_workers() {
 }
 
 static void test_async_errors() {
-    gpu::queue().submit([](sycl::handler& h) {
-        h.host_task([] { throw std::runtime_error("async failure test"); });
-    });
+    auto fail = [] {
+        return gpu::queue().submit([](sycl::handler& h) {
+            h.host_task([] { throw std::runtime_error("async failure test"); });
+        });
+    };
+    expect_error<std::exception>([&] { gpu::wait(fail()); }, "async failure test");
+    {
+        gpu::DeviceBuffer<int> temporary;
+        temporary.ensure(1);
+        fail();
+    }
     expect_error<std::exception>([] { gpu::synchronize(); }, "async failure test");
+    check(gpu::memory_budget().allocated_bytes == 0, "cleanup after asynchronous failure");
     gpu::synchronize();
 }
 
 int main() {
     try {
+        check(setenv("GPUCC_VRAM_BUDGET_MB", "1", 1) == 0, "failed to set test budget");
         test_limits();
         test_device();
+        test_budget();
         test_workers();
         test_transfers();
         test_async_errors();
+        gpu::queue().memset(global_cache.ensure(32), 0x2a, 32 * sizeof(int));
         puts("SYCL runtime tests passed");
         return 0;
     } catch (const std::exception& e) {

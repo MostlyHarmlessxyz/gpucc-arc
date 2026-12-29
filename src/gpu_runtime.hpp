@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -121,14 +122,40 @@ struct Runtime {
     size_t allocated = 0, peak = 0;
     std::exception_ptr pending_error;
     sycl::queue queue{device, [this](sycl::exception_list errors) {
-        // The asynchronous handler can also run during queue destruction.
-        std::lock_guard<std::mutex> lock(error_mutex);
-        if (!pending_error && errors.size()) pending_error = *errors.begin();
+        for (const auto& error : errors) record_error(error);
     }, {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}};
+
+    void record_error(std::exception_ptr error) {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if (!pending_error) pending_error = error;
+    }
 
     void check_errors() {
         std::lock_guard<std::mutex> lock(error_mutex);
         if (pending_error) std::rethrow_exception(std::exchange(pending_error, nullptr));
+    }
+
+    // USM free is not ordered with earlier submissions. Drain work before
+    // release, leaving asynchronous failures for the next explicit wait.
+    void release(void* ptr) {
+        queue.wait_and_throw();
+        std::lock_guard<std::mutex> lock(allocation_mutex);
+        auto it = allocations.find(ptr);
+        if (it == allocations.end()) throw std::invalid_argument("unknown USM allocation");
+        sycl::free(ptr, queue);
+        allocated -= it->second;
+        allocations.erase(it);
+    }
+
+    ~Runtime() {
+        try {
+            queue.wait_and_throw();
+            check_errors();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "gpucc: SYCL shutdown: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "gpucc: unknown error during SYCL shutdown\n");
+        }
     }
 
     MemoryBudget budget_locked() const {
@@ -142,10 +169,12 @@ struct Runtime {
     }
 };
 
-inline Runtime& runtime() {
-    static Runtime instance;
+inline const std::shared_ptr<Runtime>& runtime_owner() {
+    static const auto instance = std::make_shared<Runtime>();
     return instance;
 }
+
+inline Runtime& runtime() { return *runtime_owner(); }
 
 } // namespace detail
 
@@ -250,17 +279,7 @@ inline T* malloc_host(size_t count, size_t alignment = alignof(T)) {
 inline void free(void* ptr) {
     if (!ptr) return;
     auto& r = detail::runtime();
-    // USM free is not ordered with earlier submissions. Drain work before
-    // releasing memory and propagate asynchronous failures after cleanup.
-    r.queue.wait_and_throw();
-    {
-        std::lock_guard<std::mutex> lock(r.allocation_mutex);
-        auto it = r.allocations.find(ptr);
-        if (it == r.allocations.end()) throw std::invalid_argument("unknown USM allocation");
-        sycl::free(ptr, r.queue);
-        r.allocated -= it->second;
-        r.allocations.erase(it);
-    }
+    r.release(ptr);
     r.check_errors();
 }
 
@@ -268,6 +287,8 @@ inline void free(void* ptr) {
 // peak VRAM requirement does not include two copies of the same scratch array.
 template <typename T = uint8_t>
 class DeviceBuffer {
+    // A global cache can predate the first runtime call and be destroyed last.
+    std::shared_ptr<detail::Runtime> owner_;
     T* ptr_ = nullptr;
     size_t capacity_ = 0;
 public:
@@ -275,8 +296,9 @@ public:
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
     ~DeviceBuffer() {
-        try { release(); }
-        catch (const std::exception& e) { std::fprintf(stderr, "gpucc: USM cleanup: %s\n", e.what()); }
+        if (!ptr_) return;
+        try { owner_->release(ptr_); }
+        catch (...) { owner_->record_error(std::current_exception()); }
     }
     T* data() const { return ptr_; }
     size_t capacity() const { return capacity_; }
@@ -284,13 +306,17 @@ public:
         if (count > capacity_) {
             release();
             ptr_ = gpu::malloc_device<T>(count);
+            owner_ = detail::runtime_owner();
             capacity_ = count;
         }
         return ptr_;
     }
     void release() {
+        if (!ptr_) return;
         capacity_ = 0;
-        gpu::free(std::exchange(ptr_, nullptr));
+        auto owner = std::move(owner_);
+        owner->release(std::exchange(ptr_, nullptr));
+        owner->check_errors();
     }
 };
 

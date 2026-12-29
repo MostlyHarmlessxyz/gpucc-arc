@@ -37,9 +37,11 @@ inline size_t partial_count(size_t n) {
 }
 
 template <typename T>
-T* partials(sycl::queue& q, AlgorithmScratch& scratch, size_t n) {
+T* partials(sycl::queue& q, AlgorithmScratch& scratch, const T* in, T* out, size_t n) {
     check_queue(q);
     checked_bytes<T>(n);
+    if (n && (!in || !out))
+        throw std::invalid_argument("null input or output for GPU scan or reduction");
     const size_t count = partial_count(n);
     return count ? reinterpret_cast<T*>(scratch.ensure(checked_bytes<T>(count))) : nullptr;
 }
@@ -118,7 +120,8 @@ sycl::event radix_pass(sycl::queue& q, const K* in, K* out, const uint32_t* valu
     const size_t groups = blocks(n);
     const sycl::nd_range<1> range(checked_mul(groups, tile), tile);
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> counts(tile, h);
+        constexpr unsigned stride = width + 1; // Pad the column-wise SLM accesses.
+        sycl::local_accessor<uint32_t, 1> counts(width * stride, h);
         h.parallel_for<RadixPass<K, Scatter>>(range,
                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -136,18 +139,18 @@ sycl::event radix_pass(sycl::queue& q, const K* in, K* out, const uint32_t* valu
                 bucket &= (lane & b) ? ones : ~ones;
                 peers &= (digit & b) ? ones : ~ones;
             }
-            counts[row * width + lane] = gpu::popcount(bucket);
+            counts[row * stride + lane] = gpu::popcount(bucket);
             gpu::barrier(it);
             // Transpose to assign one subgroup per digit, in row order.
-            const uint32_t count = counts[lane * width + row];
+            const uint32_t count = counts[lane * stride + row];
             const size_t slot = row * groups + block;
             if constexpr (Scatter) {
                 const uint32_t prior = sycl::exclusive_scan_over_group(sg, count, sycl::plus<uint32_t>());
-                counts[lane * width + row] = offsets[slot] + prior;
+                counts[lane * stride + row] = offsets[slot] + prior;
                 gpu::barrier(it);
                 if (i < n) {
                     const uint32_t rank = gpu::popcount(peers & ((1u << lane) - 1));
-                    const uint32_t dest = counts[row * width + digit] + rank;
+                    const uint32_t dest = counts[row * stride + digit] + rank;
                     out[dest] = key;
                     if (values) result[dest] = values[i];
                 }
@@ -166,19 +169,22 @@ sycl::event radix_pass(sycl::queue& q, const K* in, K* out, const uint32_t* valu
 template <typename T, typename Op = sycl::plus<T>>
 sycl::event exclusive_scan(sycl::queue& q, AlgorithmScratch& scratch, const T* in, T* out,
                            size_t n, Op op = {}, T identity = {}) {
-    return algorithms::scan<false>(q, algorithms::partials<T>(q, scratch, n), in, out, n, op, identity);
+    T* sums = algorithms::partials(q, scratch, in, out, n);
+    return algorithms::scan<false>(q, sums, in, out, n, op, identity);
 }
 
 template <typename T, typename Op = sycl::plus<T>>
 sycl::event inclusive_scan(sycl::queue& q, AlgorithmScratch& scratch, const T* in, T* out,
                            size_t n, Op op = {}, T identity = {}) {
-    return algorithms::scan<true>(q, algorithms::partials<T>(q, scratch, n), in, out, n, op, identity);
+    T* sums = algorithms::partials(q, scratch, in, out, n);
+    return algorithms::scan<true>(q, sums, in, out, n, op, identity);
 }
 
 template <typename T>
 sycl::event reduce_sum(sycl::queue& q, AlgorithmScratch& scratch, const T* in, T* out, size_t n) {
     using namespace algorithms;
-    T* sums = partials<T>(q, scratch, n);
+    if (!out) throw std::invalid_argument("null output for GPU reduction");
+    T* sums = partials(q, scratch, in, out, n);
     if (!n) return q.fill(out, T{}, 1);
     for (;;) {
         const size_t groups = blocks(n);

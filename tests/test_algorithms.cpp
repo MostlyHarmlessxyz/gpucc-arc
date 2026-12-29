@@ -123,19 +123,43 @@ static void test_sort(sycl::queue& q, gpu::AlgorithmScratch& scratch, size_t n,
     if (!keys_only) check("radix value boundary", n, result[n], UINT32_MAX);
 }
 
-static void test_invalid_ranges(sycl::queue& q, gpu::AlgorithmScratch& scratch) {
+template <typename Error, typename F>
+static void expect_error(F f, const char* failure) {
+    try {
+        f();
+    } catch (const Error&) {
+        return;
+    }
+    throw std::runtime_error(failure);
+}
+
+static void test_invalid_inputs(sycl::queue& q, gpu::AlgorithmScratch& scratch) {
     gpu::DeviceBuffer<uint32_t> data;
     auto* in = data.ensure(2);
     for (auto range : {std::pair{7u, 6u}, std::pair{0u, 33u}}) {
-        try {
+        expect_error<std::invalid_argument>([&] {
             gpu::radix_sort_keys(q, scratch, in, in + 1, 1, range.first, range.second);
-            throw std::runtime_error("accepted invalid radix bit range");
-        } catch (const std::invalid_argument&) {}
+        }, "accepted invalid radix bit range");
     }
-    try {
+    expect_error<std::overflow_error>([&] {
         gpu::radix_sort_keys(q, scratch, in, in + 1, size_t(UINT32_MAX) + 1);
-        throw std::runtime_error("accepted overflowing radix positions");
-    } catch (const std::overflow_error&) {}
+    }, "accepted overflowing radix positions");
+    expect_error<std::invalid_argument>([&] {
+        gpu::radix_sort_keys(q, scratch, in, in, 2);
+    }, "accepted aliased radix buffers");
+    expect_error<std::overflow_error>([&] {
+        gpu::exclusive_scan(q, scratch, in, in + 1, SIZE_MAX / sizeof(uint32_t) + 1);
+    }, "accepted overflowing scan size");
+    expect_error<std::invalid_argument>([&] {
+        gpu::inclusive_scan<uint32_t>(q, scratch, nullptr, in, 1);
+    }, "accepted null scan input");
+    expect_error<std::invalid_argument>([&] {
+        gpu::reduce_sum<uint32_t>(q, scratch, in, nullptr, 0);
+    }, "accepted null empty reduction result");
+    sycl::queue other(q.get_context(), q.get_device());
+    expect_error<std::invalid_argument>([&] {
+        gpu::inclusive_scan(other, scratch, in, in + 1, 1);
+    }, "accepted an unordered queue");
 }
 
 int main() try {
@@ -155,7 +179,7 @@ int main() try {
     const size_t high_water = scratch.capacity();
     test_sort<uint32_t>(q, scratch, 8193, 7, 11, true);
     check("scratch reuse", 0, scratch.capacity(), high_water);
-    test_invalid_ranges(q, scratch);
+    test_invalid_inputs(q, scratch);
     printf("GPU algorithms passed on %s\n",
            q.get_device().get_info<sycl::info::device::name>().c_str());
     return 0;
