@@ -72,6 +72,7 @@ inline int32_t compile_one(TokenStreamSoA ts, TuEnv& env, FuncJob& job, Worker& 
     fc.compile_function();
     if (stack.error() != ParserStack::Error::none || stack.used()) return bad_stack;
     if (fc.err_code) return fc.err_code;
+    if (sc.dscr.field_overflow) return FC_ERR_CAPACITY;
     if (fc.cur.pos != job.body_end + 1) return incomplete;
     if (fc.a.overflow || !fc.a.pos || fc.a.pos > code_cap || fc.a.num_relocs > reloc_cap)
         return bad_output;

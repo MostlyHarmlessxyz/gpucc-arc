@@ -45,6 +45,8 @@ struct DeclWork {
 #endif
             } else if (w.scratch.array_overflow) {
                 td.error_code = -33;
+            } else if (w.scratch.field_overflow) {
+                td.error_code = -34;
             } else if (e.num_types > e.max_types || e.num_fields > e.max_fields ||
                        e.num_params > e.max_params || e.num_syms > e.max_syms ||
                        e.data_size > e.data_cap || e.rodata_size > e.rodata_cap ||

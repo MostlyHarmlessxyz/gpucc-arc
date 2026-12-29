@@ -342,19 +342,58 @@ long long octets[] = {)" + chars + "};\n");
     check(params.size() == 25, "unexpected speculative parameter allocations");
 }
 
-void test_array_overflow() {
-    for (const std::string code : {"unsigned char a[4294967360ULL] = {1};",
-                                   "unsigned a[1073741825] = {1, 2, 3};"}) {
-        Project p;
-        auto source = p.write("overflow.c", code + "\n");
-        try {
-            p.declare({source});
-        } catch (const std::runtime_error& e) {
-            check(std::string(e.what()).find("array length or byte size exceeds 32-bit storage") !=
-                  std::string::npos, "unexpected error for " + code + " " + e.what());
-            continue;
-        }
-        throw std::runtime_error("accepted oversized array " + code);
+std::string int_fields(unsigned count) {
+    std::string fields;
+    for (unsigned i = 0; i < count; ++i) fields += "int value" + std::to_string(i) + ";\n";
+    return fields;
+}
+
+void expect_decl_error(const std::string& code, const std::string& diagnostic) {
+    Project p;
+    auto source = p.write("overflow.c", code + "\n");
+    try {
+        p.declare({source});
+    } catch (const std::runtime_error& e) {
+        check(std::string(e.what()).find(diagnostic) != std::string::npos,
+              "expected " + diagnostic + ", got " + e.what());
+        return;
+    }
+    throw std::runtime_error("missing diagnostic for " + code.substr(0, 64));
+}
+
+void test_declaration_limits() {
+    const char* overflow = "array length or byte size exceeds 32-bit storage";
+    expect_decl_error("unsigned char a[4294967360ULL] = {1};", overflow);
+    expect_decl_error("unsigned a[1073741825] = {1, 2, 3};", overflow);
+    expect_decl_error("struct Huge {\n" + int_fields(2049) + "} huge;", "struct field scratch exhausted");
+}
+
+void check_nested_fields(const Project& p, uint32_t tu) {
+    Symbols s(p, tu);
+    const auto params = read_device(p.envs[tu].params, p.envs[tu].num_params);
+    const auto& outer = s.types.at(s.find("callbacks").type_id);
+    check(outer.kind == TY_STRUCT && outer.is_complete && outer.members_count == 271 &&
+          outer.align == 8 && outer.size == 2680, "callback table layout");
+    for (uint32_t i = 0; i < 270; ++i) {
+        const auto& field = s.fields.at(outer.members_start + i);
+        const auto name = "fn" + std::to_string(i);
+        const auto& ptr = s.types.at(field.type_id);
+        check(p.name(field.name_off, field.name_len) == name && field.offset == i * 8 &&
+              ptr.kind == TY_PTR && ptr.size == 8, "callback field " + name);
+        const auto& fn = s.types.at(ptr.base);
+        check(fn.kind == TY_FUNC && fn.base == TID_I32 && !fn.is_variadic && fn.members_count == 1 &&
+              params.at(fn.members_start).type_id == TID_I32, "callback signature " + name);
+    }
+    const auto& tail = s.fields.at(outer.members_start + 270);
+    const auto& inner = s.types.at(tail.type_id);
+    check(p.name(tail.name_off, tail.name_len) == "tail" && tail.offset == 2160 &&
+          inner.kind == TY_STRUCT && inner.is_complete && inner.members_count == 129 &&
+          inner.align == 4 && inner.size == 516, "nested payload layout");
+    for (uint32_t i = 0; i < 129; ++i) {
+        const auto& field = s.fields.at(inner.members_start + i);
+        const auto name = "value" + std::to_string(i);
+        check(p.name(field.name_off, field.name_len) == name && field.offset == i * 4 &&
+              field.type_id == TID_I32, "nested field " + name);
     }
 }
 
@@ -368,7 +407,12 @@ void test_signature_spans() {
         "extern int edge(int *" + qualifiers + "left);\n"
         "extern int beyond(int *" + qualifiers + "const right);\n"
         "typedef int Result; Result last(Result value) { return value; }\n");
-    p.declare({file});
+    // Exceed the old 256/128 field slices while the outer fields are still live.
+    std::string table = "struct Callbacks {\n";
+    for (unsigned i = 0; i < 270; ++i) table += "int (*fn" + std::to_string(i) + ")(int);\n";
+    table += "struct Payload {\n" + int_fields(129) + "} tail;\n} callbacks;\n";
+    p.declare({file, p.write("callbacks.c", table)});
+    check_nested_fields(p, 1);
     Symbols symbols(p, 0);
     auto params = read_device(p.envs[0].params, p.envs[0].num_params);
     check(params.size() == 3 && p.counts[0] == 1, "signature span allocation");
@@ -432,7 +476,7 @@ int main(int argc, char** argv) try {
     test_signatures(CF_NONE);
     test_signatures(CF_UNSIGNED_CHAR);
     test_signature_spans();
-    test_array_overflow();
+    test_declaration_limits();
     if (argc == 1) test_pch();
     puts("D0 declaration tests passed");
     return 0;

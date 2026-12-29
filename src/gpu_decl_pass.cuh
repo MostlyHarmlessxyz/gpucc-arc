@@ -91,6 +91,7 @@ struct DeclScratchHdr {
     uint32_t           is_hdr_only;
 #if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
     bool               array_overflow;
+    bool               field_overflow;
 #endif
 };
 
@@ -109,6 +110,7 @@ struct DeclScratch {
     uint32_t           is_hdr_only;
 #if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
     bool               array_overflow;
+    bool               field_overflow;
 #endif
     FieldRec           field_stack[2048];
     FuncParamRec       param_stack[256];
@@ -132,6 +134,7 @@ struct DeclScratch {
         is_hdr_only          = 0;
 #if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
         array_overflow       = false;
+        field_overflow       = false;
 #endif
     }
 };
@@ -2496,6 +2499,23 @@ static GPUCC_NOINLINE bool try_parse_fast_fnptr_field_dev(
     return true;
 }
 
+// SYCL workers own their scratch. Grow the parent's live prefix one field
+// at a time so nested declarations can borrow the entire remaining tail.
+// Both parsers restore field_sp to the saved mark on exit.
+GPUCC_INLINE bool reserve_field(DeclScratchHdr* ds, FieldRec* fields, uint32_t mark,
+                                uint32_t count, uint32_t limit) {
+    if (fields && count < limit) {
+#ifdef GPUCC_SYCL
+        ds->field_sp = mark + count + 1;
+#endif
+        return true;
+    }
+#ifdef GPUCC_SYCL
+    if (ds) ds->field_overflow = true;
+#endif
+    return false;
+}
+
 static GPUCC_NOINLINE void parse_struct_body_fields_dev(
     const TokenStreamSoA& ts, const DeferredStructDef& def, TuEnv& env, DeclScratchHdr* ds)
 {
@@ -2503,11 +2523,15 @@ static GPUCC_NOINLINE void parse_struct_body_fields_dev(
     uint32_t fmark = ds ? ds->field_sp : 0;
     uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+    const uint32_t max_lf = fcap;
+#else
     uint32_t max_lf = (fcap < 256u) ? fcap : 256u;
+    if (ds) ds->field_sp = fmark + max_lf;
+#endif
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
-    if (ds) ds->field_sp = fmark + max_lf;
 
     while (cur.pos < def.rbrace && cur.kind() != TK_RBRACE) {
         uint32_t f_before = cur.pos;
@@ -2600,7 +2624,7 @@ static GPUCC_NOINLINE void parse_struct_body_fields_dev(
                     uint32_t nt = p++;
                     uint8_t nk = (p < end_p) ? gpu::load(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
                             f.type_id   = qtid;
                             f.name_hash = gpu::load(cur.vals + nt);
@@ -2616,7 +2640,7 @@ static GPUCC_NOINLINE void parse_struct_body_fields_dev(
                         gpu::load(kinds + p + 3) == TK_SEMI) {
                         uint32_t alen = (uint32_t)gpu::load(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
                             f.type_id   = atid;
                             f.name_hash = gpu::load(cur.vals + nt);
@@ -2632,7 +2656,7 @@ static GPUCC_NOINLINE void parse_struct_body_fields_dev(
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
                         fp_p < end_p && gpu::load(kinds + fp_p) == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
                             f.type_id   = fntid;
                             f.name_hash = gpu::load(cur.vals + fnnt);
@@ -2649,7 +2673,7 @@ static GPUCC_NOINLINE void parse_struct_body_fields_dev(
         uint16_t ff = 0, fa = 0;
         uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, 2);
         if (cur.match(TK_SEMI)) {
-            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && (uint32_t)nf < max_lf && lfields) {
+            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && reserve_field(ds, lfields, fmark, nf, max_lf)) {
                 FieldRec f{}; f.type_id = base_tid; f.is_anon = 1;
                 f.offset = fa; f.pad = (ff & SF_PACKED) ? 1 : 0;
                 lfields[nf++] = f;
@@ -2677,7 +2701,7 @@ static GPUCC_NOINLINE void parse_struct_body_fields_dev(
             if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
                 skip_gnu_attrs(cur, env, dff, dfa);
             }
-            if ((uint32_t)nf < max_lf && lfields) {
+            if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                 FieldRec f{};
                 f.type_id = ftid;
                 f.bit_width = is_bf ? (bw == 0 ? 255 : bw) : 0;
@@ -2847,16 +2871,19 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
     cur.pos++; // consume '{'
 
     // Collect fields in per-worker VRAM scratchpad (zero 8KB stack array!)
-    // Adaptive slice sizes support 25+ nested anonymous structs/unions (e.g. Linux `struct slab`) while keeping 256 top-level fields!
     uint32_t fmark = ds ? ds->field_sp : 0;
     uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+    const uint32_t max_lf = fcap;
+#else
     uint32_t want  = (depth <= 1) ? 256u : ((depth <= 3) ? 128u : 64u);
     uint32_t max_lf = (fcap < want) ? fcap : want;
+    if (ds) ds->field_sp = fmark + max_lf;
+#endif
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
-    if (ds) ds->field_sp = fmark + max_lf; // reserve slice across nested struct parses!
 
     while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
         uint32_t f_before = cur.pos;
@@ -2950,7 +2977,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
                     uint32_t nt = p++;
                     uint8_t nk = (p < end_p) ? gpu::load(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
                             f.type_id   = qtid;
                             f.name_hash = gpu::load(cur.vals + nt);
@@ -2966,7 +2993,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
                         gpu::load(kinds + p + 3) == TK_SEMI) {
                         uint32_t alen = (uint32_t)gpu::load(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
                             f.type_id   = atid;
                             f.name_hash = gpu::load(cur.vals + nt);
@@ -2982,7 +3009,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(*cur.ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
                         fp_p < end_p && gpu::load(kinds + fp_p) == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
                             f.type_id   = fntid;
                             f.name_hash = gpu::load(cur.vals + fnnt);
@@ -3000,7 +3027,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
         uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, depth + 1);
         if (cur.match(TK_SEMI)) {
             // Anonymous struct/union member!
-            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && (uint32_t)nf < max_lf && lfields) {
+            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && reserve_field(ds, lfields, fmark, nf, max_lf)) {
                 FieldRec f{};
                 f.type_id = base_tid; f.is_anon = 1;
                 f.offset = fa; f.pad = (ff & SF_PACKED) ? 1 : 0; // stash per-field align/packed until layout!
@@ -3035,7 +3062,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
                         name_tok = p;
                         cur.pos = p + 1;
                         fast_ok = true;
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
                             f.type_id   = ftid;
                             f.offset    = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0;
@@ -3063,7 +3090,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
                 bw = (uint8_t)w;
             }
             skip_gnu_attrs(cur, env, dff, dfa);
-            if ((uint32_t)nf < max_lf && lfields) {
+            if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                 FieldRec f{};
                 f.type_id = ftid;
                 f.bit_width = is_bf ? (bw == 0 ? 255 : bw) : 0; // 255 marks zero-width bitfield :0!

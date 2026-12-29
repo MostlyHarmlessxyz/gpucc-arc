@@ -172,6 +172,8 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
     }
     for (const auto& td : desc) {
+        if (td.error_code == -34)
+            throw std::runtime_error("D0 TU " + std::to_string(td.tu_id) + " struct field scratch exhausted");
         if (td.error_code == -33)
             throw std::runtime_error("D0 TU " + std::to_string(td.tu_id) +
                                      " array length or byte size exceeds 32-bit storage");

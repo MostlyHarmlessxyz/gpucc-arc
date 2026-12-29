@@ -125,6 +125,7 @@ struct ParseWork {
                 routine = stack.failed_routine();
             }
 #endif
+            if (!code && sc.dscr.field_overflow) code = FC_ERR_CAPACITY;
             if (!code && (fc.a.overflow || fc.a.pos > t.bound)) code = bad_ir;
             else if (!code && fc.cur.pos != end) code = bad_cursor;
             if (part) {
