@@ -89,6 +89,9 @@ struct DeclScratchHdr {
     uint32_t           max_deferred_structs;
     uint32_t           cur_tu_id;
     uint32_t           is_hdr_only;
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+    bool               array_overflow;
+#endif
 };
 
 struct DeclScratch {
@@ -104,6 +107,9 @@ struct DeclScratch {
     uint32_t           max_deferred_structs;
     uint32_t           cur_tu_id;
     uint32_t           is_hdr_only;
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+    bool               array_overflow;
+#endif
     FieldRec           field_stack[2048];
     FuncParamRec       param_stack[256];
 
@@ -124,6 +130,9 @@ struct DeclScratch {
         max_deferred_structs = max_dstr;
         cur_tu_id            = tu_id;
         is_hdr_only          = 0;
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+        array_overflow       = false;
+#endif
     }
 };
 
@@ -3402,6 +3411,11 @@ static GPUCC_NOINLINE uint32_t parse_declarator(
             } else {
                 int64_t len = ltabs ? eval_const_expr_lt(cur, env, ltabs, depth + 1)
                                     : parse_const_expr(cur, env, depth + 1);
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+                // D0 array lengths and byte sizes must both fit TypeRec.
+                if (env.single_threaded && cur.dscr && len > UINT32_MAX)
+                    static_cast<DeclScratchHdr*>(cur.dscr)->array_overflow = true;
+#endif
                 if (len < 0) len = 0;
                 sf.flags = 1;
                 sf.data = (uint32_t)len;
@@ -3577,6 +3591,11 @@ static GPUCC_NOINLINE uint32_t parse_declarator(
                     ensure_type_complete(env, cur.ts, wrapped, (DeclScratchHdr*)cur.dscr, 0);
                 }
             }
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+            if (env.single_threaded && cur.dscr &&
+                uint64_t(env.types[wrapped].size) * sufs[i].data > UINT32_MAX)
+                static_cast<DeclScratchHdr*>(cur.dscr)->array_overflow = true;
+#endif
             wrapped = tu_make_array(env, wrapped, sufs[i].data, (sufs[i].flags & 1) != 0);
         } else if (sufs[i].kind == 2) {
             TypeRec ft{};
@@ -4581,6 +4600,7 @@ static GPUCC_NOINLINE bool try_emit_initcall_dev(
 
 #if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
 #include "gpu_xe_signature.hpp"
+#include "gpu_xe_init.hpp"
 #endif
 
 // ============================================================
@@ -4592,7 +4612,7 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
     uint32_t max_jobs_per_tu,
     uint32_t& out_num_jobs,
 #ifdef GPUCC_SYCL
-    const uint32_t* signatures,
+    uint32_t* plans,
 #endif
     DeclScratch* dscr = nullptr,
     uint32_t init_num_jobs = 0)
@@ -4672,7 +4692,7 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
         uint32_t base_tid = 0;
 #if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
         gpu::d::XeSignature signature;
-        bool simple = gpu::d::try_xe_signature(cur, env, signature, flags, signatures);
+        bool simple = gpu::d::try_xe_signature(cur, env, signature, flags, plans);
         if (!simple)
 #endif
             base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);
@@ -4701,6 +4721,9 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                 skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
             }
             uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
+#ifdef GPUCC_SYCL
+            if (dscr && dscr->array_overflow) { td.error_code = -33; return; }
+#endif
 
             // Handle K&R old-style function parameter declarations before '{' (rare, used in zlib!)
             if (first_decl && env.types[decl_tid].kind == TY_FUNC && cur.kind() != TK_LBRACE &&
@@ -4858,9 +4881,16 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                     bool is_extern = (((dflags & SF_EXTERN) != 0) && !has_init && !is_alias) || is_reg;
                     uint8_t link = is_reg ? LINK_LOCAL : ((dflags & SF_STATIC) ? LINK_STATIC : (is_extern ? LINK_EXTERN : LINK_GLOBAL));
 
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+                    const uint32_t literal_count = has_init ? gpu::d::literal_array_count(cur, env, decl_tid, plans) : 0;
+#endif
                     // Complete incomplete array type from initializer (`int a[] = {1,2,3};`)
                     if (has_init && env.types[decl_tid].kind == TY_ARRAY && !env.types[decl_tid].is_complete) {
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+                        uint32_t cnt = literal_count ? literal_count : count_init_array_len(cur, env);
+#else
                         uint32_t cnt = count_init_array_len(cur, env);
+#endif
                         decl_tid = tu_make_array(env, env.types[decl_tid].base, cnt, true);
                     }
 
@@ -4902,7 +4932,13 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                         uint32_t doff = tu_alloc_data(env, sz, al);
                         if (doff == UINT32_MAX) { cur.pos = cur.end; goto next_top_decl; }
                         uint32_t gi_start = cur.pos;
-                        emit_global_init(cur, env, doff, decl_tid, 0, vsec);
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+                        if (literal_count) {
+                            gpu::d::defer_literal_array(cur, plans, td.tu_id, doff, env.types[vt.base]);
+                            gi_start = cur.pos; // A literal-only plan cannot reference a symbol.
+                        } else
+#endif
+                            emit_global_init(cur, env, doff, decl_tid, 0, vsec);
                         // Conservatively mark any symbol referenced in global initializers (e.g. function pointer tables!)
                         // 1-entry hash cache eliminates 50K+ redundant lookups for repeated typedefs like `(u64)` in HWEIGHT64!
                         uint64_t last_ref_h = 0;

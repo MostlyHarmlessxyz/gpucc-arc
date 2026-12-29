@@ -136,8 +136,49 @@ struct Symbols {
     }
 };
 
+void check_literal_arrays(const Symbols& a, const Symbols& b) {
+    auto prefix = [](const Symbols& s, const std::string& name, uint32_t base,
+                     uint32_t width, uint32_t count) {
+        const auto& type = s.types.at(s.find(name).type_id);
+        check(type.kind == TY_ARRAY && type.is_complete && type.base == base &&
+              type.array_len == count && type.size == width * count, "array layout for " + name);
+        for (uint32_t i = 0; i < 513; ++i) {
+            uint32_t value = base == TID_BOOL ? i != 0 : base == TID_U8 ? uint8_t(i) : i;
+            s.bits(name, i * width, width, value);
+        }
+    };
+    prefix(a, "bytes", TID_U8, 1, 515);
+    a.bits("bytes", 513, 1, '\n');
+    a.bits("bytes", 514, 1, 'Z');
+    prefix(a, "halves", TID_U16, 2, 521);
+    a.bits("halves", 513 * 2, 2, 0xabcd);
+    for (uint32_t i = 514; i < 521; ++i) a.bits("halves", i * 2, 2, 0);
+    prefix(a, "expr", TID_U32, 4, 515);
+    a.bits("expr", 513 * 4, 4, 85);
+    a.bits("expr", 514 * 4, 4, 19);
+
+    prefix(b, "truths", TID_BOOL, 1, 516);
+    b.bits("truths", 513, 1, 0);
+    b.bits("truths", 514, 1, 1);
+    b.bits("truths", 515, 1, 1);
+    prefix(b, "words", TID_U32, 4, 515);
+    b.bits("words", 513 * 4, 4, 0xfedcba98u);
+    b.bits("words", 514 * 4, 4, 256);
+    prefix(b, "wide", TID_U64, 8, 514);
+    b.bits("wide", 513 * 8, 8, 0xfedcba9876543210ULL);
+    b.bits("extent", 0, 4, 514 * 8);
+    check(b.find("wide").is_referenced, "missing reference to completed array");
+    prefix(b, "sparse", TID_U32, 4, 518);
+    for (uint32_t i = 513; i < 516; ++i) b.bits("sparse", i * 4, 4, 0);
+    b.bits("sparse", 516 * 4, 4, 300);
+    b.bits("sparse", 517 * 4, 4, 77);
+}
+
 void test_small() {
     Project p;
+    // Force late fallback for expressions and designators after the same long literal prefix.
+    std::string values;
+    for (unsigned i = 0; i < 513; ++i) values += std::to_string(i) + ",";
     const auto source = p.write("main.c", R"(
 typedef struct Record { char tag; int code; short delta; } Record;
 enum { SCALE = (3 << 2) + 5 };
@@ -157,15 +198,23 @@ int codes[] = {'a', -'B', [3] = 'C' + 2, 'Z'};
 static inline int unused(void) { return 13; }
 static inline int leaf(int x) { return x + result; }
 int entry(int x) { return leaf(x); }
-)");
+unsigned char bytes[] = {)" + values + "'\\n','Z',};\n"
+        "unsigned short halves[521] = {" + values + "0xabcd};\n"
+        "unsigned expr[] = {" + values + "SCALE * 5,19};\n");
     std::string chain = "static inline int f0(void) { return 5; }\n";
     for (int i = 1; i < 40; ++i)
         chain += "static inline int f" + std::to_string(i) + "(void) { return f" +
                  std::to_string(i - 1) + "(); }\n";
     chain += "int root(void) { return f39(); }\n";
+    chain += "_Bool truths[] = {" + values + "'\\0','x',L'\\x100'};\n"
+             "unsigned words[] = {" + values + "0xfedcba98u,L'\\x100'};\n"
+             "unsigned long long wide[] = {" + values + "0xfedcba9876543210ULL,};\n"
+             "unsigned extent = sizeof(wide);\n"
+             "unsigned sparse[] = {" + values + "[516]=300,77};\n";
     p.declare({source, p.write("chain.c", chain)});
 
     Symbols a(p, 0), b(p, 1);
+    check_literal_arrays(a, b);
     const auto& rec = a.find("record");
     const auto& type = a.types.at(rec.type_id);
     check(type.kind == TY_STRUCT && type.size == 12 && type.align == 4 && type.members_count == 3 &&
@@ -225,6 +274,9 @@ int entry(int x) { return leaf(x); }
 
 void test_signatures(uint32_t flags) {
     Project p;
+    // Exercise the same literal plan with signed and unsigned plain char.
+    std::string chars;
+    for (unsigned i = 0; i < 64; ++i) chars += "'\\xff',";
     const auto source = p.write("signatures.c", R"(
 typedef char Row[4];
 typedef int Handler(char);
@@ -234,9 +286,11 @@ static inline char **dispatch(char tag, Row line, Handler handler, long double t
 extern int nine(int a, int b, int c, int d, int e, int f, int g, int h, char last);
 extern int grouped(char **p, int (*callback)(char code));
 extern char optional(char tag) __attribute__((weak));
-)");
+long long octets[] = {)" + chars + "};\n");
     p.declare({source}, false, flags);
     Symbols s(p, 0);
+    for (unsigned i = 0; i < 64; ++i)
+        s.bits("octets", i * 8, 8, flags & CF_UNSIGNED_CHAR ? 255 : UINT64_MAX);
     auto params = read_device(p.envs[0].params, p.envs[0].num_params);
     auto function = [&](const std::string& name, uint32_t count, bool variadic = false) -> const TypeRec& {
         const auto& type = s.types.at(s.find(name, SYM_FUNC).type_id);
@@ -286,6 +340,22 @@ extern char optional(char tag) __attribute__((weak));
     check(s.find("optional", SYM_FUNC).is_weak && weak.base == ch && param(weak, 0, "tag") == ch,
           "trailing weak attribute");
     check(params.size() == 25, "unexpected speculative parameter allocations");
+}
+
+void test_array_overflow() {
+    for (const std::string code : {"unsigned char a[4294967360ULL] = {1};",
+                                   "unsigned a[1073741825] = {1, 2, 3};"}) {
+        Project p;
+        auto source = p.write("overflow.c", code + "\n");
+        try {
+            p.declare({source});
+        } catch (const std::runtime_error& e) {
+            check(std::string(e.what()).find("array length or byte size exceeds 32-bit storage") !=
+                  std::string::npos, "unexpected error for " + code + " " + e.what());
+            continue;
+        }
+        throw std::runtime_error("accepted oversized array " + code);
+    }
 }
 
 void test_signature_spans() {
@@ -362,6 +432,7 @@ int main(int argc, char** argv) try {
     test_signatures(CF_NONE);
     test_signatures(CF_UNSIGNED_CHAR);
     test_signature_spans();
+    test_array_overflow();
     if (argc == 1) test_pch();
     puts("D0 declaration tests passed");
     return 0;

@@ -5,13 +5,38 @@
 #ifdef GPUCC_XE_MODULES
 #include "gpu_native_kernel.hpp"
 #include "gpu_xe_signature.hpp"
+#include "gpu_xe_init.hpp"
 extern "C" const unsigned char _binary_d0_bin_start[], _binary_d0_bin_end[];
 #endif
 
 namespace gpu::d {
 
 class Declarations;
-class PlanSignatures;
+class PlanDeclarations;
+class WriteLiteralArrays;
+class CharacterValues;
+
+// Plain char signedness is a translation-unit option. Resolve it once on
+// the token stream used by both parsers, including the explicit fallback.
+// The lexer packs narrow character bytes, so recover wide escapes from
+// the spelling before an initializer can truncate them to its target type.
+static void character_values(const TokenStreamSoA& ts, uint32_t flags) {
+    KernelTimer::record(queue().parallel_for<CharacterValues>(sycl::range<1>(ts.total_tokens),
+            [=](sycl::id<1> id) {
+        const uint32_t p = id[0];
+        if (ts.d_kind[p] != TK_CHAR) return;
+        const bool wide = ts.d_flags && (ts.d_flags[p] & TF_WIDE);
+        const char* s = ts.d_src + ts.d_off[p];
+        uint32_t i = wide ? 2 : 1;
+        const uint32_t n = ts.d_len[p];
+        if (n <= i + 1) return;
+        const int value = s[i] == '\\' ? (++i, decode_escape_char(s, i, n - 1)) : uint8_t(s[i++]);
+        if (i != n - 1) return; // Preserve the lexer encoding for multi-character constants.
+        if (wide) ts.d_val[p] = uint64_t(int64_t(value));
+        else if (flags & CF_UNSIGNED_CHAR) ts.d_val[p] = uint8_t(value);
+        else ts.d_val[p] = uint64_t(int64_t(int8_t(value)));
+    }));
+}
 
 void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t flags,
                     const GpuPchContext* pch, const int8_t* ids) {
@@ -86,6 +111,7 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         if (pch) clone_pch(*pch, ids, env, list, cnt, n, stride);
     };
     initialize();
+    character_values(ts, flags);
 
     const size_t workers = worker_count(n, 1, 8, 0, sizeof(DeclWorker));
     DeviceBuffer<DeclWorker> storage;
@@ -96,28 +122,43 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     if (native_parser(false)) {
         static const NativeKernel kernel(_binary_d0_bin_start, _binary_d0_bin_end - _binary_d0_bin_start,
                                          "gpucc_d0");
-        // Optional syntax-only prepass. Keep the full parser available
-        // when the wave cannot fit one extra word per token.
+        // D0 writes array destinations into the plan. Only enable that
+        // handoff when each token has a single TU owner and a dense TU ID.
+        bool arrays = ts.d_depth && ts.d_match && ts.total_tokens >= min_literal_count * 2;
+        for (uint32_t i = 0; arrays && i < n; ++i)
+            arrays = desc[i].tu_id == i &&
+                     (!i || desc[i - 1].tok_start + desc[i - 1].tok_count <= desc[i].tok_start);
+        // The full parser remains available without the extra word per token.
         DeviceBuffer<uint32_t> indices;
         const auto plan_bytes = checked_bytes<uint32_t>(ts.total_tokens);
         if (plan_bytes <= caps().max_alloc_bytes &&
             checked_add(plan_bytes, sizeof(DeclWork)) <= memory_budget().available_bytes) {
             auto* words = indices.ensure(ts.total_tokens);
             KernelTimer::record(queue().fill(words, 0u, ts.total_tokens));
-            KernelTimer::record(queue().parallel_for<PlanSignatures>(sycl::range<1>(ts.total_tokens),
+            KernelTimer::record(queue().parallel_for<PlanDeclarations>(sycl::range<1>(ts.total_tokens),
                     [=](sycl::id<1> id) {
-                plan_signature(ts, id[0], flags, words);
+                if (arrays && ts.d_kind[id[0]] == TK_LBRACE)
+                    plan_literal_array(ts, id[0], words);
+                else
+                    plan_signature(ts, id[0], flags, words);
             }));
-            batch_work.signatures = words;
+            batch_work.plans = words;
         }
         kernel.run(batch_work, scalar_groups(workers));
-        batch_work.signatures = nullptr;
+        batch_work.plans = nullptr;
         auto original = desc;
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
         run_stack = std::any_of(desc.begin(), desc.end(), [](auto& td) { return td.error_code == -31; });
         if (run_stack) {
             gpu::memcpy(tus, original.data(), checked_bytes<TuDesc>(n));
             initialize();
+        } else if (arrays && indices.data() &&
+                   std::none_of(desc.begin(), desc.end(), [](const auto& td) { return td.error_code; })) {
+            const auto* words = indices.data();
+            gpu::wait(KernelTimer::record(queue().parallel_for<WriteLiteralArrays>(
+                    sycl::range<1>(ts.total_tokens), [=](sycl::id<1> id) {
+                write_literal(ts, id[0], words, env);
+            })));
         }
         if (std::getenv("GPUCC_TRACE"))
             std::fprintf(stderr, "[TRACE-D0] native workers=%zu retry=%d\n", workers, run_stack);
@@ -131,6 +172,9 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
     }
     for (const auto& td : desc) {
+        if (td.error_code == -33)
+            throw std::runtime_error("D0 TU " + std::to_string(td.tu_id) +
+                                     " array length or byte size exceeds 32-bit storage");
         if (td.error_code == -31)
             throw MemoryError("D0 TU " + std::to_string(td.tu_id) +
                               " parser stack exhausted in routine " + std::to_string(td.error_line));
