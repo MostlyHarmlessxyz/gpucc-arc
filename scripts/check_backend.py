@@ -19,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # user's daemon socket, PCH overrides or memory limits.
 ENV = {key: value for key, value in os.environ.items() if not key.startswith("GPUCC_")}
 ENV.update(LC_ALL="C", GPUCC_INCLUDE_DIR=str(ROOT / "include"))
+PREPROCESS_ERRORS = (
+    ('#include "gpucc_missing_active_header.h"\n', b"active #include"),
+    ("#if +\n#endif\n", b"#if expression"),
+)
 
 
 def require(condition, message):
@@ -32,6 +36,13 @@ def run(cmd, env=ENV, check=True, timeout=1200):
         raise RuntimeError(f"{shlex.join(map(str, cmd))} returned {result.returncode}\n"
                            + (result.stdout + result.stderr).decode(errors="replace"))
     return result
+
+
+def check_preprocess_error(result, diagnostic):
+    # A later undefined-symbol error from ld must not count as a frontend rejection.
+    require(result.returncode == 1 and re.search(rb"TU \d+: .*" + re.escape(diagnostic), result.stderr),
+            f"expected {diagnostic.decode()} diagnostic, got exit {result.returncode}\n"
+            + result.stderr[-800:].decode(errors="replace"))
 
 
 def execute(path):
@@ -216,12 +227,13 @@ class Project:
         # Force an error after at least one successful wave. No partial
         # archive or duplicate members should replace the published file.
         original = archive.read_bytes()
-        self.sources[-1].write_text("#if +\n#endif\n")
-        result = run([gpucc, "--emit-archive", archive, "--batch-size", "7", *self.args],
-                     env, check=False)
-        require(result.returncode == 1 and b"TU " in result.stderr and
-                b"[TRACE-WAVE 0] tus=" in result.stderr, result.stderr)
-        require(archive.read_bytes() == original, "later failed wave changed the published archive")
+        for code, diagnostic in PREPROCESS_ERRORS:
+            self.sources[-1].write_text(code)
+            result = run([gpucc, "--emit-archive", archive, "--batch-size", "7", *self.args],
+                         env, check=False)
+            check_preprocess_error(result, diagnostic)
+            require(b"[TRACE-WAVE 0] tus=" in result.stderr, "expected a completed first wave")
+            require(archive.read_bytes() == original, "later failed wave changed the published archive")
 
 
 def pch(tmp, gpucc):
@@ -342,13 +354,14 @@ def daemon(tmp, gpucc, client):
         changed = project.oracle()
         require(changed != edited, "header edit did not affect the reference")
         request([client], changed)
-        before = exe.read_bytes()
-        project.sources[7].write_text("#if +\n#endif\n")
-        failure = run([client, *args], env, check=False)
-        require(failure.returncode == 1 and b"TU " in failure.stderr, failure.stderr)
-        require(exe.read_bytes() == before, "failed daemon request damaged existing executable")
-        project.unit(7, 107)
-        request([client], changed)
+        for code, diagnostic in PREPROCESS_ERRORS:
+            before = exe.read_bytes()
+            project.sources[7].write_text(code)
+            failure = run([client, *args], env, check=False)
+            check_preprocess_error(failure, diagnostic)
+            require(exe.read_bytes() == before, "failed daemon request damaged existing executable")
+            project.unit(7, 107)
+            request([client], changed)
         daemon_output(tmp, gpucc, client, env)
         require(server.poll() is None, "resident process was replaced")
     finally:
@@ -367,6 +380,28 @@ def daemon(tmp, gpucc, client):
     finally:
         run([gpucc, "--daemon-stop", "--daemon-sock", sock], env, timeout=30)
         wait_socket(sock, False)
+
+
+def spirv(tmp, gpucc):
+    env = {**ENV, "SYCL_DUMP_IMAGES": "1", "SYCL_CACHE_PERSISTENT": "1"}
+    for key in ("IGC_EnableDPEmulation", "OverrideDefaultFP64Settings"):
+        env.pop(key, None)
+    result = subprocess.run([gpucc, "-c", ROOT / "tests/float_bits.c", "-o", "float.o"],
+                            cwd=tmp, env=env, capture_output=True, timeout=1200)
+    require(result.returncode == 0, result.stderr.decode())
+    modules = list(tmp.glob("*.spv"))
+    require(modules, "no SPIR-V images dumped, select the SYCL JIT executable")
+    kernels = 0
+    for module in modules:
+        assembly = run(["spirv-dis", module]).stdout
+        kernels += assembly.count(b"OpEntryPoint Kernel")
+        require(not re.search(rb"OpCapability Float64|OpTypeFloat 64\b|__devicelib_.*fp64", assembly),
+                f"unexpected double precision in {module.name}")
+        imports = re.findall(rb'OpExtInstImport "([^"]+)"', assembly)
+        require(all(name == b"OpenCL.std" or name.startswith(b"NonSemantic.") for name in imports),
+                f"inspect device imports in {module.name}: {imports!r}")
+    require(kernels, "no device entry points")
+    print(f"Inspected {len(modules)} SPIR-V images and {kernels} kernel entries")
 
 
 def experimental(tmp, gpucc):
@@ -395,6 +430,7 @@ def main():
     parser.add_argument("--client", type=Path, default=ROOT / "build/gpucc-client")
     parser.add_argument("--budget-mb", type=int, help="also force SYCL batch retries, e.g. 48")
     parser.add_argument("--experimental", action="store_true", help="also check architectures A, B and C")
+    parser.add_argument("--check-spirv", action="store_true", help="inspect SYCL JIT device images")
     options = parser.parse_args()
     gpucc = options.gpucc.resolve(strict=True)
     client = options.client.resolve(strict=True)
@@ -414,6 +450,8 @@ def main():
         cases["VRAM budget"] = partial(budget, mb=options.budget_mb)
     if options.experimental:
         cases["A/B/C"] = experimental
+    if options.check_spirv:
+        cases["SPIR-V"] = spirv
     failures = []
     for name, test in cases.items():
         try:

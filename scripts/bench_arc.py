@@ -8,15 +8,18 @@ each executable is checked against GCC outside the timed intervals.
 """
 
 import argparse
+import ctypes
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
 from statistics import median
 import subprocess
 import tempfile
+import threading
 import time
 
 from check_backend import ENV, ROOT, Project, profile, require, run
@@ -30,6 +33,47 @@ SUITES = {
 }
 NAMES = (*SUITES, "pch", "zlib", "sqlite")
 COLD, WARM = 5, 20
+
+
+class NvmlPeak:
+    """Sample total device usage independently of the compiler's allocator."""
+
+    class Memory(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in ("total", "free", "used")]
+
+    def __init__(self):
+        uuid = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        require(uuid.startswith("GPU-") and "," not in uuid, "bind one GPU by UUID for --nvml")
+        self.nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        self.device = ctypes.c_void_p()
+        require(self.nvml.nvmlInit_v2() == 0, "NVML initialization failed")
+        rc = self.nvml.nvmlDeviceGetHandleByUUID(uuid.encode(), ctypes.byref(self.device))
+        require(rc == 0, f"NVML cannot find {uuid}")
+        self.stop = threading.Event()
+        self.error = False
+        self.thread = threading.Thread(target=self.sample)
+
+    def used(self):
+        memory = self.Memory()
+        if self.nvml.nvmlDeviceGetMemoryInfo(self.device, ctypes.byref(memory)):
+            self.error = True
+        return memory.used
+
+    def sample(self):
+        while not self.stop.wait(.005):
+            self.peak = max(self.peak, self.used())
+
+    def __enter__(self):
+        self.idle = self.peak = self.used()
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join()
+        self.nvml.nvmlShutdown()
+        if exc[0] is None:
+            require(not self.error, "NVML memory query failed")
 
 
 @dataclass
@@ -211,6 +255,7 @@ def main():
     parser.add_argument("--client", type=Path, default=ROOT / "build/gpucc-client")
     parser.add_argument("--workload", action="append", choices=NAMES, help="repeat to select multiple inputs")
     parser.add_argument("--json", type=Path, help="write all stage timings and individual samples")
+    parser.add_argument("--nvml", action="store_true", help="sample the UUID-bound CUDA GPU every 5 ms")
     options = parser.parse_args()
     gpucc = options.gpucc.resolve(strict=True)
     client = options.client.resolve(strict=True)
@@ -220,7 +265,12 @@ def main():
     for name in options.workload or NAMES:
         try:
             with tempfile.TemporaryDirectory(prefix="gpucc-bench-") as tmp:
-                result = benchmark(name, Path(tmp), gpucc, client)
+                if options.nvml:
+                    with NvmlPeak() as memory:
+                        result = benchmark(name, Path(tmp), gpucc, client)
+                    result.update(cuda_idle_bytes=memory.idle, cuda_peak_bytes=memory.peak)
+                else:
+                    result = benchmark(name, Path(tmp), gpucc, client)
             report["workloads"][name] = result
             display(name, result)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
