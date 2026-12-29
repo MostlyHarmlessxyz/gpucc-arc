@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_sizes.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <charconv>
@@ -18,39 +19,6 @@
 #include <vector>
 
 namespace gpu {
-
-static_assert(sizeof(size_t) == 8, "gpucc requires 64-bit host sizes");
-
-inline size_t checked_add(size_t a, size_t b) {
-    if (b > SIZE_MAX - a) throw std::overflow_error("GPU size addition overflow");
-    return a + b;
-}
-
-inline size_t checked_mul(size_t a, size_t b) {
-    if (b && a > SIZE_MAX / b) throw std::overflow_error("GPU size multiplication overflow");
-    return a * b;
-}
-
-template <typename T>
-inline size_t checked_bytes(size_t count) {
-    return checked_mul(count, sizeof(T));
-}
-
-inline size_t align_up(size_t n, size_t alignment) {
-    if (!alignment || (alignment & (alignment - 1)))
-        throw std::invalid_argument("GPU alignment must be a nonzero power of two");
-    return checked_add(n, alignment - 1) & ~(alignment - 1);
-}
-
-// Use the payload limit of the destination field when high bits encode tags.
-inline uint32_t checked_offset(size_t n, uint32_t limit = UINT32_MAX) {
-    if (n > limit) throw std::overflow_error("GPU offset exceeds " + std::to_string(limit));
-    return static_cast<uint32_t>(n);
-}
-
-struct MemoryError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
 
 struct DeviceCaps {
     std::string name;
@@ -285,17 +253,17 @@ inline void free(void* ptr) {
 
 // Reusable workspace. Growing discards old contents before allocating so the
 // peak VRAM requirement does not include two copies of the same scratch array.
-template <typename T = uint8_t>
-class DeviceBuffer {
+template <typename T, bool Host>
+class UsmBuffer {
     // A global cache can predate the first runtime call and be destroyed last.
     std::shared_ptr<detail::Runtime> owner_;
     T* ptr_ = nullptr;
     size_t capacity_ = 0;
 public:
-    DeviceBuffer() = default;
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    ~DeviceBuffer() {
+    UsmBuffer() = default;
+    UsmBuffer(const UsmBuffer&) = delete;
+    UsmBuffer& operator=(const UsmBuffer&) = delete;
+    ~UsmBuffer() {
         if (!ptr_) return;
         try { owner_->release(ptr_); }
         catch (...) { owner_->record_error(std::current_exception()); }
@@ -305,7 +273,8 @@ public:
     T* ensure(size_t count) {
         if (count > capacity_) {
             release();
-            ptr_ = gpu::malloc_device<T>(count);
+            if constexpr (Host) ptr_ = gpu::malloc_host<T>(count);
+            else ptr_ = gpu::malloc_device<T>(count);
             owner_ = detail::runtime_owner();
             capacity_ = count;
         }
@@ -319,6 +288,9 @@ public:
         owner->check_errors();
     }
 };
+
+template <typename T = uint8_t> using DeviceBuffer = UsmBuffer<T, false>;
+template <typename T = uint8_t> using HostBuffer = UsmBuffer<T, true>;
 
 // One worker is a work-group. This is a scheduling budget, never a guarantee
 // that all groups are resident. Scratch is one slab shared across workers.

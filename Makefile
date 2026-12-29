@@ -54,12 +54,23 @@ $(OBJDIR)/gpucc: $(OBJS)
 build/gpucc: $(OBJDIR)/gpucc FORCE
 	ln -f $< $@
 
-ifeq ($(BACKEND),sycl)
-$(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
+$(OBJDIR)/test_preprocess.o: tests/test_preprocess.cu Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -Isrc -MMD -MP -c $< -o $@
 
 $(OBJDIR)/test_%: $(OBJDIR)/test_%.o
 	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+
+test-preprocess: $(OBJDIR)/test_preprocess
+	$<
+
+.PHONY: test-preprocess
+
+ifeq ($(BACKEND),sycl)
+$(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
+	$(GPU_CXX) $(GPU_COMPILE) -Isrc -MMD -MP -c $< -o $@
+
+test-vfs: $(OBJDIR)/test_vfs
+	$<
 
 INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms)
 test-infra: $(INFRA_TESTS)
@@ -69,7 +80,7 @@ test-softfloat: $(OBJDIR)/test_softfloat
 	$<
 
 test: test-infra test-softfloat
-.PHONY: test-infra test-softfloat
+.PHONY: test-infra test-softfloat test-vfs
 endif
 
 .SECONDARY:

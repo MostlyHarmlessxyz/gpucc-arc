@@ -12,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <cerrno>
+#include <exception>
 #include <functional>
 #include <fcntl.h>
 #include <dirent.h>
@@ -46,6 +48,7 @@ struct VfsThreadPool {
     size_t total_items = 0;
     size_t gen = 0;
     size_t active_workers = 0;
+    std::exception_ptr error;
     bool stop = false;
 
     static unsigned default_threads() {
@@ -74,7 +77,13 @@ struct VfsThreadPool {
                     while (true) {
                         size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
                         if (i >= n) break;
-                        fn(i);
+                        try {
+                            fn(i);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            if (!error) error = std::current_exception();
+                            break;
+                        }
                     }
                     {
                         std::lock_guard<std::mutex> lk(mtx);
@@ -104,6 +113,7 @@ struct VfsThreadPool {
         {
             std::lock_guard<std::mutex> lk(mtx);
             cur_fn = fn;
+            error = nullptr;
             total_items = n;
             next_idx.store(0, std::memory_order_relaxed);
             active_workers = workers.size();
@@ -113,6 +123,7 @@ struct VfsThreadPool {
         std::unique_lock<std::mutex> lk(mtx);
         cv_done.wait(lk, [&]() { return active_workers == 0; });
         cur_fn = nullptr;
+        if (error) std::rethrow_exception(error);
     }
 };
 
@@ -131,7 +142,7 @@ struct RawByteVec {
 
     void alloc_uninit(size_t n) {
         if (n > cap) {
-            size_t nc = (n + 63u) & ~size_t(63u);
+            size_t nc = gpu::align_up(n, 64);
             ptr.reset(new char[nc]);
             cap = nc;
         }
@@ -196,27 +207,44 @@ struct DaemonVfsCache {
     std::mutex dir_mtx;
     std::unordered_map<std::string, DaemonDirPreload> preload_dirs;
 
-    // Persistent PINNED pre-faulted host staging buffer for zero-page-fault assembly + 24 GB/s H2D!
+    // The cache owns the staging memory through completion of the bulk upload.
+#ifdef GPUCC_SYCL
+    gpu::HostBuffer<char> staging;
+#endif
     char*  pinned_upload_ptr = nullptr;
     size_t pinned_upload_cap = 0;
 
     char* ensure_pinned_upload(size_t bytes) {
         if (bytes > pinned_upload_cap) {
+            size_t nc = gpu::align_up(gpu::checked_add(bytes, bytes / 4), 4096);
+#ifdef GPUCC_SYCL
+            if (nc > gpu::caps().max_alloc_bytes) nc = bytes;
+            pinned_upload_ptr = nullptr;
+            pinned_upload_cap = 0;
+            try {
+                pinned_upload_ptr = staging.ensure(nc);
+            } catch (const gpu::MemoryError&) {
+                return nullptr; // build_host can use its pageable local buffer
+            }
+#else
             if (pinned_upload_ptr) cudaFreeHost(pinned_upload_ptr);
-            size_t nc = (bytes < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : ((bytes + (bytes >> 2) + 4095u) & ~size_t(4095u));
+            if (bytes < (64u << 20)) nc = 64u << 20;
             if (cudaMallocHost(&pinned_upload_ptr, nc) != cudaSuccess) {
                 pinned_upload_ptr = nullptr;
                 pinned_upload_cap = 0;
                 return nullptr;
             }
+#endif
             pinned_upload_cap = nc;
         }
         return pinned_upload_ptr;
     }
 
+#ifndef GPUCC_SYCL
     ~DaemonVfsCache() {
         if (pinned_upload_ptr) { cudaFreeHost(pinned_upload_ptr); pinned_upload_ptr = nullptr; }
     }
+#endif
 
     static inline size_t shard_of(const std::string& s) {
         return (size_t)(fnv1a_hash(s.data(), (uint32_t)s.size()) & (NUM_SHARDS - 1));
@@ -254,25 +282,44 @@ struct DaemonVfsCache {
     }
 };
 
-// Persistent single-slab GPU VFS allocation (reused across daemon compiles with ZERO cudaMalloc!)
+// Keep the slab across daemon requests. Rotate the start by a cache line on
+// rebuild so successive VFS snapshots have different pointers for Pass 0.
 struct PersistentVfsSlab {
+#ifdef GPUCC_SYCL
+    gpu::DeviceBuffer<char> storage;
+#endif
     char*    d_base = nullptr;
     size_t   cap = 0;
     uint32_t gen = 0;
 
     char* ensure(size_t bytes) {
-        size_t need = bytes + 1024;
-        if (need > cap) {
-            if (d_base) CUDA_CHECK(cudaFree(d_base));
-            size_t alloc_sz = (need < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : (need + (need >> 2));
+        size_t need = gpu::checked_add(bytes, 1024);
+        if (bytes > cap) {
+            size_t alloc_sz = gpu::checked_add(need, need / 4);
+            release();
+#ifdef GPUCC_SYCL
+            size_t limit = std::min(gpu::memory_budget().available_bytes, gpu::caps().max_alloc_bytes);
+            if (alloc_sz > limit) alloc_sz = need <= limit ? need : bytes;
+            d_base = storage.ensure(alloc_sz);
+#else
+            if (need < (64u << 20)) alloc_sz = 64u << 20;
             CUDA_CHECK(cudaMalloc(&d_base, alloc_sz));
+#endif
             cap = alloc_sz;
         }
         gen++;
-        return d_base + ((size_t)(gen & 15u) * 64u);
+        size_t offset = (gen & 15u) * 64u;
+        return offset <= cap - bytes ? d_base + offset : d_base;
     }
     void release() {
-        if (d_base) { cudaFree(d_base); d_base = nullptr; cap = 0; }
+#ifndef GPUCC_SYCL
+        if (d_base) CUDA_CHECK(cudaFree(d_base));
+#endif
+        d_base = nullptr;
+        cap = 0;
+#ifdef GPUCC_SYCL
+        storage.release();
+#endif
     }
 };
 
@@ -818,18 +865,26 @@ struct HostVfsBuilder {
             return rf;
         }
         struct stat st{};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return rf; }
-        size_t sz = (size_t)st.st_size;
-
         RawByteVec buf;
-        buf.alloc_uninit(sz + 2);
         size_t rd = 0;
-        while (rd < sz) {
-            ssize_t n = ::read(fd, buf.data() + rd, sz - rd);
-            if (n <= 0) break;
-            rd += (size_t)n;
+        {
+            struct FileGuard {
+                int fd;
+                ~FileGuard() { ::close(fd); }
+            } guard{fd};
+            if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return rf;
+            // Chunk boundaries use bit 31 for the heavy-expansion flag.
+            if (st.st_size < 0 || st.st_size > INT32_MAX - 2)
+                throw std::overflow_error("VFS source exceeds 31-bit offset limit: " + np);
+            size_t sz = (size_t)st.st_size;
+            buf.alloc_uninit(sz + 2);
+            while (rd < sz) {
+                ssize_t n = ::read(fd, buf.data() + rd, sz - rd);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) throw std::runtime_error("incomplete VFS input read: " + np);
+                rd += (size_t)n;
+            }
         }
-        ::close(fd);
         buf.sz = rd + 2;
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
@@ -869,32 +924,38 @@ struct HostVfsBuilder {
         return rf;
     }
 
+    uint32_t reserve_source(size_t bytes) {
+        uint32_t offset = cur_data_off;
+        cur_data_off = gpu::checked_offset(gpu::checked_add(offset, bytes), INT32_MAX);
+        return offset;
+    }
+
+    uint32_t append_path(const std::string& text) {
+        size_t offset = paths_buf.size();
+        gpu::checked_offset(gpu::checked_add(gpu::checked_add(offset, text.size()), 1));
+        paths_buf.append(text);
+        paths_buf.push_back('\0');
+        return (uint32_t)offset;
+    }
+
     int32_t commit_raw_file(RawFileBuf& rf, std::queue<int32_t>& bfs) {
         auto it = path_to_id.find(rf.np);
         if (it != path_to_id.end()) return it->second;
         if (!rf.ok) { missing_paths.insert(rf.np); return -1; }
 
-        uint32_t data_off = cur_data_off;
-        size_t blen = rf.bytes_len();
-        cur_data_off += (uint32_t)blen;
+        uint32_t data_off = reserve_source(rf.bytes_len());
         uint32_t rd = rf.raw_rd();
 
         std::string dir = dirname_of(rf.np);
-        uint32_t p_off = (uint32_t)paths_buf.size();
-        paths_buf.append(rf.np);
-        paths_buf.push_back('\0');
-        uint32_t d_off = (uint32_t)paths_buf.size();
-        paths_buf.append(dir);
-        paths_buf.push_back('\0');
+        uint32_t p_off = append_path(rf.np);
+        uint32_t d_off = append_path(dir);
 
         uint64_t gh = rf.guard_hash();
         const std::string& gn = rf.guard_name();
         uint32_t g_off = 0, g_len = 0;
         if (gh != 0 && !gn.empty()) {
-            g_off = (uint32_t)paths_buf.size();
+            g_off = append_path(gn);
             g_len = (uint32_t)gn.size();
-            paths_buf.append(gn);
-            paths_buf.push_back('\0');
         }
 
         VfsFileEntry e{};
@@ -989,16 +1050,13 @@ struct HostVfsBuilder {
     int32_t add_virtual_file(const std::string& vpath, const std::string& content) {
         std::string vbuf = content;
         if (vbuf.empty() || vbuf.back() != '\n') vbuf.push_back('\n');
-        uint32_t data_len = (uint32_t)vbuf.size();
+        uint32_t data_len = gpu::checked_offset(vbuf.size(), INT32_MAX);
         vbuf.push_back('\0');
-        uint32_t data_off = cur_data_off;
-        cur_data_off += (uint32_t)vbuf.size();
+        uint32_t data_off = reserve_source(vbuf.size());
 
         std::string dir = dirname_of(vpath);
-        uint32_t p_off = (uint32_t)paths_buf.size();
-        paths_buf.append(vpath); paths_buf.push_back('\0');
-        uint32_t d_off = (uint32_t)paths_buf.size();
-        paths_buf.append(dir); paths_buf.push_back('\0');
+        uint32_t p_off = append_path(vpath);
+        uint32_t d_off = append_path(dir);
         VfsFileEntry e{};
         e.path_off = p_off; e.path_len = (uint32_t)vpath.size();
         e.dir_off = d_off;  e.dir_len = (uint32_t)dir.size();
@@ -1624,7 +1682,8 @@ struct HostVfsBuilder {
         size_t nd = dirs.size();
         if (nd == 0) return;
         std::vector<std::vector<std::string>> per_dir(nd);
-        std::vector<bool> ok_dir(nd, false);
+        // Workers update different directories concurrently, so avoid packed bits.
+        std::vector<uint8_t> ok_dir(nd, false);
 
         global_vfs_pool().parallel_for(nd, [&](size_t idx) {
             const std::string& d = dirs[idx];
@@ -1678,7 +1737,7 @@ struct HostVfsBuilder {
     }
 
     // ============================================================
-    // Phase 0A (100% Pure CPU/Disk — ZERO CUDA calls!)
+    // Phase 0A: discover files and pack the host image before any device upload.
     // ============================================================
     std::vector<int32_t> build_host(
         const std::vector<std::string>& tu_paths,
@@ -1696,7 +1755,24 @@ struct HostVfsBuilder {
         daemon_cache = dcache;
         close_inc_dir_fds();
         cur_data_off = 0;
+        upload_ptr = nullptr;
+        upload_total_bytes = 0;
+        paths_buf.clear();
+        files.clear();
         payloads.clear();
+        file_direct_incs.clear();
+        file_pre_def_incs.clear();
+        path_to_id.clear();
+        missing_paths.clear();
+        angle_inc_cache.clear();
+        for (auto& shard : dir_stat_shards) shard.map.clear();
+        if (out_pch_plan) *out_pch_plan = {};
+        gpu::checked_offset(tu_paths.size());
+        gpu::checked_offset(gpu::checked_add(user_inc_dirs.size(), nostdinc ? 1 : 3), INT32_MAX);
+        if (force_includes.size() > 8)
+            throw std::invalid_argument("VFS supports at most 8 forced includes");
+        if (max_pchs > INT8_MAX + 1u)
+            throw std::invalid_argument("VFS PCH count exceeds signed 8-bit ID range");
 
         char cwdbuf[4096];
         if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = cwdbuf;
@@ -1832,7 +1908,11 @@ struct HostVfsBuilder {
                     if (fid >= 0) break;
                 }
             }
-            if (fid >= 0) built_force_fids.push_back(fid);
+            if (fid < 0) {
+                fprintf(stderr, "gpucc: cannot open forced include: %s\n", fi.c_str());
+                return {};
+            }
+            built_force_fids.push_back(fid);
         }
 
         std::vector<std::string> preload_list;
@@ -1858,8 +1938,10 @@ struct HostVfsBuilder {
         }
 
         // Build open-addressing hash table
+        size_t slots = gpu::checked_mul(files.size(), 4);
+        if (slots > (1u << 31)) throw std::overflow_error("VFS hash table capacity overflow");
         uint32_t cap = 64;
-        while (cap < files.size() * 4) cap <<= 1;
+        while (cap < slots) cap <<= 1;
         built_hash_cap = cap;
         built_htab.assign(cap, VfsLookupSlot{0, 0, 0, -1});
         for (uint32_t i = 0; i < files.size(); i++) {
@@ -1875,22 +1957,25 @@ struct HostVfsBuilder {
         built_inc_off.resize(inc_dirs.size());
         built_inc_len.resize(inc_dirs.size());
         for (size_t i = 0; i < inc_dirs.size(); i++) {
-            built_inc_off[i] = (uint32_t)paths_buf.size();
+            built_inc_off[i] = append_path(inc_dirs[i]);
             built_inc_len[i] = (uint32_t)inc_dirs[i].size();
-            paths_buf.append(inc_dirs[i]);
-            paths_buf.push_back('\0');
         }
 
-        // Parallel zero-page-fault assembly into ONE contiguous upload buffer!
-        auto al64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+        // Pass 0 also reserves 64 KiB beyond the source and predefined macros.
         raw_data_size = cur_data_off;
-        size_t pos = al64((size_t)raw_data_size + 16);
-        off_paths   = pos; pos += al64(paths_buf.size() + 16);
-        off_files   = pos; pos += al64(sizeof(VfsFileEntry) * files.size());
-        off_hash    = pos; pos += al64(sizeof(VfsLookupSlot) * cap);
-        off_inc_off = pos; pos += al64(sizeof(uint32_t) * inc_dirs.size());
-        off_inc_len = pos; pos += al64(sizeof(uint32_t) * inc_dirs.size());
-        off_predefs = pos; pos += al64(predefs.size() + 16);
+        gpu::checked_offset(gpu::checked_add(raw_data_size, predefs.size()), UINT32_MAX - 65536u);
+        size_t pos = gpu::align_up((size_t)raw_data_size + 16, 64);
+        auto region = [&](size_t bytes) {
+            size_t start = pos;
+            pos = gpu::checked_add(pos, gpu::align_up(bytes, 64));
+            return start;
+        };
+        off_paths   = region(paths_buf.size() + 16);
+        off_files   = region(gpu::checked_bytes<VfsFileEntry>(files.size()));
+        off_hash    = region(gpu::checked_bytes<VfsLookupSlot>(cap));
+        off_inc_off = region(gpu::checked_bytes<uint32_t>(inc_dirs.size()));
+        off_inc_len = region(gpu::checked_bytes<uint32_t>(inc_dirs.size()));
+        off_predefs = region(predefs.size() + 16);
 
         char* up = daemon_cache ? daemon_cache->ensure_pinned_upload(pos) : nullptr;
         if (up) {
@@ -1913,7 +1998,8 @@ struct HostVfsBuilder {
         memset(upload_ptr + raw_data_size, 0, off_paths - raw_data_size);
         memcpy(upload_ptr + off_paths,   paths_buf.data(),     paths_buf.size());
         memset(upload_ptr + off_paths + paths_buf.size(), 0, 16);
-        memcpy(upload_ptr + off_files,   files.data(),         sizeof(VfsFileEntry) * files.size());
+        if (!files.empty())
+            memcpy(upload_ptr + off_files, files.data(), sizeof(VfsFileEntry) * files.size());
         memcpy(upload_ptr + off_hash,    built_htab.data(),    sizeof(VfsLookupSlot) * cap);
         memcpy(upload_ptr + off_inc_off, built_inc_off.data(), sizeof(uint32_t) * inc_dirs.size());
         memcpy(upload_ptr + off_inc_len, built_inc_len.data(), sizeof(uint32_t) * inc_dirs.size());
@@ -1924,10 +2010,12 @@ struct HostVfsBuilder {
     }
 
     // ============================================================
-    // Phase 0B: Single-Slab Bulk H2D Upload (1 cudaMalloc + 1 cudaMemcpy!)
+    // Phase 0B: one allocation (or a borrowed daemon slab) and one bulk H2D copy.
     // ============================================================
     void upload_to_gpu(GpuVfs& out_vfs, PersistentVfsSlab* slab = nullptr) {
         memset(&out_vfs, 0, sizeof(out_vfs));
+        if (!upload_ptr || !upload_total_bytes)
+            throw std::logic_error("VFS upload requested before a successful host build");
         out_vfs.data_size    = raw_data_size;
         out_vfs.paths_size   = (uint32_t)paths_buf.size();
         out_vfs.num_files    = (uint32_t)files.size();
@@ -1939,9 +2027,22 @@ struct HostVfsBuilder {
         if (slab) {
             d_slab = slab->ensure(upload_total_bytes);
         } else {
+#ifdef GPUCC_SYCL
+            d_slab = gpu::malloc_device<char>(upload_total_bytes);
+#else
             CUDA_CHECK(cudaMalloc(&d_slab, upload_total_bytes));
+#endif
         }
+#ifdef GPUCC_SYCL
+        try {
+            gpu::memcpy(d_slab, upload_ptr, upload_total_bytes);
+        } catch (...) {
+            if (!slab) gpu::free(d_slab);
+            throw;
+        }
+#else
         CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
+#endif
 
         out_vfs.d_data    = d_slab;
         out_vfs.d_paths   = d_slab + off_paths;
@@ -1951,7 +2052,7 @@ struct HostVfsBuilder {
         out_vfs.d_inc_len = (uint32_t*)(d_slab + off_inc_len);
         out_vfs.d_predefs = d_slab + off_predefs;
         out_vfs.d_keys    = out_vfs.d_paths;
-        out_vfs.num_force_inc = (uint32_t)(built_force_fids.size() < 8 ? built_force_fids.size() : 8);
+        out_vfs.num_force_inc = (uint32_t)built_force_fids.size();
         for (uint32_t k = 0; k < out_vfs.num_force_inc; k++) out_vfs.force_inc_fids[k] = built_force_fids[k];
     }
 
@@ -1971,14 +2072,26 @@ struct HostVfsBuilder {
         auto fids = build_host(tu_paths, user_inc_dirs, builtin_inc_dir, cli_defines,
                                force_includes, nostdinc, compile_flags, is_c11,
                                out_pch_plan, max_pchs, nullptr);
-        if (fids.empty() && !tu_paths.empty()) exit(1);
+        if (fids.empty() && !tu_paths.empty()) {
+#ifdef GPUCC_SYCL
+            throw std::runtime_error("VFS host build failed");
+#else
+            exit(1);
+#endif
+        }
         upload_to_gpu(out_vfs, nullptr);
         return fids;
     }
 
     static void free_gpu(GpuVfs& v) {
+#ifdef GPUCC_SYCL
+        auto* data = v.d_data;
+        v = {};
+        gpu::free(data);
+#else
         if (v.d_data) cudaFree(v.d_data);
         memset(&v, 0, sizeof(v));
+#endif
     }
 
     // Fast parallel CPU-tail weight estimation for multi-wave Tail-Wave Scheduling (<1ms over 1,648 TUs!)

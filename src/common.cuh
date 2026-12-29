@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu_sizes.hpp"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -7,6 +8,7 @@
 
 #ifdef GPUCC_SYCL
 #include "gpu_runtime.hpp"
+#include "gpu_collectives.hpp"
 #define GPUCC_HD inline
 #define GPUCC_INLINE inline
 #define GPUCC_NOINLINE __attribute__((noinline)) inline
@@ -56,6 +58,37 @@ inline void gpu_prefer_max_l1(KernelT kernel) {
     }
 }
 #endif
+
+// Read-only loads and counter updates shared by the CUDA and SYCL kernels.
+namespace gpu {
+#ifdef GPUCC_SYCL
+struct alignas(16) Uint4 { uint32_t x, y, z, w; };
+template <class T> inline T load(const T* p) { return *p; }
+template <class T> inline T atomic_add(T* p, T x) { return device_atomic(*p).fetch_add(x); }
+template <class T> inline T atomic_or(T* p, T x) { return device_atomic(*p).fetch_or(x); }
+template <class T> inline T atomic_max(T* p, T x) { return device_atomic(*p).fetch_max(x); }
+template <class T> inline T atomic_cas(T* p, T expected, T desired) {
+    device_atomic(*p).compare_exchange_strong(expected, desired);
+    return expected;
+}
+#else
+using Uint4 = uint4;
+template <class T> GPUCC_INLINE T load(const T* p) { return __ldg(p); }
+template <class T> GPUCC_INLINE T atomic_add(T* p, T x) { return atomicAdd(p, x); }
+template <class T> GPUCC_INLINE T atomic_or(T* p, T x) { return atomicOr(p, x); }
+template <class T> GPUCC_INLINE T atomic_max(T* p, T x) { return atomicMax(p, x); }
+template <class T> GPUCC_INLINE T atomic_cas(T* p, T expected, T desired) {
+    return atomicCAS(p, expected, desired);
+}
+GPUCC_INLINE uint32_t funnel_shift_right(uint32_t lo, uint32_t hi, uint32_t shift) {
+    return __funnelshift_r(lo, hi, shift);
+}
+template <class T> GPUCC_INLINE int popcount(T x) {
+    if constexpr (sizeof(T) == 8) return __popcll(x);
+    return __popc(x);
+}
+#endif
+} // namespace gpu
 
 // ============================================================
 // Architecture Selection
