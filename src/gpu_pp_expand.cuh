@@ -4238,6 +4238,7 @@ struct PpIfParser {
     const PpTuState*   st;   // non-null => direct zero-alloc macro-aware eval!
     const PpVfsShared* sh;
     bool               need_expand;
+    bool               invalid = false;
 
     __device__ void skip_ws() { while (p < n && is_space_ch((unsigned char)s[p])) p++; }
 
@@ -4257,12 +4258,20 @@ struct PpIfParser {
 
     __device__ PpIfVal parse_expr(bool active = true) { return parse_ternary(active); }
 
+    __device__ int64_t evaluate(PpScratch& scr) {
+        auto result = parse_expr();
+        skip_ws();
+        if (invalid || p != n) scr.fail(PP_ERR_IF_EXPR);
+        return result.val;
+    }
+
     __device__ PpIfVal parse_primary(bool active) {
         skip_ws();
-        if (p >= n || need_expand) return {0, false};
+        if (need_expand) return {0, false};
+        if (p >= n) { invalid = true; return {0, false}; }
         if (s[p] == '(') {
             p++; PpIfVal v = parse_expr(active); skip_ws();
-            if (p < n && s[p] == ')') p++;
+            if (p < n && s[p] == ')') p++; else invalid = true;
             return v;
         }
         if (s[p] == '\'') {
@@ -4271,7 +4280,7 @@ struct PpIfParser {
                 int ch = (s[p] == '\\') ? (p++, decode_escape_char(s, p, n)) : (unsigned char)s[p++];
                 cv = (cv << 8) | (ch & 0xFF);
             }
-            if (p < n && s[p] == '\'') p++;
+            if (p < n && s[p] == '\'') p++; else invalid = true;
             return {cv, false};
         }
         if (is_digit_ch((unsigned char)s[p])) {
@@ -4373,6 +4382,7 @@ struct PpIfParser {
             }
             return {0, false};
         }
+        invalid = true;
         return {0, false};
     }
 
@@ -4441,7 +4451,12 @@ struct PpIfParser {
     __device__ PpIfVal parse_lor(bool active)    { PpIfVal l = parse_land(active); while (match("||", 2)) { PpIfVal r = parse_land(active && l.val == 0); l = {(l.val != 0 || r.val != 0) ? 1 : 0, false}; } return l; }
     __device__ PpIfVal parse_ternary(bool active) {
         PpIfVal c = parse_lor(active);
-        if (match("?", 1)) { PpIfVal t = parse_expr(active && c.val != 0); match(":", 1); PpIfVal f = parse_ternary(active && c.val == 0); return c.val ? t : f; }
+        if (match("?", 1)) {
+            PpIfVal t = parse_expr(active && c.val != 0);
+            if (!match(":", 1)) { invalid = true; return {0, false}; }
+            PpIfVal f = parse_ternary(active && c.val == 0);
+            return c.val ? t : f;
+        }
         return c;
     }
 };
@@ -5638,7 +5653,7 @@ GPUCC_NOINLINE int64_t pp_eval_if_expr(
         scr.fail(PP_ERR_IF_EXPR);
 #else
         PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false};
-        res = p.parse_expr().val;
+        res = p.evaluate(scr);
 #endif
     }
     scr.restore(smark);
@@ -5665,7 +5680,7 @@ GPUCC_NOINLINE int64_t pp_eval_if_expr_track_mut(
     if (!hit_mut) {
         uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
         PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false};
-        res = p.parse_expr().val;
+        res = p.evaluate(scr);
     }
     scr.restore(smark);
     return res;
