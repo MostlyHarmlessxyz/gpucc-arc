@@ -37,19 +37,25 @@ void gpu_run_backend_arch_d(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
     prof.gpu_decl_pass_ms = declare();
     {
         gpu::KernelTimer timer;
-        try {
-            program.parse(batch, ts, headers, n, functions, true);
-        } catch (const RetryParse&) {
-            // Parsing can append symbols, static data and assembly. Rebuild
-            // those tables before replaying the wave with the larger stack.
-            if (std::getenv("GPUCC_TRACE"))
-                std::fprintf(stderr, "[TRACE-D1] native stack limit, replaying wave\n");
-            const double first_sort = program.sort_ms;
-            prof.gpu_decl_pass_ms += declare();
-            program.parse(batch, ts, headers, n, functions);
-            program.sort_ms += first_sort;
+        bool native = true, expanded = true;
+        double sort = 0;
+        for (;;) {
+            try {
+                program.parse(batch, ts, headers, n, functions, native, expanded);
+                break;
+            } catch (const RetryParse& retry) {
+                // Discard all symbols, strings and static data appended
+                // during speculation. Each retry disables a failing path.
+                if (std::getenv("GPUCC_TRACE"))
+                    std::fprintf(stderr, "[TRACE-D1] %s, replaying wave\n",
+                                 retry.split ? "switch split failed" : "native stack limit");
+                expanded = false;
+                if (!retry.split) native = false;
+                sort += program.sort_ms;
+                prof.gpu_decl_pass_ms += declare();
+            }
         }
-        prof.gpu_func_sort_ms = program.sort_ms;
+        prof.gpu_func_sort_ms = sort + program.sort_ms;
         prof.gpu_func_parse_ir_ms = timer.finish();
     }
     code.lower(batch, program, n, functions, prof);

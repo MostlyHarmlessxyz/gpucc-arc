@@ -44,7 +44,7 @@ OBJS := $(addprefix $(OBJDIR)/,frontend$(IMAGE).o main.o)
 ifeq ($(BACKEND),cuda)
 OBJS += $(addprefix $(OBJDIR)/,arch_abc.o arch_d.o)
 else
-DEVICE_UNITS := sycl_decl sycl_parse sycl_lower sycl_elf sycl_assembly sycl_abc
+DEVICE_UNITS := sycl_decl sycl_parse sycl_parse_stack sycl_lower sycl_elf sycl_assembly sycl_abc
 OBJS += $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,$(DEVICE_UNITS)) sycl_backend.o) $(XE_DECL) $(XE_PARSE)
 endif
 
@@ -135,10 +135,10 @@ $(XE_DIR)/%.o: src/xe_worker.cpp src/xe_entry.clcpp src/gpu_xe_device.hpp \
 endif
 
 $(OBJDIR)/sycl_decl.o: $(PARSERS)/gpu_decl_pass.cuh
-$(OBJDIR)/sycl_parse.o: $(PARSERS)/gpu_func_codegen.cuh $(PARSERS)/gpu_parse_lean.cuh
+$(OBJDIR)/sycl_parse.o $(OBJDIR)/sycl_parse_stack.o: $(PARSERS)/gpu_func_codegen.cuh $(PARSERS)/gpu_parse_lean.cuh
 $(OBJDIR)/sycl_abc.o: $(PARSERS)/gpu_func_codegen.cuh
-$(OBJDIR)/sycl_decl.o $(OBJDIR)/sycl_parse.o $(OBJDIR)/sycl_abc.o: GPU_COMPILE += -I$(PARSERS) -Isrc
-CODEGEN := $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,frontend sycl_decl sycl_parse sycl_lower))
+$(OBJDIR)/sycl_decl.o $(OBJDIR)/sycl_parse.o $(OBJDIR)/sycl_parse_stack.o $(OBJDIR)/sycl_abc.o: GPU_COMPILE += -I$(PARSERS) -Isrc
+CODEGEN := $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,frontend sycl_decl sycl_parse sycl_parse_stack sycl_lower))
 
 $(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend$(IMAGE).o $(OBJDIR)/sycl_decl$(IMAGE).o $(XE_DECL)
 	$(GPU_CXX) $(GPU_LINK) $^ $(XE_LIBS) -o $@

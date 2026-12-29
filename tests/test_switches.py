@@ -1,4 +1,4 @@
-"""Exercise native D1 switch splitting, replay and bounded worker storage."""
+"""Exercise native D1 region splitting, replay and bounded worker storage."""
 
 import argparse
 import os
@@ -53,6 +53,180 @@ def test(gpucc, root, n, retry=False, single=False):
     print(f"PASS {n} arms, {chunks} chunks, {workers} workers, {retries} retries")
 
 
+def extended(gpucc, root, replay):
+    source, main = root / "flow.c", root / "driver.c"
+    obj, exe, ref = root / "flow.o", root / "flow", root / "reference"
+    # More than 128 successive fallthroughs must span a chunk boundary.
+    arms = "\n".join(f"case {i}: total += {i};" + ("" if i < 160 else " break;")
+                     for i in range(5, 605))
+    # A declaration at switch scope aborts the chunk *after* its nested
+    # block has appended static storage and a string to the TU.
+    abort = "int y = 7; total += y;" if replay else ""
+    source.write_text("""
+int adjust(int, const char *);
+int pick(int x) {
+    int total = 1;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (x == -2) goto late;
+        switch (x) {
+        case 0: {
+            static int visits = 5;
+            total += adjust(++visits, "split-state");
+        }
+        """ + abort + """
+        break;
+        case 1: goto late;
+        case 2: goto done;
+        case 3: early: total += 11; continue;
+        case 4:
+            switch (pass) { case 0: total += 13; break; default: total -= 3; }
+            break;
+        """ + arms + """
+        case 605: late: total += 17; break;
+        case 606: goto early;
+        default: total -= 9;
+        }
+        total += 32;
+    }
+done:
+    return total;
+}
+int adjust(int n, const char *s) { static int bias = 3; return n + s[bias++ & 3]; }
+""")
+    main.write_text(r"""
+extern int printf(const char *, ...), pick(int);
+int main(void) {
+    for (int i = -2; i <= 607; ++i) printf("%d\n", pick(i));
+    return 0;
+}
+""")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GPUCC_")}
+    env.update(GPUCC_TRACE="1", LC_ALL="C")
+    log = run([gpucc, "-nostdinc", "-c", source, "-o", obj], env).stderr.decode()
+    trace = re.search(r"TRACE-D1.*switches=(\d+) chunks=(\d+) retries=(\d+)", log)
+    if replay:
+        if ("[TRACE-D1] switch split failed, replaying wave" not in log or
+                log.count("[TRACE-D0] native workers=") != 2 or not trace or
+                trace.groups() != ("0", "0", "0")):
+            raise RuntimeError(f"expected clean whole-wave replay\n{log}")
+    elif (not trace or trace[1] != "1" or int(trace[2]) < 2 or trace[3] != "0" or
+          "replaying wave" in log):
+        raise RuntimeError(f"expected successful split\n{log}")
+    symbols = run(["readelf", "-sW", obj], env).stdout
+    if len(re.findall(rb"\bOBJECT\s+LOCAL\b", symbols)) != 2 or obj.read_bytes().count(b"split-state\0") != 1:
+        raise RuntimeError(f"unexpected static storage or string copies\n{symbols.decode()}")
+    run(["gcc", main, source, "-o", ref])
+    run(["gcc", main, obj, "-o", exe])
+    if run([exe], timeout=10).stdout != run([ref], timeout=10).stdout:
+        raise RuntimeError(f"switch control flow differs from GCC (replay={replay})")
+    print(f"PASS extended switch control flow and static storage (replay={replay})")
+
+
+def check_split(gpucc, source, counts):
+    exe, ref = source.with_suffix(""), source.with_suffix(".gcc")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GPUCC_")}
+    env["GPUCC_TRACE"] = "1"
+    log = run([gpucc, "-nostdinc", source, "-o", exe], env).stderr.decode()
+    trace = re.search(r"\[TRACE-D1\] functions=2 workers=\d+ IR capacity=\d+ "
+                      rf"switches=0 chunks=(\d+) retries=0 {counts}$", log, re.M)
+    if not trace or int(trace[1]) < 2 or "replaying wave" in log or "native stack limit" in log:
+        raise RuntimeError(f"expected successful {source.stem} split ({counts})\n{log}")
+    run(["gcc", source, "-o", ref])
+    if run([exe], timeout=10).stdout != run([ref], timeout=10).stdout:
+        raise RuntimeError(f"{source.stem} output differs from GCC")
+    return int(trace[1])
+
+
+def if_chain(gpucc, root):
+    source = root / "chain.c"
+    arms = []
+    for i in range(321):
+        # A mid-chain jump skips the adjustment in the skeleton.
+        jump = " goto done;" if i == 160 else ""
+        arms.append(f"if (x == {i}) {{ total += {5 * i + 1};{jump} }}")
+    source.write_text("""
+extern int printf(const char *, ...);
+int pick(int x) {
+    int total = x + 3;
+    """ + "\n    else ".join(arms) + r"""
+    else { total -= 13; }
+    total += 17;
+done:
+    return total;
+}
+int main(void) {
+    for (int i = -1; i <= 321; ++i) printf("%d\n", pick(i));
+    return 0;
+}
+""")
+    chunks = check_split(gpucc, source, "chains=1 sequences=0")
+    print(f"PASS 321 braced conditions, final else and goto, {chunks} chunks")
+
+
+def assignments(gpucc, root):
+    source = root / "assignments.c"
+    # Each fragment depends on the preceding value of x. Observe every store.
+    stores = "\n".join(f"x += {i + 1}; a[{i}] = x;" for i in range(360))
+    source.write_text("""
+extern int printf(const char *, ...);
+void fill(int *a, int x) {
+""" + stores + r"""
+}
+int main(void) {
+    int a[360];
+    fill(a, 19);
+    for (int i = 0; i < 360; ++i) printf("%d\n", a[i]);
+    return 0;
+}
+""")
+    chunks = check_split(gpucc, source, "chains=0 sequences=1")
+    print(f"PASS 360 dependent assignments and stores, {chunks} chunks")
+
+
+def case_scope(gpucc, root):
+    source, exe = root / "scope.c", root / "scope"
+    # The break bypasses a declaration whose scope still covers case 1.
+    source.write_text("""
+int v = 11;
+int f(int x) {
+    switch (x) {
+    case 0: {""" + ";" * 4096 + """} break;
+    static int v = 7;
+    case 1: return v;
+    default: break;
+    }
+    return 0;
+}
+int main(void) { return f(1) != 7; }
+""")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GPUCC_")}
+    run([gpucc, "-nostdinc", source, "-o", exe], env)
+    run([exe], timeout=10)
+    print("PASS case label uses the local static after a break")
+
+
+def nested_labels(gpucc, root):
+    source, exe = root / "labels.c", root / "labels"
+    source.write_text("""
+int pick(int x) {
+    int y = 0;
+    switch (x) {
+    case 0: {""" + ";" * 1001 + """}
+        if (x < 0) case 1: case 2: y += 7;
+        break;
+    default: y = 1;
+    }
+    return y;
+}
+int main(void) {
+    return pick(0) != 0 || pick(1) != 7 || pick(2) != 7 || pick(3) != 1;
+}
+""")
+    run([gpucc, "-nostdinc", source, "-o", exe])
+    run([exe], timeout=10)
+    print("PASS consecutive labels inside an unbraced conditional")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpucc", type=Path, default=Path("build/gpucc"))
@@ -61,3 +235,9 @@ if __name__ == "__main__":
         test(compiler, Path(directory), 300, retry=True)
         test(compiler, Path(directory), 830, single=True)
         test(compiler, Path(directory), 3600)
+        extended(compiler, Path(directory), replay=False)
+        extended(compiler, Path(directory), replay=True)
+        if_chain(compiler, Path(directory))
+        assignments(compiler, Path(directory))
+        case_scope(compiler, Path(directory))
+        nested_labels(compiler, Path(directory))

@@ -4,7 +4,12 @@
 
 namespace gpu::d {
 
-struct RetryParse {};
+struct ParseWork;
+void submit_stack(ParseWork work);
+
+struct RetryParse {
+    bool split = false;
+};
 
 struct Program {
     DeviceBuffer<IrOp> ops;
@@ -14,7 +19,7 @@ struct Program {
     double sort_ms = 0;
 
     void parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
-               uint32_t n, uint32_t functions, bool allow_native = false);
+               uint32_t n, uint32_t functions, bool allow_native = false, bool expand_splits = false);
 };
 
 struct MachineCode {

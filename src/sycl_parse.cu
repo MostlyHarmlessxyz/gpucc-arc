@@ -16,7 +16,6 @@ static_assert(sizeof(IrOp) == 16);
 
 class Match;
 class Plan;
-class Parse;
 class Stitch;
 class Validate;
 
@@ -84,58 +83,233 @@ void match_pairs(TokenStreamSoA stream) {
     }));
 }
 
-// Only speculate when parsing a function cannot allocate static storage,
-// emit an assembly block or introduce an implicit function declaration.
-// A failed split then has no object-level effects for a retry to undo.
-inline void plan_switch(const TokenStreamSoA& tokens, const FuncJob& job, SplitPlan& plan) {
-    plan.count = 0;
+// Find a complete chain of braced statements at function scope. A non-final
+// chunk ends just before the 'else' that connects it to the following one.
+inline void plan_chain(const TokenStreamSoA& ts, const FuncJob& job, SplitPlan& plan) {
+    const auto* k = ts.d_kind;
+    const auto* match = ts.d_match;
+    const uint32_t end = job.body_end;
+    const uint32_t target = std::max(PAR_TARGET_CHUNK_TOKS,
+        (job.tok_len + PAR_MAX_CHUNKS_PER_FUNC - 1) / PAR_MAX_CHUNKS_PER_FUNC);
+    for (uint32_t i = job.body_start + 1; i < end; ++i) {
+        if (k[i] == TK_LBRACE || k[i] == TK_LPAREN || k[i] == TK_LBRACK) {
+            if (match[i] <= i || match[i] >= end) return;
+            i = match[i];
+            continue;
+        }
+        if (k[i] != TK_IF || (k[i - 1] != TK_SEMI && k[i - 1] != TK_LBRACE &&
+                              k[i - 1] != TK_RBRACE)) continue;
+        uint32_t count = 0, p = i;
+        for (;;) {
+            if (k[p + 1] != TK_LPAREN || match[p + 1] <= p + 1 || match[p + 1] >= end - 1) return;
+            const uint32_t body = match[p + 1] + 1;
+            if (k[body] != TK_LBRACE || match[body] <= body || match[body] >= end) break;
+            if (!count || p - plan.starts[count - 1] >= target) {
+                if (count == PAR_MAX_CHUNKS_PER_FUNC) return;
+                plan.starts[count++] = p;
+            }
+            p = match[body] + 1;
+            if (k[p] == TK_ELSE && k[p + 1] == TK_IF) { ++p; continue; }
+            if (k[p] == TK_ELSE) {
+                if (k[p + 1] != TK_LBRACE || match[p + 1] <= p + 1 || match[p + 1] >= end) break;
+                p = match[p + 1] + 1;
+            }
+            if (count >= 2 && p - i >= job.tok_len / 2) {
+                plan.left = i;
+                plan.right = p;
+                plan.mode = PAR_IFCHAIN;
+                plan.shared_effects = true;
+                plan.count = count;
+                return;
+            }
+            i = p - 1;
+            break;
+        }
+    }
+}
+
+// A long suffix of simple assignments needs no control-flow dispatch.
+// Compile the expressions in parallel and concatenate their IR in source
+// order. The generated program still observes every data dependency.
+inline void plan_assignments(const TokenStreamSoA& ts, const FuncJob& job, SplitPlan& plan) {
+    const auto* k = ts.d_kind;
+    const auto* match = ts.d_match;
+    uint32_t lb = job.body_start, rb = job.body_end;
+    for (uint32_t i = lb + 1; i < rb; ++i) {
+        if (k[i] == TK_FOR && k[i + 1] == TK_LPAREN && match[i + 1] < rb - 1) {
+            const uint32_t body = match[i + 1] + 1;
+            if (k[body] == TK_LBRACE && match[body] < rb && match[body] > body + job.tok_len / 2) {
+                lb = body;
+                rb = match[body];
+                break;
+            }
+        }
+        if (k[i] == TK_LBRACE || k[i] == TK_LPAREN || k[i] == TK_LBRACK) i = match[i];
+    }
+    const uint32_t target = std::max(PAR_TARGET_CHUNK_TOKS,
+        (rb - lb + PAR_MAX_CHUNKS_PER_FUNC - 1) / PAR_MAX_CHUNKS_PER_FUNC);
+    uint32_t count = 0, first = lb + 1;
+    for (uint32_t i = first; i < rb; ++i) {
+        if (k[i] == TK_LBRACE) {
+            i = match[i];
+            first = i + 1;
+            count = 0;
+        } else if (k[i] == TK_LPAREN || k[i] == TK_LBRACK) {
+            i = match[i];
+        } else if (k[i] == TK_SEMI) {
+            // Accept x, x[index] or a parenthesized lvalue on the left.
+            uint32_t op = first;
+            if (k[first] == TK_IDENT) {
+                ++op;
+                if (k[op] == TK_LBRACK) op = match[op] + 1;
+            } else if (k[first] == TK_LPAREN) op = match[first] + 1;
+            if (op >= i || k[op] < TK_ASSIGN || k[op] > TK_OR_ASSIGN) {
+                if (first != i) count = 0;
+            } else if (!count || first - plan.starts[count - 1] >= target) {
+                if (count == PAR_MAX_CHUNKS_PER_FUNC) return;
+                plan.starts[count++] = first;
+            }
+            first = i + 1;
+        }
+    }
+    if (first != rb || count < 2 || rb - plan.starts[0] < job.tok_len / 2) return;
+    plan.left = lb;
+    plan.right = rb;
+    plan.mode = PAR_SEQ;
+    plan.shared_effects = true;
+    plan.count = count;
+}
+
+// A split that might publish static storage, strings or symbols needs a
+// clean declaration environment on failure. Reserve this path for long
+// bodies. Ordinary switches retain inexpensive local retry.
+inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const TuEnv& env,
+                        bool expanded, SplitPlan& plan) {
     const auto* k = tokens.d_kind;
     const auto* match = tokens.d_match;
     const uint32_t end = job.body_end;
-    uint32_t lb = 0, rb = 0;
+    // Kernel-mode constant tracking only scans a bounded lookahead.
+    const bool large = expanded && !(env.compile_flags & CF_KERNEL_MODEL) &&
+                       job.tok_len >= 6 * PAR_TARGET_CHUNK_TOKS;
+    bool shared = false, has_static = false;
+    uint32_t lb = 0, rb = 0, new_tag = none, last_use = none, names = 0;
     for (uint32_t i = job.body_start + 1; i < end; ++i) {
         const uint8_t kind = k[i];
-        if (kind == TK_ASM || kind == TK_STATIC || kind == TK_STR || kind == TK_GOTO ||
-            kind == TK_EXTERN || kind == TK_ATTRIBUTE || kind == TK_TYPEDEF || kind == TK_ELLIPSIS ||
-            kind == TK_STRUCT || kind == TK_UNION || kind == TK_ENUM ||
-            (kind >= TK_BUILTIN_MEMCPY && kind <= TK_BUILTIN_STRLEN)) return;
+        if (kind == TK_HASH || kind == TK_ASM || kind == TK_EXTERN || kind == TK_ATTRIBUTE ||
+            kind == TK_TYPEDEF || kind == TK_ELLIPSIS || kind == TK_ENUM) return;
+        if (kind == TK_GOTO && (k[i + 1] != TK_IDENT || i + 2 >= end || k[i + 2] != TK_SEMI)) return;
+        if (kind == TK_STATIC) has_static = true;
+        // Parenthesized prototypes can also publish a declaration.
+        if (kind == TK_RPAREN && k[i + 1] == TK_LPAREN) shared = true;
+        if (has_static || kind == TK_STR || kind == TK_GOTO ||
+            (kind >= TK_BUILTIN_MEMCPY && kind <= TK_BUILTIN_STRLEN)) shared = true;
         if (kind == TK_IDENT) {
-            if (k[i + 1] == TK_LPAREN) return;
-            // These predefined identifiers also append to TU rodata.
-            uint64_t name = tokens.d_val[i];
-            if (name == decl_fnv1a_cstr("__func__") || name == decl_fnv1a_cstr("__FUNCTION__") ||
-                name == decl_fnv1a_cstr("__PRETTY_FUNCTION__")) return;
+            ++names;
+            const uint64_t name = tokens.d_val[i];
+            if (k[i + 1] == TK_LPAREN || name == decl_fnv1a_cstr("__func__") ||
+                name == decl_fnv1a_cstr("__FUNCTION__") || name == decl_fnv1a_cstr("__PRETTY_FUNCTION__"))
+                shared = true;
+        }
+        // Statement expressions can rewind the skeleton IR. A compound
+        // literal may outlive a fragment that shares its frame slots.
+        if (kind == TK_LBRACE) {
+            if (k[i - 1] == TK_LPAREN) return;
+            if (k[i - 1] == TK_RPAREN) {
+                const uint32_t open = match[i - 1];
+                if (open <= job.body_start || open >= i - 1) return;
+                const auto before = k[open - 1];
+                if (before != TK_IF && before != TK_WHILE && before != TK_FOR && before != TK_SWITCH)
+                    return;
+            }
+        }
+        if (kind == TK_STRUCT || kind == TK_UNION) {
+            shared = true;
+            if (k[i + 1] == TK_IDENT && i + 2 < end) {
+                const uint32_t p = i + 1;
+                uint32_t id;
+                const bool found = tu_lookup_tag_tid(env, tokens.d_src, tokens.d_val[p],
+                    tokens.d_src + tokens.d_off[p], tokens.d_len[p], id);
+                if (k[i + 2] == TK_LBRACE) {
+                    // Keep a local tag definition and its uses in one part.
+                    if (found || new_tag != none) return;
+                    new_tag = last_use = p;
+                } else if (!found) {
+                    if (new_tag == none || k[new_tag - 1] != kind ||
+                        tokens.d_val[new_tag] != tokens.d_val[p] ||
+                        !dev_streq(tokens.d_src + tokens.d_off[new_tag], tokens.d_len[new_tag],
+                                   tokens.d_src + tokens.d_off[p], tokens.d_len[p])) return;
+                    last_use = p;
+                } else if (id >= env.num_types || !env.types[id].is_complete) return;
+            } else if (k[i + 1] != TK_LBRACE) return;
         }
         if (kind == TK_SWITCH) {
-            if (lb || k[i + 1] != TK_LPAREN || match[i + 1] >= end - 1) return;
-            lb = match[i + 1] + 1;
-            if (k[lb] != TK_LBRACE || (rb = match[lb]) >= end || rb <= lb) return;
+            if (k[i + 1] != TK_LPAREN || match[i + 1] <= i + 1 || match[i + 1] >= end - 1) return;
+            const uint32_t left = match[i + 1] + 1, right = match[left];
+            if (k[left] != TK_LBRACE || right >= end || right <= left) return;
+            if (lb) shared = true;
+            if (right - left > rb - lb) { lb = left; rb = right; }
         }
+        if (shared && !large) return;
     }
-    if (!lb || rb - lb < PAR_MIN_REGION_TOKS || (rb - lb) * 2u < job.tok_len) return;
+    // compile_par_chunk reserves 10,000 local static names per fragment.
+    if (has_static && names >= 10000) return;
+    auto check_tag = [&] {
+        if (new_tag == last_use || !plan.count) return;
+        for (uint32_t c = 0; c < plan.count; ++c)
+            if (new_tag < plan.starts[c] && plan.starts[c] <= last_use) plan.count = 0;
+        if (new_tag < plan.right && plan.right <= last_use) plan.count = 0;
+    };
+    if (!lb || rb - lb < PAR_MIN_REGION_TOKS || rb - lb < job.tok_len / 2) {
+        if (large) {
+            plan_chain(tokens, job, plan);
+            if (!plan.count && !lb) plan_assignments(tokens, job, plan);
+            check_tag();
+        }
+        return;
+    }
     // A split must start at a top-level arm. Bound the number of labels
     // per chunk as well as token length for generated switches of tiny arms.
     const uint32_t target = std::max(PAR_TARGET_CHUNK_TOKS,
         (rb - lb + PAR_MAX_CHUNKS_PER_FUNC - 1) / PAR_MAX_CHUNKS_PER_FUNC);
     constexpr uint32_t max_arms = std::extent_v<decltype(ParChunkResult::ret_patches)>;
     uint32_t count = 0, arms = 0;
+    bool previous_boundary = false;
     for (uint32_t p = lb + 1; p < rb; ++p) {
         if (k[p] == TK_LBRACE || k[p] == TK_LPAREN || k[p] == TK_LBRACK) {
             if (match[p] <= p || match[p] >= rb) return;
             p = match[p];
         } else if (k[p] == TK_CASE || k[p] == TK_DEFAULT) {
-            if (!count || p - plan.starts[count - 1] >= target || arms == max_arms) {
+            if (!count && p != lb + 1) {
+                // A declaration before the first case is part of the
+                // snapshot. Do not let the skeleton swallow a nested label.
+                if (p != lb + 4 || k[lb + 1] != TK_IDENT || k[lb + 2] != TK_IDENT ||
+                    k[lb + 3] != TK_SEMI) return;
+                uint32_t id;
+                if (!tu_lookup_typedef_tid(env, tokens.d_src, tokens.d_val[lb + 1],
+                        tokens.d_src + tokens.d_off[lb + 1], tokens.d_len[lb + 1], id) ||
+                    id >= env.num_types || env.types[id].kind == TY_FUNC) return;
+            }
+            // In "if (x) case 1: case 2: stmt" both labels are part of
+            // the controlled statement. Keep the entire run in one part.
+            const bool boundary = !count || k[p - 1] == TK_SEMI || k[p - 1] == TK_RBRACE ||
+                (previous_boundary && p >= lb + 4 && k[p - 3] == TK_CASE &&
+                 k[p - 2] == TK_INT && k[p - 1] == TK_COLON);
+            previous_boundary = boundary;
+            if (!count || (boundary && (p - plan.starts[count - 1] >= target || arms == max_arms))) {
                 if (count == PAR_MAX_CHUNKS_PER_FUNC) return;
                 plan.starts[count++] = p;
                 arms = 0;
             }
-            ++arms;
+            if (++arms > max_arms) return;
         }
     }
     if (count >= 2) {
         plan.left = lb;
         plan.right = rb;
+        plan.mode = PAR_SWITCH;
+        plan.shared_effects = shared;
         plan.count = count;
+        check_tag();
     }
 }
 
@@ -144,17 +318,25 @@ inline bool is_branch(const IrOp& op) { return op.op == IR_JMP || op.op == IR_JC
 // The skeleton owns the outer control flow and its stack layout. Branches
 // within each fragment are relative to that fragment until this pass.
 inline bool stitch(const ParFuncDesc& pd, const ParChunkResult* chunks,
-                   const IrOp* fragments, IrOp* dst, IrFuncMeta& result, uint32_t limit) {
-    if (!pd.skel_ok || pd.skel_num_gotos || pd.suffix_skel_pos > pd.skel_ir_len ||
-        pd.hole_ir_pos + 3 != pd.suffix_skel_pos || pd.sw_j_disp >= pd.hole_ir_pos ||
+                   const IrOp* fragments, IrOp* dst, IrFuncMeta& result, uint32_t limit,
+                   const TuEnv& env, const char* src, sycl::nd_item<1> it) {
+    const uint32_t lane = it.get_local_linear_id();
+    const bool is_switch = pd.mode == PAR_SWITCH;
+    const auto* skeleton = fragments + pd.skel_ir_off;
+    if (!pd.skel_ok || pd.suffix_skel_pos > pd.skel_ir_len ||
+        pd.hole_ir_pos + 3 != pd.suffix_skel_pos || (is_switch && (pd.sw_j_disp >= pd.hole_ir_pos ||
+        skeleton[pd.sw_j_disp].op != IR_JMP)) ||
         pd.frame_imm_at >= pd.hole_ir_pos) return false;
+    for (uint32_t i = pd.hole_ir_pos; i < pd.suffix_skel_pos; ++i)
+        if (skeleton[i].op != IR_JMP) return false;
     uint32_t base[PAR_MAX_CHUNKS_PER_FUNC];
     int32_t frame = pd.skel_frame_used;
     uint32_t pos = pd.hole_ir_pos;
     uint32_t def = none;
     for (uint32_t c = 0; c < pd.num_chunks; ++c) {
         const auto& part = chunks[pd.chunk_base + c];
-        if (part.abort_flag || part.err_code || part.num_gotos || part.num_exits ||
+        if (part.abort_flag || part.err_code || (is_switch && part.num_exits) ||
+            (!is_switch && part.num_breaks && !pd.has_outer_loop) ||
             (part.num_conts && !pd.has_outer_loop) || pos > limit || part.ir_len > limit - pos)
             return false;
         frame = std::max(frame, part.frame_used);
@@ -163,31 +345,39 @@ inline bool stitch(const ParFuncDesc& pd, const ParChunkResult* chunks,
             if (def != none) return false;
             def = pos + uint32_t(part.default_pos);
         }
-        for (uint32_t i = 0; i < part.ir_len; ++i) {
+        for (uint32_t i = lane; i < part.ir_len; i += it.get_local_range(0)) {
             auto op = fragments[part.ir_off + i];
             if (is_branch(op) && op.imm != none) op.imm += base[c];
-            dst[pos++] = op;
+            dst[pos + i] = op;
         }
+        pos += part.ir_len;
     }
+    // All early exits above depend only on shared, immutable descriptors.
+    // The leader can now patch branches in the copied fragments.
+    gpu::barrier(it);
+    if (lane) return true;
 
     X64IrRec out{dst, pos, limit, 0, false, 0};
-    const uint32_t after = out.jmp_rel32();
-    const uint32_t dispatch = out.pos;
-    out.mov_rm64(RAX, RBP, pd.sw_expr_slot);
-    for (uint32_t c = 0; c < pd.num_chunks; ++c) {
-        const auto& part = chunks[pd.chunk_base + c];
-        for (uint32_t i = 0; i < part.num_cases; ++i) {
-            const auto& arm = part.cases[i];
-            if (arm.val >= INT32_MIN && arm.val <= INT32_MAX) out.cmp_ri64(RAX, int32_t(arm.val));
-            else { out.mov_ri64(RCX, uint64_t(arm.val)); out.cmp_rr64(RAX, RCX); }
-            out.patch_branch(out.jcc_rel32(CC_E), base[c] + arm.target_pos);
+    uint32_t dispatch = none;
+    if (is_switch) {
+        const uint32_t after = out.jmp_rel32();
+        dispatch = out.pos;
+        out.mov_rm64(RAX, RBP, pd.sw_expr_slot);
+        for (uint32_t c = 0; c < pd.num_chunks; ++c) {
+            const auto& part = chunks[pd.chunk_base + c];
+            for (uint32_t i = 0; i < part.num_cases; ++i) {
+                const auto& arm = part.cases[i];
+                if (arm.val >= INT32_MIN && arm.val <= INT32_MAX) out.cmp_ri64(RAX, int32_t(arm.val));
+                else { out.mov_ri64(RCX, uint64_t(arm.val)); out.cmp_rr64(RAX, RCX); }
+                out.patch_branch(out.jcc_rel32(CC_E), base[c] + arm.target_pos);
+            }
         }
+        if (def != none) out.patch_branch(out.jmp_rel32(), def);
+        if (!out.overflow) out.patch_branch(after, out.pos);
     }
-    if (def != none) out.patch_branch(out.jmp_rel32(), def);
     const uint32_t suffix = out.pos;
     const uint32_t tail = pd.skel_ir_len - pd.suffix_skel_pos;
     if (out.overflow || suffix > limit || tail > limit - suffix) return false;
-    out.patch_branch(after, suffix);
     auto shift = [&](uint32_t p) {
         return p >= pd.suffix_skel_pos ? suffix + (p - pd.suffix_skel_pos) : p;
     };
@@ -197,12 +387,43 @@ inline bool stitch(const ParFuncDesc& pd, const ParChunkResult* chunks,
         if (is_branch(op) && op.imm != none) op.imm = shift(uint32_t(op.imm));
         dst[shift(i)] = op;
     }
-    dst[pd.sw_j_disp].imm = dispatch;
+    if (is_switch) dst[pd.sw_j_disp].imm = dispatch;
+    // Intra-fragment jumps were already resolved by the parser. Remaining
+    // jumps can target a label in the skeleton or any other fragment.
+    auto resolve = [&](const GotoPatch& jump) {
+        auto matches = [&](const LabelRec& label) {
+            return jump.inline_id == label.inline_id && jump.hash == label.hash &&
+                   jump.len == label.len && dev_streq(tu_str_ptr(env, src, jump.off), jump.len,
+                                                     tu_str_ptr(env, src, label.off), label.len);
+        };
+        for (uint32_t i = 0; i < pd.skel_num_labels; ++i)
+            if (matches(pd.skel_labels[i])) return shift(pd.skel_labels[i].code_pos);
+        for (uint32_t c = 0; c < pd.num_chunks; ++c) {
+            const auto& part = chunks[pd.chunk_base + c];
+            for (uint32_t i = 0; i < part.num_labels; ++i)
+                if (matches(part.labels[i])) return base[c] + part.labels[i].code_pos;
+        }
+        return none;
+    };
+    for (uint32_t i = 0; i < pd.skel_num_gotos; ++i) {
+        const auto& jump = pd.skel_gotos[i];
+        const auto target = resolve(jump);
+        if (target == none) return false;
+        dst[shift(jump.jmp_disp_at)].imm = target;
+    }
     dst[pd.frame_imm_at].imm = (uint32_t(frame) + 15) & ~15u;
     for (uint32_t c = 0; c < pd.num_chunks; ++c) {
         auto& part = chunks[pd.chunk_base + c];
+        for (uint32_t i = 0; i < part.num_gotos; ++i) {
+            const auto& jump = part.gotos[i];
+            const auto target = resolve(jump);
+            if (target == none) return false;
+            dst[base[c] + jump.jmp_disp_at].imm = target;
+        }
+        for (uint32_t i = 0; i < part.num_exits; ++i)
+            dst[base[c] + part.exit_patches[i]].imm = suffix;
         for (uint32_t i = 0; i < part.num_breaks; ++i)
-            dst[base[c] + part.break_patches[i]].imm = suffix;
+            dst[base[c] + part.break_patches[i]].imm = is_switch ? suffix : shift(pd.skel_brk_pos);
         for (uint32_t i = 0; i < part.num_rets; ++i)
             dst[base[c] + part.ret_patches[i]].imm = shift(pd.skel_epi_pos);
         for (uint32_t i = 0; i < part.num_conts; ++i)
@@ -236,7 +457,7 @@ void reject(const FuncJob& job, const Failure& failure) {
 } // namespace
 
 void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
-                    uint32_t n, uint32_t functions, bool allow_native) {
+                    uint32_t n, uint32_t functions, bool allow_native, bool expand_splits) {
     capacity = 0;
     sort_ms = 0;
     if (!functions) return;
@@ -299,7 +520,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
                 return;
             }
         }
-        if (job.tok_len >= PAR_MIN_FUNC_TOKS) plan_switch(stream, job, plan[j]);
+        if (job.tok_len >= PAR_MIN_FUNC_TOKS) plan_region(stream, job, env, expand_splits, plan[j]);
     }));
     std::vector<uint32_t> ids(functions);
     {
@@ -324,6 +545,8 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     // tables. Each worker initializes the descriptor it owns on the device.
     std::vector<Task> primary, chunks, retry;
     std::vector<uint32_t> split;
+    size_t chains = 0, sequences = 0;
+    bool mixed = false;
     size_t temporary = 0;
     for (uint32_t j : ids) {
         const auto& job = host[j];
@@ -335,6 +558,12 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         }
         const uint32_t si = checked_offset(split.size());
         split.push_back(j);
+        mixed |= choice.shared_effects;
+        chains += choice.mode == PAR_IFCHAIN;
+        sequences += choice.mode == PAR_SEQ;
+        if (std::getenv("GPUCC_TRACE"))
+            std::fprintf(stderr, "[TRACE-D1] split job=%u tokens=%u mode=%u chunks=%u\n",
+                         j, job.tok_len, unsigned(choice.mode), choice.count);
         primary.push_back({j, si, checked_offset(chunks.size()), checked_offset(temporary), bound});
         temporary = checked_add(temporary, bound);
         for (uint32_t c = 0; c < choice.count; ++c) {
@@ -350,15 +579,41 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     DeviceBuffer<IrOp> scratch_ir;
     DeviceBuffer<Task> list;
     DeviceBuffer<uint8_t> needs_retry;
-    auto* redo = needs_retry.ensure(split.size());
-    auto* desc = descriptors.ensure(split.size());
-    auto* completed = parts.ensure(chunks.size());
-    auto* fragments = scratch_ir.ensure(checked_offset(temporary, INT32_MAX));
-    const size_t max_tasks = std::max(primary.size(), chunks.size());
-    auto* tasks = list.ensure(max_tasks);
-    const size_t workers = worker_count(max_tasks, 1, 8, 0, sizeof(ParseWorker));
+    const size_t num_parts = chunks.size();
+    // Long ordinary functions must not delay the launch of a large
+    // switch's children. Publish just the skeletons, then run both sorts
+    // of work together. Keep declaration order and IR slots unchanged.
+    if (mixed) {
+        std::vector<Task> skeletons;
+        for (const Task& t : primary) {
+            if (t.split == none) chunks.push_back(t);
+            else skeletons.push_back(t);
+        }
+        primary.swap(skeletons);
+        std::stable_sort(chunks.begin(), chunks.end(),
+                         [](const Task& a, const Task& b) { return a.bound > b.bound; });
+    }
+    const size_t max_tasks = std::max({primary.size(), chunks.size(), size_t(functions)});
     DeviceBuffer<ParseWorker> storage;
-    auto* pool = storage.ensure(workers);
+    size_t workers;
+    try {
+        needs_retry.ensure(split.size());
+        descriptors.ensure(split.size());
+        parts.ensure(num_parts);
+        scratch_ir.ensure(checked_offset(temporary, INT32_MAX));
+        list.ensure(max_tasks);
+        workers = worker_count(std::max(size_t(functions), num_parts), 1, 8, 0, sizeof(ParseWorker));
+        storage.ensure(workers);
+    } catch (const MemoryError&) {
+        if (!mixed) throw;
+        throw RetryParse{true};
+    }
+    auto* redo = needs_retry.data();
+    auto* desc = descriptors.data();
+    auto* completed = parts.data();
+    auto* fragments = scratch_ir.data();
+    auto* tasks = list.data();
+    auto* pool = storage.data();
 
     // Each phase receives only ready tasks. Queue order publishes the
     // skeleton snapshots before the first chunk reads one.
@@ -383,25 +638,32 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             return;
         }
 #endif
-        KernelTimer::record(queue().parallel_for<Parse>(sycl::nd_range<1>(scalar_groups(active), 1),
-                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
-            run_scalar_group(item.get_group_linear_id(), batch_work);
-        }));
+        submit_stack(batch_work);
     };
     submit(primary, false, native);
     if (!chunks.empty()) {
         submit(chunks, true, native);
-        KernelTimer::record(queue().parallel_for<Stitch>(sycl::range<1>(split.size()),
-                [=](sycl::id<1> id) {
-            const auto& pd = desc[id[0]];
+        constexpr size_t width = 128;
+        KernelTimer::record(queue().parallel_for<Stitch>(sycl::nd_range<1>(split.size() * width, width),
+                [=](sycl::nd_item<1> it) {
+            const auto si = it.get_group_linear_id();
+            const auto& pd = desc[si];
             auto& fm = metadata[pd.jid];
             uint32_t limit = (jobs[pd.jid].tok_len * 6u + 1536u + 15u) & ~15u;
-            redo[id[0]] = !stitch(pd, completed, fragments, ir + fm.ir_off, fm, limit);
+            const bool ok = stitch(pd, completed, fragments, ir + fm.ir_off, fm, limit,
+                                   envs[jobs[pd.jid].tu_id], ts.d_src, it);
+            if (!it.get_local_linear_id()) redo[si] = !ok;
         }));
         std::vector<uint8_t> redo_host(split.size());
         gpu::memcpy(redo_host.data(), redo, redo_host.size());
         for (size_t i = 0; i < split.size(); ++i) if (redo_host[i]) {
             uint32_t j = split[i];
+            if (choices[j].shared_effects) {
+                if (std::getenv("GPUCC_TRACE"))
+                    std::fprintf(stderr, "[TRACE-D1] split rejected job=%u tokens=%u chunks=%u\n",
+                                 j, host[j].tok_len, choices[j].count);
+                throw RetryParse{true};
+            }
             retry.push_back({j, none, none, layout[j].ir_off, ir_bound(host[j].tok_len)});
         }
         submit(retry, false, native);
@@ -460,8 +722,9 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     check();
     capacity = uint32_t(total);
     if (std::getenv("GPUCC_TRACE"))
-        std::fprintf(stderr, "[TRACE-D1] functions=%u workers=%zu IR capacity=%u switches=%zu chunks=%zu retries=%zu\n",
-                     functions, workers, capacity, split.size(), chunks.size(), retry.size());
+        std::fprintf(stderr, "[TRACE-D1] functions=%u workers=%zu IR capacity=%u switches=%zu chunks=%zu retries=%zu chains=%zu sequences=%zu\n",
+                     functions, workers, capacity, split.size() - chains - sequences, num_parts, retry.size(),
+                     chains, sequences);
 }
 
 } // namespace gpu::d

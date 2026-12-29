@@ -158,6 +158,35 @@ def check_scheduling(tmp, gpucc):
         print(f"PASS 67 functions across three TUs, {workers} workers, {chunks} switch chunks")
 
 
+def variadic_typedefs(tmp, gpucc):
+    # A logger installed through a variadic configuration API must survive
+    # the round trip as a full pointer. A floating typedef uses the FP area.
+    source = tmp / "varargs.c"
+    source.write_text("""
+#include <stdarg.h>
+static int square(int v) { return v * v; }
+static int read_args(int n, ...) {
+    typedef int (*Callback)(int);
+    typedef double Real;
+    va_list ap;
+    va_start(ap, n);
+    Callback f = va_arg(ap, Callback);
+    Real r = va_arg(ap, Real);
+    va_end(ap);
+    if (f != square) return 1;
+    if (r != 1.75) return 2;
+    return f(n) != 49;
+}
+int main(void) { return read_args(7, square, 1.75); }
+""")
+    expected = reference(tmp, [source])
+    for mode in ("stack", "native"):
+        exe = tmp / mode
+        run([gpucc, "--arch=D", source, "-o", exe], {**ENV, "GPUCC_XE_PARSER": mode})
+        compare(exe, expected)
+    print("PASS block-scope typedefs for variadic callbacks and floating arguments")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpucc", type=Path, default=ROOT / "build/gpucc")
@@ -174,3 +203,5 @@ if __name__ == "__main__":
         print("PASS parenthesized local function declaration before a deep expression")
     with tempfile.TemporaryDirectory(prefix="gpucc-schedule-") as directory:
         check_scheduling(Path(directory), compiler)
+    with tempfile.TemporaryDirectory(prefix="gpucc-variadic-") as directory:
+        variadic_typedefs(Path(directory), compiler)

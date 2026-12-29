@@ -3042,7 +3042,14 @@ struct FuncCompilerT {
             gen_assign(depth + 1); // ap pointer in RAX
             a.push(RAX);
             cur.match(TK_COMMA);
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+            // A block-scope typedef can name a pointer or an FP argument.
+            // Its type determines both the variadic slot and the load width.
+            LocalTypedefTable lt = get_ltabs();
+            uint32_t vtid = parse_type_name(cur, *env, 0, &lt);
+#else
             uint32_t vtid = parse_type_name(cur, *env, 0);
+#endif
             cur.match(TK_RPAREN);
             a.pop(R10); // ap pointer in R10
 
@@ -7543,7 +7550,13 @@ struct FuncCompilerT {
                 }
 #endif
                 uint32_t before = cur.pos;
+                // A jump can bypass an initializer, but declarations
+                // still bind names at subsequent case and goto labels.
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+                if (block_dead && !is_local_or_global_type_start()) {
+#else
                 if (block_dead) {
+#endif
                     uint8_t dk = cur.kind();
                     if ((dk == TK_IDENT && cur.kind(1) == TK_COLON) || dk == TK_CASE || dk == TK_DEFAULT) {
                         block_dead = false;
@@ -8418,7 +8431,13 @@ struct FuncCompilerT {
             bool block_dead = false;
             while (cur.pos < cur.end && cur.kind() != TK_EOF && !par_chunk_abort) {
                 uint32_t before = cur.pos;
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+                // A declaration at chunk scope requires ordinary parsing
+                // even if control jumps over it.
+                if (block_dead && !is_local_or_global_type_start()) {
+#else
                 if (block_dead) {
+#endif
                     uint8_t dk = cur.kind();
                     if ((dk == TK_IDENT && cur.kind(1) == TK_COLON) || dk == TK_CASE || dk == TK_DEFAULT) {
                         block_dead = false;

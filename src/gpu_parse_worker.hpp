@@ -20,6 +20,8 @@ struct Task {
 
 struct SplitPlan {
     uint32_t left, right, count;
+    ParSplitMode mode;
+    bool shared_effects;
     uint32_t starts[PAR_MAX_CHUNKS_PER_FUNC];
 };
 
@@ -57,19 +59,24 @@ struct ParseWork {
         for (size_t i = index; i < count; i += active) {
             const auto t = tasks[i];
             auto* pd = t.split == none ? nullptr : desc + t.split;
-            auto* part = compile_chunks ? completed + t.chunk : nullptr;
+            // The second phase can run ordinary functions alongside the
+            // chunks. Only split tasks have a descriptor and a part index.
+            auto* part = compile_chunks && pd ? completed + t.chunk : nullptr;
             if (part) {
                 if (!pd->skel_ok) continue;
                 const uint32_t c = t.chunk - pd->chunk_base;
                 part->par_fid = t.split;
                 part->chunk_idx = c;
                 part->tok_start = plan[t.job].starts[c];
-                part->tok_end = c + 1 < pd->num_chunks ? plan[t.job].starts[c + 1] : pd->split_rbrace;
+                // The connecting 'else' belongs to neither standalone fragment.
+                part->tok_end = c + 1 < pd->num_chunks
+                    ? plan[t.job].starts[c + 1] - (pd->mode == PAR_IFCHAIN)
+                    : pd->seq_end_tok;
                 part->ir_off = t.offset;
             } else if (pd) {
                 const auto& choice = plan[t.job];
                 pd->jid = t.job;
-                pd->mode = PAR_SWITCH;
+                pd->mode = choice.mode;
                 pd->skel_ok = 0;
                 pd->split_lbrace = choice.left;
                 pd->split_rbrace = choice.right;

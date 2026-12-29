@@ -53,7 +53,8 @@ FRAME_KIB = {
     "gen_cond_tail": (1.75, 0.5),
     "gen_primary": (1.25, 0.5),
     "gen_primary_addr": (1.75, 1.25),
-    "gen_primary_builtin": (2.25, 2.25),
+    # va_arg keeps a block-scope typedef table live across parse_type_name.
+    "gen_primary_builtin": (2.25, 2.75),
     "gen_primary_stmt_expr": (1.5, 0.5),
     "try_gen_primary_complit": (1.75, 1.25),
     "gen_addr": (1.5, 0.5),
