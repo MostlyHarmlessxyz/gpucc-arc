@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="docs/architecture.md">Architecture</a> &middot;
+  <a href="docs/intel-arc.md">Intel Arc A750</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
   <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
   <a href="docs/daemon.md">Daemon Mode</a>
@@ -43,14 +44,26 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 ## Quickstart
 
+The default build targets the Intel Arc A750 and currently supports GPU
+preprocessing with `-E`. See [Intel Arc setup and tests](docs/intel-arc.md)
+for the SYCL builds and their limits. The complete C compiler uses CUDA.
+
+```fish
+make -j
+./build/gpucc -E --profile tests/c99_torture.c -o build/torture.i
+make test-sycl-stages
+```
+
+### CUDA compiler
+
 **Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
 
 ```bash
 # Build gpucc (auto-detects your GPU architecture via nvidia-smi)
-make -j$(nproc)
+make -j$(nproc) BACKEND=cuda
 
 # Run the C99, kernel-features, and inline-asm torture suites
-make test
+make test BACKEND=cuda
 
 # Compile and link a C program directly
 ./build/gpucc hello.c -o hello && ./hello
