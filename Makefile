@@ -166,7 +166,7 @@ $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
 test-vfs: $(OBJDIR)/test_vfs
 	$<
 
-INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach ir post_ir)
+INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach ir post_ir host_asm_emit)
 test-infra: $(INFRA_TESTS)
 	@set -e; for t in $^; do echo "==> $$t"; "$$t"; done
 
