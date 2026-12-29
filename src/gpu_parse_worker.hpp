@@ -41,7 +41,7 @@ struct ParseWork {
     FuncJob* jobs;
     IrOp *ir, *fragments;
     IrFuncMeta* metadata;
-    ParseWorker* pool;
+    void* pool;
     const Task* tasks;
     const SplitPlan* plan;
     ParFuncDesc* desc;
@@ -51,8 +51,14 @@ struct ParseWork {
     bool compile_chunks;
 
     void run(size_t index) const {
-        auto& worker = pool[index];
+#ifdef GPUCC_XE_NATIVE
+        // Native recursion uses the checked Xe stack, so the USM pool
+        // needs only the mutable function tables.
+        auto& sc = static_cast<FuncScratch*>(pool)[index];
+#else
+        auto& worker = static_cast<ParseWorker*>(pool)[index];
         auto& sc = worker.scratch;
+#endif
         sc.memo_epoch = sc.cache_epoch = 0;
         for (unsigned i = 0; i < 256; ++i) sc.const_memo[i].epoch = 0;
         for (unsigned i = 0; i < 64; ++i) sc.sym_cache[i].epoch = sc.field_cache[i].pad = 0;

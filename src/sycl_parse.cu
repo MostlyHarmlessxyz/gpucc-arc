@@ -83,22 +83,39 @@ void match_pairs(TokenStreamSoA stream) {
     }));
 }
 
-// Find a complete chain of braced statements at function scope. A non-final
-// chunk ends just before the 'else' that connects it to the following one.
-inline void plan_chain(const TokenStreamSoA& ts, const FuncJob& job, SplitPlan& plan) {
+// Find a complete chain at function scope or directly inside a braced for.
+// A non-final chunk ends just before the 'else' connecting it to the next.
+inline void plan_chain(const TokenStreamSoA& ts, const FuncJob& job, SplitPlan& plan,
+                       bool scan_here, bool scan_loops) {
     const auto* k = ts.d_kind;
     const auto* match = ts.d_match;
-    const uint32_t end = job.body_end;
+    uint32_t end = job.body_end;
     const uint32_t target = std::max(PAR_TARGET_CHUNK_TOKS,
         (job.tok_len + PAR_MAX_CHUNKS_PER_FUNC - 1) / PAR_MAX_CHUNKS_PER_FUNC);
     for (uint32_t i = job.body_start + 1; i < end; ++i) {
+        // A chain must cover half the function, so a loop this large is
+        // the only possible enclosing statement. Keep the loop's header,
+        // increment, prefix and suffix in the skeleton.
+        if (scan_loops && k[i] == TK_FOR &&
+            (k[i - 1] == TK_SEMI || k[i - 1] == TK_LBRACE || k[i - 1] == TK_RBRACE) &&
+            k[i + 1] == TK_LPAREN && match[i + 1] > i + 1 && match[i + 1] < end - 1) {
+            const uint32_t body = match[i + 1] + 1;
+            if (k[body] == TK_LBRACE && match[body] < end && match[body] > body &&
+                match[body] - body > job.tok_len / 2) {
+                i = body;
+                end = match[body];
+                scan_here = true;
+                scan_loops = false;
+                continue;
+            }
+        }
         if (k[i] == TK_LBRACE || k[i] == TK_LPAREN || k[i] == TK_LBRACK) {
             if (match[i] <= i || match[i] >= end) return;
             i = match[i];
             continue;
         }
-        if (k[i] != TK_IF || (k[i - 1] != TK_SEMI && k[i - 1] != TK_LBRACE &&
-                              k[i - 1] != TK_RBRACE)) continue;
+        if (!scan_here || k[i] != TK_IF || (k[i - 1] != TK_SEMI && k[i - 1] != TK_LBRACE &&
+                                            k[i - 1] != TK_RBRACE)) continue;
         uint32_t count = 0, p = i;
         for (;;) {
             if (k[p + 1] != TK_LPAREN || match[p + 1] <= p + 1 || match[p + 1] >= end - 1) return;
@@ -257,11 +274,11 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
     const auto* match = tokens.d_match;
     const uint32_t end = job.body_end;
     // Kernel-mode constant tracking only scans a bounded lookahead.
-    const bool large = expanded && !(env.compile_flags & CF_KERNEL_MODEL) &&
-                       job.tok_len >= 4 * PAR_TARGET_CHUNK_TOKS;
+    const bool allow_splits = expanded && !(env.compile_flags & CF_KERNEL_MODEL);
+    const bool large = allow_splits && job.tok_len >= 4 * PAR_TARGET_CHUNK_TOKS;
     // Scan adjacent tokens together. Only the final selection of boundaries
     // and the order-sensitive checks for named local tags need a serial walk.
-    constexpr uint32_t reject = 1, effects = 2, statics = 4;
+    constexpr uint32_t reject = 1, effects = 2, statics = 4, has_for = 8;
     const auto group = it.get_group();
     uint32_t flags = 0, names = 0, switches = 0, first_tag = none, last_tag = 0;
     uint32_t span = 0, leftmost = none;
@@ -275,6 +292,7 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
         if (kind == TK_GOTO && (k[i + 1] != TK_IDENT || i + 2 >= end || k[i + 2] != TK_SEMI))
             flags |= reject;
         if (kind == TK_STATIC) flags |= statics | effects;
+        if (kind == TK_FOR) flags |= has_for;
         if ((kind == TK_RPAREN && k[i + 1] == TK_LPAREN) || kind == TK_STR || kind == TK_GOTO ||
             (kind >= TK_BUILTIN_MEMCPY && kind <= TK_BUILTIN_STRLEN)) flags |= effects;
         if (kind == TK_IDENT) {
@@ -317,10 +335,12 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
         }
     }
     flags = sycl::reduce_over_group(group, flags, sycl::bit_or<uint32_t>());
-    if ((flags & reject) || (!large && (flags & effects))) return;
+    if (flags & reject) return;
     switches = sycl::reduce_over_group(group, switches, sycl::plus<uint32_t>());
+    const bool loop_chain = allow_splits && (flags & has_for) && !switches &&
+                            job.tok_len >= 2 * PAR_TARGET_CHUNK_TOKS;
     const bool shared = (flags & effects) || switches > 1;
-    if (shared && !large) return;
+    if (!large && !loop_chain && (shared || !switches)) return;
     // compile_par_chunk reserves 10,000 local static names per fragment.
     if ((flags & statics) && sycl::reduce_over_group(group, names, sycl::plus<uint32_t>()) >= 10000)
         return;
@@ -361,10 +381,10 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
         if (new_tag < plan.right && plan.right <= last_use) plan.count = 0;
     };
     if (longest < PAR_MIN_REGION_TOKS || longest < job.tok_len / 2) {
-        if (large) {
-            plan_chain(tokens, job, plan);
-            if (!plan.count && !switches) plan_assignments(tokens, job, plan);
-            if (!plan.count && !switches) plan_statements(tokens, job, plan);
+        if (large || loop_chain) {
+            plan_chain(tokens, job, plan, large, loop_chain);
+            if (large && !plan.count && !switches) plan_assignments(tokens, job, plan);
+            if (large && !plan.count && !switches) plan_statements(tokens, job, plan);
             check_tag();
         }
         return;
@@ -574,6 +594,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     gpu::memcpy(host.data(), jobs, checked_bytes<FuncJob>(functions));
     std::vector<IrFuncMeta> layout(functions);
     size_t total = 0;
+    uint32_t max_length = 0;
     for (uint32_t j = 0; j < functions; ++j) {
         const auto& job = host[j];
         const auto& stream = job.func_flags & 256u ? pch_ts : ts;
@@ -583,6 +604,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             reject(job, {bad_job, job.body_start, 0});
         layout[j].ir_off = checked_offset(total);
         total = checked_add(total, ir_bound(job.tok_len));
+        max_length = std::max(max_length, job.tok_len);
     }
     checked_offset(total, INT32_MAX);
     auto* ir = ops.ensure(total);
@@ -596,11 +618,11 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     auto* status = errors.ensure(functions);
     DeviceBuffer<SplitPlan> plans;
     auto* plan = plans.ensure(functions);
-    DeviceBuffer<uint32_t> sorter;
-    auto* lengths = sorter.ensure(checked_mul(functions, 3));
-    auto* ordinals = lengths + functions;
-    auto* sorted_lengths = ordinals + functions;
     constexpr size_t width = 128;
+    const bool small = functions <= width;
+    DeviceBuffer<uint32_t> sorter;
+    auto* lengths = small ? nullptr : sorter.ensure(checked_mul(functions, 3));
+    auto* ordinals = small ? nullptr : lengths + functions;
     const sycl::nd_range<1> by_function(size_t(functions) * width, width);
     KernelTimer::record(queue().parallel_for<Plan>(by_function, [=](sycl::nd_item<1> it) {
         const uint32_t j = it.get_group_linear_id();
@@ -610,8 +632,10 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         const auto& env = envs[job.tu_id];
         if (!lane) {
             status[j] = {};
-            ordinals[j] = j;
-            lengths[j] = job.tok_len;
+            if (!small) {
+                ordinals[j] = j;
+                lengths[j] = job.tok_len;
+            }
             plan[j] = {};
         }
         if (job.sym_id >= env.num_syms || job.type_id >= env.num_types ||
@@ -640,24 +664,47 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             plan_region(stream, job, env, expand_splits, plan[j], it);
     }));
     std::vector<uint32_t> ids(functions);
-    {
-        AlgorithmScratch scratch;
-        KernelTimer sort_timer;
-        radix_sort_pairs(queue(), scratch, lengths, sorted_lengths, ordinals, sorted, functions, 0, 32, true);
-        gpu::memcpy(ids.data(), sorted, checked_bytes<uint32_t>(functions));
-        sort_ms = sort_timer.finish();
-    }
-    sorter.release();
     std::vector<SplitPlan> choices(functions);
     std::vector<Failure> failed(functions);
     const size_t status_bytes = checked_bytes<Failure>(functions);
+    {
+        AlgorithmScratch scratch;
+        KernelTimer sort_timer;
+        auto& q = queue();
+        if (small) {
+            // One lane per possible predecessor. Original index breaks
+            // length ties exactly as in the stable descending radix sort.
+            KernelTimer::record(q.parallel_for(by_function, [=](sycl::nd_item<1> it) {
+                const uint32_t j = it.get_group_linear_id(), k = it.get_local_linear_id();
+                const auto length = jobs[j].tok_len;
+                const auto other = k < functions ? jobs[k].tok_len : 0u;
+                const uint32_t before = other > length || (other == length && k < j);
+                const auto rank = sycl::reduce_over_group(it.get_group(), before, sycl::plus<uint32_t>());
+                if (!k) sorted[rank] = j;
+            }));
+        } else {
+            const unsigned bits = 32u - gpu::leading_zeros(max_length);
+            radix_sort_pairs(q, scratch, lengths, ordinals + functions, ordinals, sorted,
+                             functions, 0, bits, true);
+        }
+        // finish drains this in-order queue but times only the sort kernels.
+        // Drain earlier copies even if a later submission throws.
+        try {
+            q.memcpy(ids.data(), sorted, checked_bytes<uint32_t>(functions));
+            q.memcpy(failed.data(), status, status_bytes);
+            q.memcpy(choices.data(), plan, checked_bytes<SplitPlan>(functions));
+            sort_ms = sort_timer.finish();
+        } catch (...) {
+            q.wait();
+            throw;
+        }
+    }
+    sorter.release();
     auto check = [&] {
         for (uint32_t j = 0; j < functions; ++j)
             if (failed[j].code) reject(host[j], failed[j]);
     };
-    gpu::memcpy(failed.data(), status, status_bytes);
     check();
-    gpu::memcpy(choices.data(), plan, checked_bytes<SplitPlan>(functions));
     // Transfer token boundaries, not the large state snapshots and patch
     // tables. Each worker initializes the descriptor it owns on the device.
     std::vector<Task> primary, chunks, retry;
@@ -711,7 +758,15 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
                          [](const Task& a, const Task& b) { return a.bound > b.bound; });
     }
     const size_t max_tasks = std::max({primary.size(), chunks.size(), size_t(functions)});
+#ifdef GPUCC_XE_MODULES
+    const bool native = allow_native && native_parser(true);
+#else
+    constexpr bool native = false;
+#endif
     DeviceBuffer<ParseWorker> storage;
+    const auto requested = std::max(size_t(functions), num_parts);
+    const auto target = worker_count(requested, 1, 8, 0, 0);
+    if (!native || native_scratch.capacity() != target) native_scratch.release();
     size_t workers;
     try {
         needs_retry.ensure(split.size());
@@ -719,8 +774,12 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         parts.ensure(num_parts);
         scratch_ir.ensure(checked_offset(temporary, INT32_MAX));
         list.ensure(max_tasks);
-        workers = worker_count(std::max(size_t(functions), num_parts), 1, 8, 0, sizeof(ParseWorker));
-        storage.ensure(workers);
+        // A retry can replace this pool with explicit frames. Size the
+        // worker count for that larger stride even in the native path.
+        workers = native_scratch.capacity();
+        if (!workers) workers = worker_count(requested, 1, 8, 0, sizeof(ParseWorker));
+        if (native) native_scratch.ensure(workers);
+        else storage.ensure(workers);
     } catch (const MemoryError&) {
         if (!mixed) throw;
         throw RetryParse{true};
@@ -730,19 +789,14 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     auto* completed = parts.data();
     auto* fragments = scratch_ir.data();
     auto* tasks = list.data();
-    auto* pool = storage.data();
 
     // Each phase receives only ready tasks. Queue order publishes the
     // skeleton snapshots before the first chunk reads one.
-#ifdef GPUCC_XE_MODULES
-    const bool native = allow_native && native_parser(true);
-#else
-    constexpr bool native = false;
-#endif
     auto submit = [&](const std::vector<Task>& work, bool compile_chunks, bool use_native) {
         if (work.empty()) return;
         const size_t count = work.size(), active = std::min(count, workers);
         gpu::memcpy(tasks, work.data(), checked_bytes<Task>(count));
+        void* pool = use_native ? static_cast<void*>(native_scratch.data()) : storage.data();
         ParseWork batch_work{ts, pch_ts, envs, jobs, ir, fragments, metadata, pool, tasks, plan,
                              desc, completed, status, count, active, compile_chunks};
 #ifdef GPUCC_XE_MODULES
@@ -838,12 +892,19 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
                 std::fprintf(stderr, "[TRACE-D1] native stack limit, retrying %zu of %u functions\n",
                              local.size(), functions);
             gpu::memcpy(status, failed.data(), status_bytes);
+            native_scratch.release();
+            storage.ensure(std::min(workers, local.size()));
             submit(local, false, false);
             validate(false);
         }
     }
 #endif
     check();
+    // Retain no worker data under memory pressure. Each future dispatch
+    // resets its tables and starts from the new input and empty IR.
+    if (native_scratch.capacity() && (workers != target ||
+        memory_budget().available_bytes < checked_bytes<FuncScratch>(workers)))
+        native_scratch.release();
     capacity = uint32_t(total);
     if (std::getenv("GPUCC_TRACE"))
         std::fprintf(stderr, "[TRACE-D1] functions=%u workers=%zu IR capacity=%u switches=%zu chunks=%zu retries=%zu chains=%zu sequences=%zu\n",

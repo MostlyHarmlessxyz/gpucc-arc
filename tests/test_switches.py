@@ -165,6 +165,53 @@ int main(void) {
     print(f"PASS 321 braced conditions, final else and goto, {chunks} chunks")
 
 
+def loop_chain(gpucc, root):
+    # Two long arms put the cut just before slot 2. The continue must
+    # reach the for increment, while a matched arm still runs the suffix.
+    source = root / "loop_chain.c"
+    body = """
+extern int printf(const char *, ...);
+int pick(int x) {
+    int total = x, visits = 0;
+    for (int i = 0; i < 8; ++i) {
+        int slot = (x + i) % 6;
+        if (++visits > 0 && slot == 0) {
+            continue;
+        } else if (slot == 1) {
+            int n = 2;
+            do {
+""" + "                total += n;\n" * 150 + """
+            } while (--n);
+        } else if (slot == 2) {
+            total += i;
+        } else if (slot == 3) {
+            break;
+        } else if (slot == 4) {
+            goto done;
+        } else {
+""" + "            total -= i + 1;\n" * 100 + r"""
+        }
+        total += i + 17;
+    }
+    total += 101;
+done:
+    return 100 * total + visits;
+}
+int main(void) {
+    for (int x = 0; x < 6; ++x) printf("%d\n", pick(x));
+    return 0;
+}
+"""
+    source.write_text(body)
+    chunks = check_split(gpucc, source, "chains=1 sequences=0")
+    if chunks != 2:
+        raise RuntimeError(f"expected two loop chain fragments, got {chunks}")
+    # A nested switch must not gain access to the lower loop threshold.
+    source.write_text(body.replace("total += i;", "switch (i) { default: total += i; }"))
+    check_split(gpucc, source, "chains=0 sequences=0", split=False)
+    print("PASS two loop chain fragments, continue, break, goto and nested switch exclusion")
+
+
 def assignments(gpucc, root):
     source = root / "assignments.c"
     # Each fragment depends on the preceding value of x. Observe every store.
@@ -297,6 +344,7 @@ if __name__ == "__main__":
         extended(compiler, Path(directory), replay=False)
         extended(compiler, Path(directory), replay=True)
         if_chain(compiler, Path(directory))
+        loop_chain(compiler, Path(directory))
         assignments(compiler, Path(directory))
         statements(compiler, Path(directory))
         dead_after_return(compiler, Path(directory))

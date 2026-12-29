@@ -2,6 +2,8 @@
 #include "sycl_d.hpp"
 #include "gpu_ir.cuh"
 
+struct FuncScratch;
+
 namespace gpu::d {
 
 struct ParseWork;
@@ -15,6 +17,7 @@ struct Program {
     DeviceBuffer<IrOp> ops;
     DeviceBuffer<IrFuncMeta> meta;
     DeviceBuffer<uint32_t> order;
+    DeviceBuffer<FuncScratch> native_scratch;
     uint32_t capacity = 0;
     double sort_ms = 0;
 
