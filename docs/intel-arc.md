@@ -108,13 +108,25 @@ parameters and three pointer levels per type. The planner recognizes
 sign-first integer spellings such as `unsigned long long int` and
 distinguishes explicit `signed char` from plain `char`. An accepted header
 contains no internal semicolon or brace, so different workers can record
-the results in disjoint portions of a one-word-per-token buffer.
+the results in disjoint portions of a one-word-per-token buffer. The
+planner also recognizes simple typedefs, unsized outer array parameters,
+callback fields and signatures with one simple callback parameter.
 
-One worker per TU registers consecutive planned functions in source
-order. It publishes each return type and parameter count immediately,
-so later declarations such as `__typeof__(f())` can inspect them. The
-worker reserves a separate parameter range for each declaration, including
-repeated prototypes. Other declarations still use the general parser.
+For a wave without an input PCH whose largest TU has at least 4,096 tokens,
+the GPU can use two more words per token and a per-TU name table. It
+identifies consecutive independent headers, computes their relative
+type, symbol, parameter and job offsets, then lets the TU worker reserve
+all four ranges once per run. After validating the reservations, separate
+work-items publish each header. Repeated declarations share the first
+symbol slot. The last definition supplies the final function type, while
+each declaration retains its own parameter range.
+
+Names used outside the planned declarations and bodies stay on the
+source-order path, so initializers and expressions such as
+`__typeof__(f())` can inspect earlier functions. A name collision sends
+both names through that path. File-scope assembly disables grouping for
+the TU because it can refer to functions in strings. The TU worker also
+registers individual headers when the wave lacks space for grouping.
 
 After registration, one work-item per accepted nonempty header resolves
 its parameters. A symbol must precede the recorded end of the symbol
@@ -124,10 +136,10 @@ original TU and PCH state and runs again with planning disabled.
 The general parser also handles waves without enough space for plans.
 
 The parallel pass reads existing pointer types and records any remaining
-pointer depth in the upper two bits of the parameter's type ID. Planning
+pointer depth in the upper two bits of the type ID. Planning
 requires enough free bits for this temporary representation. One SIMD32
-subgroup per TU scans for unresolved parameters. Its leader creates
-missing types in parameter order and clears the temporary bits before
+subgroup per TU scans for unresolved return and parameter types. Its leader
+interns return pointers first and clears all temporary bits before
 PCH tagging or function compilation. This avoids duplicate allocations.
 Internal type numbers can differ from the explicit-stack parser.
 
@@ -189,10 +201,12 @@ mode loads and branches. The shared parser retains runtime selection for
 other backends. After a length check, D0 compares names four bytes at a
 time, overlapping the last word to avoid reading beyond the name.
 
-The D1 planner now assigns 128 work-items to a function. They check
+The D1 planner assigns 128 work-items to a function. They check
 delimiter pairs and reduce eligibility flags and switch spans together.
 Ties select the earliest switch. Tag resolution and fragment boundaries
-stay in source order. The IR checker uses the same group size to validate
+stay in source order. Up to 128 functions use one stable ranking kernel.
+Larger batches sort only the significant bits of the longest token count.
+The IR checker uses the same group size to validate
 branch destinations. The native parser also recognizes empty statements
 and discarded integer literals from disabled assertions directly in the
 block loop. A standalone direct call in a compound block goes straight
@@ -200,6 +214,13 @@ to the call generator after checking for local shadowing and confirming
 the callee is a function. Indirect calls and expressions with postfix
 operators retain normal expression parsing. Falling off the end of
 `int main` returns zero.
+
+Native D1 workers use device stacks and omit the 256 KiB explicit frame
+array per worker. The pipeline can keep its scratch allocation for another
+batch with the same worker count when memory permits. Each dispatch resets
+the per-worker tables. An explicit-stack retry releases the native pool
+before allocating frames for the failed jobs. This storage optimization
+also applies when `GPUCC_NO_IR_REUSE=1`.
 
 ### Stack recovery
 
@@ -245,7 +266,10 @@ number of local retries or a full replay. Both paths run on the GPU.
 * D follows reachable functions to a fixed point and sorts jobs by length.
   It can split large switches, braced `if` / `else if` chains and long
   runs of assignments, as well as sequences of complete statements at
-  function scope. A large, fully braced `if/else` immediately before
+  function scope. A braced `for` loop can contain a split conditional
+  chain. The loop header, increment, prefix and suffix stay in the
+  skeleton, including the targets of `break` and `continue`.
+  A large, fully braced `if/else` immediately before
   an assignment sequence can form an additional fragment containing
   the condition and both arms. The skeleton records the surrounding
   control flow and visible locals. Once those snapshots are ready,
@@ -445,6 +469,48 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## Full parsing on the A750 and RTX 3090
+
+The A750 comparison used `2a74b2e` and `3e4c575` in both orders. Both
+daemons ran with `GPUCC_NO_IR_REUSE=1`. All 240 warm requests on the new
+build reported zero IR hits and positive DFA, tokenization, indexing, D0
+and D1 times. The VFS, directive plans and configured PCHs remained warm.
+All workloads ran in one wave without memory retries and matched GCC.
+
+The table gives median / P95 wall time in milliseconds, including object
+writes and excluding linking. Each A750 column covers 40 warm requests
+per workload. The CUDA column covers 20 fresh measurements on an idle
+RTX 3090 using the existing CUDA 11.8 SM86 build. The two hosts used
+the same workload versions and arguments but different CPUs and system
+headers. The last column gives the A750 time at 110% of the CUDA median.
+
+| Workload | Previous A750 | New A750 | RTX 3090 | 110% limit |
+|---|---:|---:|---:|---:|
+| C99 | 28.84 / 31.25 | 24.13 / 25.28 | 13.77 / 14.08 | 15.15 |
+| Kernel | 14.98 / 15.98 | 13.62 / 15.88 | 6.38 / 6.57 | 7.01 |
+| Inline asm | 13.67 / 15.50 | 12.16 / 13.29 | 14.31 / 15.51 | 15.74 |
+| Two PCHs | 11.54 / 13.49 | 10.07 / 11.37 | 4.72 / 5.10 | 5.20 |
+| zlib | 39.52 / 42.31 | 33.44 / 35.44 | 20.33 / 20.57 | 22.36 |
+| SQLite | 160.69 / 180.54 | 117.65 / 121.19 | 72.70 / 74.09 | 79.97 |
+
+Only inline assembly met the limit. SQLite's old build varied from
+150.75 to 170.96 ms across the two runs. The new build measured 117.59
+and 118.03 ms. Median device time for D0 fell from 76.83 to 52.74 ms
+and D1 from 37.28 to 36.31 ms. Peak tracked USM fell from 2,869.73 to
+2,115.48 MiB. On zlib the loop split raised the fragment count from
+17 to 19 with no retries. D1 fell from 13.19 to 11.03 ms. New-process
+P95 increased for C99, Kernel and the two-PCH project.
+
+The final DG2 dumps contain 166,606 D0 and 464,314 D1 instructions.
+The D0 struct parser grew from 7,748 to 9,544 instructions while its
+annotated spill and fill payloads fell from 6,656 / 7,808 to
+2,816 / 4,192 bytes. In D1, `gen_binop` still has 7,200 bytes of
+annotated spills and 10,560 bytes of fills across its static sites.
+Changing the caller-save partition to register 88 or overriding the
+spill cache policy gave no consistent speedup. Register 105 caused
+`gen_assign` to require 2,752 bytes of scratch against a 2,560-byte
+charge. The stack check rejected that image before execution.
 
 ## Tiled x86 generation and IR reuse
 
