@@ -56,6 +56,14 @@ build $(OBJDIR):
 build/gpucc-client: src/gpucc_client.c | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
+build/test_daemon_ipc: tests/test_daemon_ipc.cpp src/daemon_ipc.hpp | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread $< -o $@
+
+test-daemon-ipc: build/test_daemon_ipc build/gpucc-client
+	./build/test_daemon_ipc
+
+.PHONY: test-daemon-ipc
+
 $(OBJDIR)/%.o: src/%.cu Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -MMD -MP -c $< -o $@
 

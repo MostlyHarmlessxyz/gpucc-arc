@@ -1,4 +1,5 @@
 #include "compiler_api.hpp"
+#include "daemon_ipc.hpp"
 #include "host_vfs.hpp"
 #include <chrono>
 #include <filesystem>
@@ -1476,10 +1477,6 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
 // Resident GPU Compiler Daemon & Ultra-Fast Unix-Socket Client
 // Route requests over the same socket protocol for both backends.
 // ============================================================
-static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
-static constexpr uint32_t DCMD_COMPILE = 1u;
-static constexpr uint32_t DCMD_STOP    = 2u;
-
 static std::string default_daemon_sock() {
     if (const char* e = getenv("GPUCC_DAEMON_SOCK")) {
         if (e[0]) return std::string(e);
@@ -1487,104 +1484,6 @@ static std::string default_daemon_sock() {
     char buf[128];
     snprintf(buf, sizeof(buf), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
     return std::string(buf);
-}
-
-static bool write_all_fd(int fd, const void* buf, size_t n) {
-    const uint8_t* p = (const uint8_t*)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = ::write(fd, p + done, n - done);
-        if (w < 0) { if (errno == EINTR) continue; return false; }
-        if (w == 0) return false;
-        done += (size_t)w;
-    }
-    return true;
-}
-
-static bool read_all_fd(int fd, void* buf, size_t n) {
-    uint8_t* p = (uint8_t*)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::read(fd, p + done, n - done);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        done += (size_t)r;
-    }
-    return true;
-}
-
-static void write_u32(std::vector<uint8_t>& b, uint32_t v) {
-    uint8_t t[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
-    b.insert(b.end(), t, t + 4);
-}
-static void write_str(std::vector<uint8_t>& b, const std::string& s) {
-    write_u32(b, (uint32_t)s.size());
-    b.insert(b.end(), s.begin(), s.end());
-}
-
-static bool read_u32_fd(int fd, uint32_t& out) {
-    uint8_t t[4];
-    if (!read_all_fd(fd, t, 4)) return false;
-    out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
-    return true;
-}
-static bool read_str_fd(int fd, std::string& out) {
-    uint32_t len = 0;
-    if (!read_u32_fd(fd, len) || len > (64u << 20)) return false;
-    out.resize(len);
-    if (len > 0 && !read_all_fd(fd, &out[0], len)) return false;
-    return true;
-}
-
-// Requests carry small arguments. A response can contain an entire -E
-// batch, so relay the full wire length without allocating a second copy.
-static bool relay_bytes(int src, int dst, uint32_t len) {
-    uint8_t buf[16384];
-    while (len) {
-        uint32_t n = std::min<uint32_t>(len, sizeof(buf));
-        if (!read_all_fd(src, buf, n) || !write_all_fd(dst, buf, n)) return false;
-        len -= n;
-    }
-    return true;
-}
-
-static bool relay_response(int fd, int dst) {
-    uint32_t len = 0;
-    return read_u32_fd(fd, len) && relay_bytes(fd, dst, len);
-}
-
-static void send_response(int fd, int rc, int out, int err) {
-    off_t out_len = ::lseek(out, 0, SEEK_END);
-    off_t err_len = ::lseek(err, 0, SEEK_END);
-    std::vector<uint8_t> header;
-    if (out_len < 0 || err_len < 0 || out_len > UINT32_MAX || err_len > UINT32_MAX ||
-        ::lseek(out, 0, SEEK_SET) < 0 || ::lseek(err, 0, SEEK_SET) < 0) {
-        write_u32(header, 1);
-        write_str(header, "");
-        write_str(header, "gpucc: cannot send captured output within the daemon's 32-bit length limit\n");
-        write_all_fd(fd, header.data(), header.size());
-        return;
-    }
-    write_u32(header, (uint32_t)rc);
-    write_u32(header, (uint32_t)out_len);
-    if (!write_all_fd(fd, header.data(), header.size()) || !relay_bytes(out, fd, (uint32_t)out_len)) return;
-    header.clear();
-    write_u32(header, (uint32_t)err_len);
-    if (write_all_fd(fd, header.data(), header.size())) relay_bytes(err, fd, (uint32_t)err_len);
-}
-
-static int connect_daemon_sock(const std::string& sock_path) {
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) { ::close(fd); return -1; }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
 }
 
 static int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool stop_cmd) {
@@ -1713,68 +1612,82 @@ static int run_daemon_server(const std::string& sock_path) {
             if (errno == EINTR) continue;
             break;
         }
-        uint32_t magic = 0, cmd = 0;
-        if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
-            ::close(cfd);
+        struct FdGuard {
+            int fd;
+            ~FdGuard() { if (fd >= 0) ::close(fd); }
+        } cfd_guard{cfd};
+
+        if (!configure_daemon_client_socket(cfd)) {
             continue;
         }
-        if (cmd == DCMD_STOP) {
-            std::vector<uint8_t> resp;
-            write_u32(resp, 0);
-            write_str(resp, "");
-            write_str(resp, "");
-            write_all_fd(cfd, resp.data(), resp.size());
-            ::close(cfd);
-            break;
-        }
-        if (cmd != DCMD_COMPILE) { ::close(cfd); continue; }
 
-        std::string cwd;
-        uint32_t nenv = 0, rargc = 0;
-        if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
-        std::vector<std::pair<std::string, std::string>> envs(nenv);
-        bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
-        if (ok) ok = read_u32_fd(cfd, rargc);
-        std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
-        if (!ok) { ::close(cfd); continue; }
-
-        // Apply client env & cwd
-        for (const char* k : ENV_KEYS) ::unsetenv(k);
-        for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
-
-        // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
-        if (::ftruncate(mf_out, 0) != 0) {}
-        ::lseek(mf_out, 0, SEEK_SET);
-        if (::ftruncate(mf_err, 0) != 0) {}
-        ::lseek(mf_err, 0, SEEK_SET);
-        fflush(stdout); fflush(stderr);
-        ::dup2(mf_out, STDOUT_FILENO);
-        if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
-
-        std::vector<char*> cargv(rargc);
-        for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
-        int rc = 1;
+        bool should_stop = false;
         try {
-            CliOpts opt;
-            if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-                print_usage(opt.show_help ? stdout : stderr);
-                rc = opt.show_help ? 0 : 1;
-            } else {
-                rc = run_compile_and_link(opt, &daemon);
+            uint32_t magic = 0, cmd = 0;
+            if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
+                continue;
             }
-        } catch (const std::exception& e) {
-            fprintf(stderr, "gpucc: daemon request failed: %s\n", e.what());
+            if (cmd == DCMD_STOP) {
+                std::vector<uint8_t> resp;
+                write_u32(resp, 0);
+                write_str(resp, "");
+                write_str(resp, "");
+                write_all_fd(cfd, resp.data(), resp.size());
+                should_stop = true;
+            } else if (cmd == DCMD_COMPILE) {
+                DaemonCompileRequest req;
+                if (!read_daemon_compile_request(cfd, req)) {
+                    continue;
+                }
+
+                // Apply client env & cwd
+                for (const char* k : ENV_KEYS) ::unsetenv(k);
+                for (const auto& kv : req.envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+                if (!req.cwd.empty()) { int cr = ::chdir(req.cwd.c_str()); (void)cr; }
+
+                // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
+                if (::ftruncate(mf_out, 0) != 0) {}
+                ::lseek(mf_out, 0, SEEK_SET);
+                if (::ftruncate(mf_err, 0) != 0) {}
+                ::lseek(mf_err, 0, SEEK_SET);
+                fflush(stdout); fflush(stderr);
+
+                int rc = 1;
+                {
+                    struct StdioRestoreGuard {
+                        int out_fd, err_fd;
+                        ~StdioRestoreGuard() {
+                            fflush(stdout); fflush(stderr);
+                            ::dup2(out_fd, STDOUT_FILENO);
+                            ::dup2(err_fd, STDERR_FILENO);
+                        }
+                    } stdio_guard{orig_out, orig_err};
+
+                    ::dup2(mf_out, STDOUT_FILENO);
+                    if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
+
+                    std::vector<char*> cargv;
+                    cargv.reserve(req.args.size());
+                    for (auto& arg : req.args) cargv.push_back(&arg[0]);
+                    try {
+                        CliOpts opt;
+                        if (!parse_cli_opts((int)cargv.size(), cargv.data(), opt)) {
+                            print_usage(opt.show_help ? stdout : stderr);
+                            rc = opt.show_help ? 0 : 1;
+                        } else {
+                            rc = run_compile_and_link(opt, &daemon);
+                        }
+                    } catch (const std::exception& e) {
+                        fprintf(stderr, "gpucc: daemon request failed: %s\n", e.what());
+                    }
+                }
+
+                send_response(cfd, rc, mf_out, mf_err);
+            }
+        } catch (const std::bad_alloc&) {
+            continue;
         }
-
-        fflush(stdout); fflush(stderr);
-        ::dup2(orig_out, STDOUT_FILENO);
-        ::dup2(orig_err, STDERR_FILENO);
-
-        send_response(cfd, rc, mf_out, mf_err);
-        ::close(cfd);
+        if (should_stop) break;
     }
 
     ::close(srv);
