@@ -45,7 +45,6 @@ void gpu_preprocess_batch(const GpuVfs& vfs, const int32_t* fids, uint32_t n,
 #endif
 }
 
-#ifndef GPUCC_SYCL
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
 
@@ -80,7 +79,6 @@ void gpu_run_frontend_pchs(
     run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
     out_ms = m_pp + m_dfa + m_tok + m_idx;
 }
-#endif
 
 void gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,
@@ -115,8 +113,6 @@ void gpu_frontend_invalidate_pp_cache() {
 
 void gpu_frontend_release_cache() {
     pp_release_cache();
-#ifndef GPUCC_SYCL
     lex_release_cache();
     idx_release_cache();
-#endif
 }

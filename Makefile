@@ -69,11 +69,13 @@ test-preprocess: $(OBJDIR)/test_preprocess
 
 .PHONY: test-preprocess
 
-ifeq ($(BACKEND),cuda)
 test-lexer: $(OBJDIR)/test_lexer
 	$<
-.PHONY: test-lexer
-endif
+	$< --check-rounding
+
+test-index: $(OBJDIR)/test_struct_index
+	$<
+.PHONY: test-lexer test-index
 
 ifeq ($(BACKEND),sycl)
 $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
@@ -89,7 +91,7 @@ test-infra: $(INFRA_TESTS)
 test-softfloat: $(OBJDIR)/test_softfloat
 	$<
 
-test-sycl-stages: test-infra test-softfloat test-vfs test-preprocess
+test-sycl-stages: test-infra test-softfloat test-vfs test-preprocess test-lexer test-index
 test: test-sycl-stages
 .PHONY: test-infra test-softfloat test-vfs test-sycl-stages
 endif

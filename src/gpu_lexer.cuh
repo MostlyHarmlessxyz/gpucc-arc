@@ -1,6 +1,9 @@
 #pragma once
 #include "common.cuh"
+#include "gpu_softfloat.hpp"
+#ifndef GPUCC_SYCL
 #include <cub/cub.cuh>
+#endif
 
 // ============================================================
 // Data-Parallel 9-State Lexical DFA Monoid Prefix Scan
@@ -15,46 +18,47 @@ static constexpr uint32_t LEX_PAD_W     = (LEX_CHUNK / 4) + 1; // 9 words/chunk 
 static constexpr uint32_t LEX_PAD_B     = LEX_PAD_W * 4;       // 36 bytes/chunk
 
 // Zero-constant-cache pure register ALU char classifiers (eliminates 32-way constant-cache serialization!)
-__device__ __forceinline__ bool lex_is_space(unsigned char c)  { return (c == ' ') | ((uint32_t)(c - 9u) <= 4u); }
-__device__ __forceinline__ bool lex_is_id_s(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | (c == '_') | (c == '$'); }
-__device__ __forceinline__ bool lex_is_id_c(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | ((uint32_t)(c - '0') <= 9u) | (c == '_') | (c == '$'); }
-__device__ __forceinline__ bool lex_is_digit(unsigned char c)  { return (uint32_t)(c - '0') <= 9u; }
-__device__ __forceinline__ bool lex_is_xdigit(unsigned char c) { return ((uint32_t)(c - '0') <= 9u) | ((uint32_t)((c | 32u) - 'a') <= 5u); }
+GPUCC_INLINE bool lex_is_space(unsigned char c)  { return (c == ' ') | ((uint32_t)(c - 9u) <= 4u); }
+GPUCC_INLINE bool lex_is_id_s(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | (c == '_') | (c == '$'); }
+GPUCC_INLINE bool lex_is_id_c(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | ((uint32_t)(c - '0') <= 9u) | (c == '_') | (c == '$'); }
+GPUCC_INLINE bool lex_is_digit(unsigned char c)  { return (uint32_t)(c - '0') <= 9u; }
+GPUCC_INLINE bool lex_is_xdigit(unsigned char c) { return ((uint32_t)(c - '0') <= 9u) | ((uint32_t)((c | 32u) - 'a') <= 5u); }
 
 // Step 1: Bank-conflict-free SMEM-buffered 32B DFA transition reduction (4B word unpack -> 4x fewer SMEM loads!)
-__global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uint64_t* __restrict__ chunk_trans, uint32_t num_chunks) {
-    __shared__ uint32_t s_src4[LEX_BLOCK * LEX_PAD_W];
-
-    uint32_t block_base = blockIdx.x * (LEX_CHUNK * LEX_BLOCK);
-    uint32_t block_end  = block_base + (LEX_CHUNK * LEX_BLOCK);
-    if (block_end > n) block_end = n;
-    uint32_t block_len  = (block_end > block_base) ? (block_end - block_base) : 0;
+template <typename Barrier>
+GPUCC_INLINE void lex_reduce_chunk(
+    const char* __restrict__ src, uint32_t n, uint64_t* __restrict__ chunk_trans,
+    uint32_t num_chunks, uint32_t block, uint32_t lane, uint32_t* s_src4, Barrier barrier)
+{
+    uint32_t block_base = block * (LEX_CHUNK * LEX_BLOCK);
+    uint32_t block_len = n - block_base;
+    if (block_len > LEX_CHUNK * LEX_BLOCK) block_len = LEX_CHUNK * LEX_BLOCK;
 
     // 100% coalesced 4-byte vectorized load into bank-conflict-free padded SMEM
     uint32_t n4 = block_len >> 2;
     const uint32_t* g4 = (const uint32_t*)(src + block_base);
-    for (uint32_t k = threadIdx.x; k < n4; k += LEX_BLOCK) {
+    for (uint32_t k = lane; k < n4; k += LEX_BLOCK) {
         s_src4[(k >> 3) * LEX_PAD_W + (k & 7u)] = g4[k];
     }
     uint32_t tail_s = n4 << 2;
     if (tail_s < block_len) {
         char* s_src = (char*)s_src4;
-        for (uint32_t k = tail_s + threadIdx.x; k < block_len; k += LEX_BLOCK) {
+        for (uint32_t k = tail_s + lane; k < block_len; k += LEX_BLOCK) {
             s_src[(k >> 5) * LEX_PAD_B + (k & 31u)] = src[block_base + k];
         }
     }
-    __syncthreads();
+    barrier();
 
-    uint32_t cid = blockIdx.x * LEX_BLOCK + threadIdx.x;
+    uint32_t cid = block * LEX_BLOCK + lane;
     if (cid >= num_chunks) return;
-    uint32_t c_start = threadIdx.x * LEX_CHUNK;
+    uint32_t c_start = lane * LEX_CHUNK;
     uint32_t c_end   = c_start + LEX_CHUNK;
     if (c_end > block_len) c_end = block_len;
     uint32_t clen = (c_end > c_start) ? (c_end - c_start) : 0;
 
     DfaComposeOp op;
     uint64_t acc = DFA_IDENTITY;
-    uint32_t wbase = threadIdx.x * LEX_PAD_W;
+    uint32_t wbase = lane * LEX_PAD_W;
     uint32_t full_w = clen >> 2;
     #pragma unroll 4
     for (uint32_t w = 0; w < full_w; w++) {
@@ -66,7 +70,7 @@ __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uin
     }
     if (clen & 3u) {
         const char* s_src = (const char*)s_src4;
-        uint32_t bbase = threadIdx.x * LEX_PAD_B;
+        uint32_t bbase = lane * LEX_PAD_B;
         for (uint32_t i = full_w << 2; i < clen; i++) {
             acc = op(acc, dfa_char_trans((unsigned char)s_src[bbase + i]));
         }
@@ -77,13 +81,13 @@ __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uin
 // ============================================================
 // Single-Pass FNV-1a Hash-Switch Keyword Classifier (Zero String Reloads!)
 // ============================================================
-__host__ __device__ constexpr uint64_t lex_kw_hash(const char* s) {
+GPUCC_HD constexpr uint64_t lex_kw_hash(const char* s) {
     uint64_t h = 14695981039346656037ULL;
     while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
     return h;
 }
 
-__device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len) {
+GPUCC_NOINLINE TokKind classify_underscore_kw(uint64_t h, uint32_t len) {
     if (len < 5 || len > 30) return TK_IDENT;
     switch (h) {
         case lex_kw_hash("_Bool"):                 return (len == 5)  ? TK_BOOL : TK_IDENT;
@@ -177,7 +181,7 @@ __device__ __noinline__ TokKind classify_underscore_kw(uint64_t h, uint32_t len)
 
 // Compile-time 3-mask 64-bit register Bloom filter for all 37 lowercase C keywords
 // (rejects 92% of non-keyword identifiers in 3 register ALU ops without touching CONSTANT[2]!)
-__host__ __device__ constexpr uint64_t lex_kw_bloom_mask(int shift) {
+GPUCC_HD constexpr uint64_t lex_kw_bloom_mask(int shift) {
     const char* const kws[37] = {
         "typeof_unqual","auto","asm","break","case","char","const","continue","do","double",
         "default","else","enum","extern","for","float","goto","if","int","inline","long",
@@ -189,7 +193,7 @@ __host__ __device__ constexpr uint64_t lex_kw_bloom_mask(int shift) {
     return m;
 }
 
-__device__ __forceinline__ TokKind classify_keyword_hash_fast(unsigned char c0, uint64_t h, uint32_t len) {
+GPUCC_INLINE TokKind classify_keyword_hash_fast(unsigned char c0, uint64_t h, uint32_t len) {
     if (c0 == '_') return classify_underscore_kw(h, len);
     if (len < 2 || len > 13 || c0 < 'a' || c0 > 'w' || !((0x007E097Fu >> (c0 - 'a')) & 1u)) return TK_IDENT;
     constexpr uint64_t BM0 = lex_kw_bloom_mask(0);
@@ -240,7 +244,7 @@ __device__ __forceinline__ TokKind classify_keyword_hash_fast(unsigned char c0, 
     }
 }
 
-__device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t len) {
+GPUCC_INLINE TokKind classify_keyword_hash(uint64_t h, uint32_t len) {
     TokKind kw = classify_keyword_hash_fast('a', h, len);
     (void)kw;
     return TK_IDENT; // unused; kept for source compatibility
@@ -250,7 +254,7 @@ __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t le
 // Literal Parsers (device helpers used by parallel classifier)
 // ============================================================
 // Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
-__device__ __noinline__ void parse_float_token(
+GPUCC_NOINLINE void parse_float_token(
     const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
 {
     uint16_t fl = 0;
@@ -258,85 +262,11 @@ __device__ __noinline__ void parse_float_token(
     if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
     else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
 
-    double dv = 0.0;
-    if (is_hex) {
-        uint32_t i = 2;
-        double mant = 0.0;
-        while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-            char c = s[i++];
-            int d = (c >= '0' && c <= '9') ? (c - '0') :
-                    (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-            mant = mant * 16.0 + d;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            double frac = 1.0 / 16.0;
-            while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-                char c = s[i++];
-                int d = (c >= '0' && c <= '9') ? (c - '0') :
-                        (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-                mant += d * frac;
-                frac /= 16.0;
-            }
-        }
-        int exp2 = 0;
-        if (i < end && (s[i] == 'p' || s[i] == 'P')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            while (i < end && is_digit_ch((unsigned char)s[i])) exp2 = exp2 * 10 + (s[i++] - '0');
-            exp2 *= sign;
-        }
-        dv = ldexp(mant, exp2);
-    } else {
-        uint32_t i = 0;
-        double mant = 0.0;
-        int exp10 = 0;
-        int sig_digits = 0;
-        while (i < end && is_digit_ch((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
-            } else {
-                exp10++;
-            }
-            i++;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
-            }
-        }
-        if (i < end && (s[i] == 'e' || s[i] == 'E')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            int e = 0;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (e < 10000) e = e * 10 + (s[i] - '0');
-                i++;
-            }
-            exp10 += sign * e;
-        }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
-        } else {
-            dv = mant;
-        }
-    }
-    uint64_t bits = 0;
-    memcpy(&bits, &dv, sizeof(double));
-    out_val = bits;
+    out_val = gpu::softfloat::parse_literal(s, end, is_hex, (fl & TF_FLOAT32) != 0);
     out_flags = fl;
 }
 
-__device__ __forceinline__ void parse_number_token(
+GPUCC_INLINE void parse_number_token(
     const char* s, uint32_t len, uint8_t& out_kind, uint64_t& out_val, uint16_t& out_flags)
 {
     bool is_float = false;
@@ -394,20 +324,14 @@ __device__ __forceinline__ void parse_number_token(
 // ============================================================
 // Safe-Boundary Chunk Tokenizer (handles exact C99 maximal-munch!)
 // ============================================================
-// Given chunk [cstart, cend) and entry DFA state `st_in` at `cstart`:
-// Every chunk `cid > 0` skips ahead from `cstart` until it reaches the FIRST
-// safe split point (a byte where DFA state is S_CODE and byte is whitespace or '\0' or ';',
-// EXCEPT we check cleanly: a safe boundary is right after whitespace/newline/'\0' in S_CODE!).
-// Chunk `cid` then scans from its snapped start up to the snapped start of chunk `cid+1`!
-// That guarantees EVERY token (even one straddling a 256-byte chunk boundary, like a 500-byte string
-// or a comment or `<<=` or `1.5e-3`) is owned by EXACTLY ONE chunk with ZERO duplication or splitting!
-
-__device__ __forceinline__ uint32_t find_chunk_safe_start(
-    const char* __restrict__ src, uint32_t n, uint32_t pos, uint8_t st)
+// Search only [pos, limit). Return n if there is no safe boundary there.
+// A closing comment delimiter can produce a valid boundary exactly at limit.
+GPUCC_INLINE uint32_t find_chunk_safe_start(
+    const char* __restrict__ src, uint32_t n, uint32_t pos, uint32_t limit, uint8_t st)
 {
     if (pos == 0) return 0;
-    while (pos < n) {
-        unsigned char c = (unsigned char)__ldg(&src[pos]);
+    while (pos < limit) {
+        unsigned char c = (unsigned char)gpu::load(&src[pos]);
         uint8_t next_st = dfa_apply(dfa_char_trans(c), st);
         if (st == S_CODE && (lex_is_space(c) || c == '\0')) return pos;
         if (st == S_SLASH && (lex_is_space(c) || c == '\0')) return pos;
@@ -419,61 +343,8 @@ __device__ __forceinline__ uint32_t find_chunk_safe_start(
     return n;
 }
 
-// 1-thread-per-token inline classifier (called inside the coalesced write-out loop while `src` is hot in L1!)
-__device__ __forceinline__ void lex_classify_and_store_one(
-    const char* __restrict__ src, uint32_t gidx,
-    uint8_t k, uint16_t fl, uint32_t off, uint32_t len,
-    uint8_t* __restrict__ d_kind,
-    uint32_t* __restrict__ d_off,
-    uint32_t* __restrict__ d_len,
-    uint64_t* __restrict__ d_val,
-    uint16_t* __restrict__ d_flags)
-{
-    d_off[gidx] = off;
-    d_len[gidx] = len;
-    if (k == TK_IDENT) {
-        const char* s = src + off;
-        unsigned char c0 = (unsigned char)__ldg(&s[0]);
-        uint64_t h = 14695981039346656037ULL;
-        h ^= c0; h *= 1099511628211ULL;
-        for (uint32_t q = 1; q < len; q++) {
-            h ^= (unsigned char)__ldg(&s[q]); h *= 1099511628211ULL;
-        }
-        if (h == 0ULL) h = 1ULL;
-        TokKind kw = classify_keyword_hash_fast(c0, h, len);
-        d_kind[gidx]  = (uint8_t)kw;
-        d_flags[gidx] = fl;
-        if (kw == TK_IDENT) d_val[gidx] = h;
-    } else if (k == TK_INT) {
-        uint8_t nk = TK_INT;
-        uint64_t nv = 0;
-        uint16_t nf = 0;
-        parse_number_token(src + off, len, nk, nv, nf);
-        d_kind[gidx]  = nk;
-        d_flags[gidx] = nf;
-        d_val[gidx]   = nv;
-    } else if (k == TK_CHAR) {
-        const char* s = src + off;
-        uint32_t ci = (fl & TF_WIDE) ? 2u : 1u;
-        uint32_t cend = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (ci < cend) {
-            int cv;
-            if (s[ci] == '\\') { ci++; cv = decode_escape_char(s, ci, cend); }
-            else { cv = (unsigned char)s[ci++]; }
-            ch = (ch << 8) | (uint64_t)(cv & 0xFF);
-        }
-        d_kind[gidx]  = TK_CHAR;
-        d_flags[gidx] = fl;
-        d_val[gidx]   = ch;
-    } else {
-        d_kind[gidx]  = k;
-        d_flags[gidx] = fl;
-    }
-}
-
 template <bool EMIT, bool SMEM_OUT = false>
-__device__ __forceinline__ uint32_t tokenize_range(
+GPUCC_INLINE uint32_t tokenize_range(
     const char* __restrict__ src, uint32_t n,
     uint32_t p_start, uint32_t p_end,
     uint32_t out_base,
@@ -489,7 +360,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
     uint32_t count = 0;
     uint32_t i = p_start;
     while (i < p_end) {
-        unsigned char c = (unsigned char)__ldg(&src[i]);
+        unsigned char c = (unsigned char)gpu::load(&src[i]);
         // Skip whitespace
         if (lex_is_space(c)) { i++; continue; }
         // TU separator '\0' emits TK_EOF!
@@ -512,18 +383,18 @@ __device__ __forceinline__ uint32_t tokenize_range(
         }
         // Comments
         if (c == '/' && i + 1 < n) {
-            unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+            unsigned char c1 = (unsigned char)gpu::load(&src[i + 1]);
             if (c1 == '/') {
                 i += 2;
-                while (i < n) { unsigned char cc = (unsigned char)__ldg(&src[i]); if (cc == '\n' || cc == '\0') break; i++; }
+                while (i < n) { unsigned char cc = (unsigned char)gpu::load(&src[i]); if (cc == '\n' || cc == '\0') break; i++; }
                 continue;
             }
             if (c1 == '*') {
                 i += 2;
                 while (i + 1 < n) {
-                    unsigned char cc = (unsigned char)__ldg(&src[i]);
+                    unsigned char cc = (unsigned char)gpu::load(&src[i]);
                     if (cc == '\0') break;
-                    if (cc == '*' && __ldg(&src[i + 1]) == '/') { i += 2; break; }
+                    if (cc == '*' && gpu::load(&src[i + 1]) == '/') { i += 2; break; }
                     i++;
                 }
                 continue;
@@ -531,7 +402,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
         }
         // Preprocessor line marker '#' (skip line EXCEPT preserved `#pragma pack(...)`!)
         if (c == '#') {
-            unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
+            unsigned char prev = (i > 0) ? (unsigned char)gpu::load(&src[i - 1]) : (unsigned char)'\0';
             if (prev == '\n' || prev == '\0') {
                 uint32_t j = i + 1;
                 while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
@@ -552,7 +423,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
 
         // Wide string/char literal L"..." / L'...'
         if (c == 'L' && i + 1 < n) {
-            unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+            unsigned char c1 = (unsigned char)gpu::load(&src[i + 1]);
             if (c1 == '"' || c1 == '\'') {
                 flags = TF_WIDE;
                 i++;
@@ -564,7 +435,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
             kind = TK_STR;
             i++;
             while (i < n) {
-                unsigned char cc = (unsigned char)__ldg(&src[i]);
+                unsigned char cc = (unsigned char)gpu::load(&src[i]);
                 if (cc == '"' || cc == '\n' || cc == '\0') { if (cc == '"') i++; break; }
                 if (cc == '\\' && i + 1 < n) i += 2;
                 else i++;
@@ -573,7 +444,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
             kind = TK_CHAR;
             i++;
             while (i < n) {
-                unsigned char cc = (unsigned char)__ldg(&src[i]);
+                unsigned char cc = (unsigned char)gpu::load(&src[i]);
                 if (cc == '\'' || cc == '\n' || cc == '\0') { if (cc == '\'') i++; break; }
                 if (cc == '\\' && i + 1 < n) i += 2;
                 else i++;
@@ -581,19 +452,19 @@ __device__ __forceinline__ uint32_t tokenize_range(
         } else if (lex_is_id_s(c)) {
             kind = TK_IDENT;
             i++;
-            while (i < n && lex_is_id_c((unsigned char)__ldg(&src[i]))) i++;
-        } else if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)__ldg(&src[i + 1])))) {
+            while (i < n && lex_is_id_c((unsigned char)gpu::load(&src[i]))) i++;
+        } else if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)gpu::load(&src[i + 1])))) {
             kind = TK_INT;
-            unsigned char c1 = (i + 1 < n) ? (unsigned char)__ldg(&src[i + 1]) : 0;
+            unsigned char c1 = (i + 1 < n) ? (unsigned char)gpu::load(&src[i + 1]) : 0;
             bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
             i++;
             while (i < n) {
-                unsigned char nc = (unsigned char)__ldg(&src[i]);
+                unsigned char nc = (unsigned char)gpu::load(&src[i]);
                 if (lex_is_id_c(nc) || nc == '.') {
                     if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
                         i++;
                         if (i < n) {
-                            unsigned char sc = (unsigned char)__ldg(&src[i]);
+                            unsigned char sc = (unsigned char)gpu::load(&src[i]);
                             if (sc == '+' || sc == '-') i++;
                         }
                         continue;
@@ -619,10 +490,10 @@ __device__ __forceinline__ uint32_t tokenize_range(
                 case ':': kind = TK_COLON; break;
                 case '~': kind = TK_TILDE; break;
                 default: {
-                    unsigned char c2 = (i < n) ? (unsigned char)__ldg(&src[i]) : 0;
+                    unsigned char c2 = (i < n) ? (unsigned char)gpu::load(&src[i]) : 0;
                     switch (c) {
                         case '.':
-                            if (c2 == '.' && i + 1 < n && __ldg(&src[i + 1]) == '.') { kind = TK_ELLIPSIS; i += 2; }
+                            if (c2 == '.' && i + 1 < n && gpu::load(&src[i + 1]) == '.') { kind = TK_ELLIPSIS; i += 2; }
                             else kind = TK_DOT;
                             break;
                         case '-':
@@ -672,14 +543,14 @@ __device__ __forceinline__ uint32_t tokenize_range(
                             break;
                         case '<':
                             if (c2 == '<') {
-                                if (i + 1 < n && __ldg(&src[i + 1]) == '=') { kind = TK_SHL_ASSIGN; i += 2; }
+                                if (i + 1 < n && gpu::load(&src[i + 1]) == '=') { kind = TK_SHL_ASSIGN; i += 2; }
                                 else { kind = TK_SHL; i++; }
                             } else if (c2 == '=') { kind = TK_LE; i++; }
                             else kind = TK_LT;
                             break;
                         case '>':
                             if (c2 == '>') {
-                                if (i + 1 < n && __ldg(&src[i + 1]) == '=') { kind = TK_SHR_ASSIGN; i += 2; }
+                                if (i + 1 < n && gpu::load(&src[i + 1]) == '=') { kind = TK_SHR_ASSIGN; i += 2; }
                                 else { kind = TK_SHR; i++; }
                             } else if (c2 == '=') { kind = TK_GE; i++; }
                             else kind = TK_GT;
@@ -713,45 +584,22 @@ __device__ __forceinline__ uint32_t tokenize_range(
     return count;
 }
 
-// Pass 1a: 256-thread/block (48 warps/SM, ZERO SMEM, ZERO __syncthreads()!)
-__global__ void k_lex_find_starts(
-    const char* __restrict__ src, uint32_t n,
-    const uint64_t* __restrict__ chunk_prefix,
-    uint32_t* __restrict__ chunk_starts,
-    uint32_t num_chunks)
+// Count only. The emit pass resolves kinds and flags.
+GPUCC_INLINE uint32_t lex_count_chunk(
+    const char* __restrict__ src, uint32_t n, uint32_t s, uint32_t e)
 {
-    uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (cid >= num_chunks) return;
-    if (cid == 0) { chunk_starts[0] = 0; return; }
-    uint8_t entry_st = dfa_apply(chunk_prefix[cid], S_CODE);
-    chunk_starts[cid] = find_chunk_safe_start(src, n, cid * LEX_CHUNK, entry_st);
-}
-
-// Pass 1b: Dedicated ultra-lean token counter (48 warps/SM, ZERO SMEM, ZERO kind/flags/switch!)
-__global__ void k_lex_count_chunks(
-    const char* __restrict__ src, uint32_t n,
-    const uint32_t* __restrict__ chunk_starts,
-    uint32_t* __restrict__ chunk_counts,
-    uint32_t num_chunks)
-{
-    uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (cid >= num_chunks) return;
-    uint32_t s = chunk_starts[cid];
-    uint32_t e = (cid + 1 < num_chunks) ? chunk_starts[cid + 1] : n;
-    if (s >= e) { chunk_counts[cid] = 0; return; }
-
     uint32_t count = 0;
     uint32_t i = s;
     while (i < e) {
-        unsigned char c = (unsigned char)__ldg(&src[i]);
+        unsigned char c = (unsigned char)gpu::load(&src[i]);
         if (lex_is_space(c)) { i++; continue; }
         if (lex_is_id_s(c)) {
             if (c == 'L' && i + 1 < n) {
-                unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+                unsigned char c1 = (unsigned char)gpu::load(&src[i + 1]);
                 if (c1 == '"' || c1 == '\'') {
                     i += 2;
                     while (i < n) {
-                        unsigned char cc = (unsigned char)__ldg(&src[i]);
+                        unsigned char cc = (unsigned char)gpu::load(&src[i]);
                         if (cc == c1 || cc == '\n' || cc == '\0') { if (cc == c1) i++; break; }
                         i += (cc == '\\' && i + 1 < n) ? 2u : 1u;
                     }
@@ -759,7 +607,7 @@ __global__ void k_lex_count_chunks(
                 }
             }
             i++;
-            while (i < n && lex_is_id_c((unsigned char)__ldg(&src[i]))) i++;
+            while (i < n && lex_is_id_c((unsigned char)gpu::load(&src[i]))) i++;
             count++; continue;
         }
         // 1-char punctuators: ( ) , ; : ? [ ] { } ~
@@ -767,16 +615,16 @@ __global__ void k_lex_count_chunks(
             c == '[' || c == ']' || c == ':' || c == '?' || c == '~' || c == '\0') {
             i++; count++; continue;
         }
-        if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)__ldg(&src[i + 1])))) {
-            unsigned char c1 = (i + 1 < n) ? (unsigned char)__ldg(&src[i + 1]) : 0;
+        if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)gpu::load(&src[i + 1])))) {
+            unsigned char c1 = (i + 1 < n) ? (unsigned char)gpu::load(&src[i + 1]) : 0;
             bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
             i++;
             while (i < n) {
-                unsigned char nc = (unsigned char)__ldg(&src[i]);
+                unsigned char nc = (unsigned char)gpu::load(&src[i]);
                 if (lex_is_id_c(nc) || nc == '.') {
                     if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
                         i++;
-                        if (i < n) { unsigned char sc = (unsigned char)__ldg(&src[i]); if (sc == '+' || sc == '-') i++; }
+                        if (i < n) { unsigned char sc = (unsigned char)gpu::load(&src[i]); if (sc == '+' || sc == '-') i++; }
                         continue;
                     }
                     i++;
@@ -787,32 +635,32 @@ __global__ void k_lex_count_chunks(
         if (c == '"' || c == '\'') {
             i++;
             while (i < n) {
-                unsigned char cc = (unsigned char)__ldg(&src[i]);
+                unsigned char cc = (unsigned char)gpu::load(&src[i]);
                 if (cc == c || cc == '\n' || cc == '\0') { if (cc == c) i++; break; }
                 i += (cc == '\\' && i + 1 < n) ? 2u : 1u;
             }
             count++; continue;
         }
         if (c == '/' && i + 1 < n) {
-            unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
+            unsigned char c1 = (unsigned char)gpu::load(&src[i + 1]);
             if (c1 == '/') {
                 i += 2;
-                while (i < n) { unsigned char cc = (unsigned char)__ldg(&src[i]); if (cc == '\n' || cc == '\0') break; i++; }
+                while (i < n) { unsigned char cc = (unsigned char)gpu::load(&src[i]); if (cc == '\n' || cc == '\0') break; i++; }
                 continue;
             }
             if (c1 == '*') {
                 i += 2;
                 while (i + 1 < n) {
-                    unsigned char cc = (unsigned char)__ldg(&src[i]);
+                    unsigned char cc = (unsigned char)gpu::load(&src[i]);
                     if (cc == '\0') break;
-                    if (cc == '*' && __ldg(&src[i + 1]) == '/') { i += 2; break; }
+                    if (cc == '*' && gpu::load(&src[i + 1]) == '/') { i += 2; break; }
                     i++;
                 }
                 continue;
             }
         }
         if (c == '#') {
-            unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
+            unsigned char prev = (i > 0) ? (unsigned char)gpu::load(&src[i - 1]) : (unsigned char)'\0';
             if (prev == '\n' || prev == '\0') {
                 uint32_t j = i + 1;
                 while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
@@ -828,24 +676,26 @@ __global__ void k_lex_count_chunks(
         }
         // Remaining multi-char operators (. - + * / % & | ^ ! = < > #)
         i++;
-        unsigned char c2 = (i < n) ? (unsigned char)__ldg(&src[i]) : 0;
-        if (c == '.') { if (c2 == '.' && i + 1 < n && __ldg(&src[i + 1]) == '.') i += 2; count++; }
+        unsigned char c2 = (i < n) ? (unsigned char)gpu::load(&src[i]) : 0;
+        if (c == '.') { if (c2 == '.' && i + 1 < n && gpu::load(&src[i + 1]) == '.') i += 2; count++; }
         else if (c == '-') { if (c2 == '>' || c2 == '-' || c2 == '=') i++; count++; }
         else if (c == '+') { if (c2 == '+' || c2 == '=') i++; count++; }
         else if (c == '*' || c == '/' || c == '%' || c == '^' || c == '!' || c == '=') { if (c2 == '=') i++; count++; }
         else if (c == '&' || c == '|') { if (c2 == c || c2 == '=') i++; count++; }
         else if (c == '<' || c == '>') {
-            if (c2 == c) { i += (i + 1 < n && __ldg(&src[i + 1]) == '=') ? 2u : 1u; }
+            if (c2 == c) { i += (i + 1 < n && gpu::load(&src[i + 1]) == '=') ? 2u : 1u; }
             else if (c2 == '=') i++;
             count++;
         } else if (c == '#') { if (c2 == '#') i++; count++; }
         // else stray byte ignored (no count++)
     }
-    chunk_counts[cid] = count;
+    return count;
 }
 
-// Pass 2: Lean SMEM-coalesced emit (20+ warps/SM at 100KB SMEM, ~22 regs, 0 stack!)
-__global__ void k_lex_emit_chunks(
+// Emit through work-group memory when the whole tile fits. The choice
+// of output path and all returns before the barrier are uniform in the group.
+template <typename Barrier>
+GPUCC_INLINE void lex_emit_chunks(
     const char* __restrict__ src, uint32_t n,
     const uint32_t* __restrict__ chunk_starts,
     const uint32_t* __restrict__ chunk_offsets,
@@ -853,12 +703,10 @@ __global__ void k_lex_emit_chunks(
     uint8_t* __restrict__ d_kind,
     uint32_t* __restrict__ d_off,
     uint32_t* __restrict__ d_len,
-    uint16_t* __restrict__ d_flags)
+    uint16_t* __restrict__ d_flags, uint32_t block, uint32_t lane,
+    uint32_t* s_ol, uint16_t* s_kf, Barrier barrier)
 {
-    __shared__ uint32_t s_ol[LEX_SMEM_TOKS];
-    __shared__ uint16_t s_kf[LEX_SMEM_TOKS];
-
-    uint32_t cid0    = blockIdx.x * LEX_BLOCK;
+    uint32_t cid0    = block * LEX_BLOCK;
     uint32_t cid_end = cid0 + LEX_BLOCK;
     if (cid_end > num_chunks) cid_end = num_chunks;
     if (cid0 >= num_chunks) return;
@@ -869,7 +717,7 @@ __global__ void k_lex_emit_chunks(
     uint32_t b_toks     = chunk_offsets[cid_end] - b_base_tok;
     if (b_toks == 0) return;
 
-    uint32_t cid = cid0 + threadIdx.x;
+    uint32_t cid = cid0 + lane;
     bool use_smem_out = (b_toks <= LEX_SMEM_TOKS && b_end_src >= b_base_src && (b_end_src - b_base_src) < 65000u);
 
     if (use_smem_out) {
@@ -884,8 +732,8 @@ __global__ void k_lex_emit_chunks(
                     b_base_src, s_ol, s_kf);
             }
         }
-        __syncthreads();
-        for (uint32_t t = threadIdx.x; t < b_toks; t += LEX_BLOCK) {
+        barrier();
+        for (uint32_t t = lane; t < b_toks; t += LEX_BLOCK) {
             uint32_t gidx = b_base_tok + t;
             uint32_t ol   = s_ol[t];
             uint16_t kf   = s_kf[t];
@@ -905,20 +753,16 @@ __global__ void k_lex_emit_chunks(
     }
 }
 
-// Pass 3: 48-warp/SM parallel classifier (skips 57% non-ident/int/char BEFORE reading d_off/d_len,
-// 1-cycle single-digit int fast path, 1-cycle first-char keyword bitmask + conditional d_kind write!)
-__global__ void k_lex_classify_tokens(
+// Classify identifiers and literals in parallel, one item per token.
+GPUCC_INLINE void lex_classify_token(
     const char* __restrict__ src,
     uint8_t* __restrict__ d_kind,
     const uint32_t* __restrict__ d_off,
     const uint32_t* __restrict__ d_len,
     uint64_t* __restrict__ d_val,
     uint16_t* __restrict__ d_flags,
-    uint32_t total_tokens)
+    uint32_t tid)
 {
-    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= total_tokens) return;
-
     uint8_t k = d_kind[tid];
     if (k != TK_IDENT && k != TK_INT && k != TK_CHAR) return;
 
@@ -927,11 +771,11 @@ __global__ void k_lex_classify_tokens(
     const char* s = src + off;
 
     if (k == TK_IDENT) {
-        unsigned char c0 = (unsigned char)__ldg(&s[0]);
+        unsigned char c0 = (unsigned char)gpu::load(&s[0]);
         uint64_t h = 14695981039346656037ULL;
         h ^= c0; h *= 1099511628211ULL;
         for (uint32_t q = 1; q < len; q++) {
-            h ^= (unsigned char)__ldg(&s[q]); h *= 1099511628211ULL;
+            h ^= (unsigned char)gpu::load(&s[q]); h *= 1099511628211ULL;
         }
         if (h == 0ULL) h = 1ULL;
         TokKind kw = classify_keyword_hash_fast(c0, h, len);
@@ -942,7 +786,7 @@ __global__ void k_lex_classify_tokens(
         }
     } else if (k == TK_INT) {
         if (len == 1u) {
-            d_val[tid] = (uint64_t)((unsigned char)__ldg(&s[0]) - (unsigned char)'0');
+            d_val[tid] = (uint64_t)((unsigned char)gpu::load(&s[0]) - (unsigned char)'0');
             return;
         }
         uint8_t nk = TK_INT;
@@ -964,6 +808,45 @@ __global__ void k_lex_classify_tokens(
         }
         d_val[tid] = ch;
     }
+}
+
+#ifdef GPUCC_SYCL
+#include "gpu_lexer_sycl.hpp"
+#else
+
+__global__ void k_dfa_chunk_reduce(const char* src, uint32_t n, uint64_t* trans, uint32_t chunks) {
+    __shared__ uint32_t words[LEX_BLOCK * LEX_PAD_W];
+    lex_reduce_chunk(src, n, trans, chunks, blockIdx.x, threadIdx.x, words, [] { __syncthreads(); });
+}
+
+__global__ void k_lex_find_starts(const char* src, uint32_t n, const uint64_t* prefix,
+                                  uint32_t* starts, uint32_t chunks) {
+    uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cid < chunks)
+        starts[cid] = find_chunk_safe_start(src, n, cid * LEX_CHUNK, n, dfa_apply(prefix[cid], S_CODE));
+}
+
+__global__ void k_lex_count_chunks(const char* src, uint32_t n, const uint32_t* starts,
+                                   uint32_t* counts, uint32_t chunks) {
+    uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cid < chunks)
+        counts[cid] = lex_count_chunk(src, n, starts[cid], cid + 1 < chunks ? starts[cid + 1] : n);
+}
+
+__global__ void k_lex_emit_chunks(const char* src, uint32_t n, const uint32_t* starts,
+                                  const uint32_t* offsets, uint32_t chunks,
+                                  uint8_t* kinds, uint32_t* off, uint32_t* len, uint16_t* flags) {
+    __shared__ uint32_t ol[LEX_SMEM_TOKS];
+    __shared__ uint16_t kf[LEX_SMEM_TOKS];
+    lex_emit_chunks(src, n, starts, offsets, chunks, kinds, off, len, flags,
+                    blockIdx.x, threadIdx.x, ol, kf, [] { __syncthreads(); });
+}
+
+__global__ void k_lex_classify_tokens(const char* src, uint8_t* kinds,
+                                      const uint32_t* off, const uint32_t* len,
+                                      uint64_t* values, uint16_t* flags, uint32_t count) {
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < count) lex_classify_token(src, kinds, off, len, values, flags, tid);
 }
 
 struct LexDevBuf {
@@ -1112,3 +995,4 @@ inline void run_gpu_data_parallel_lexer(
     out_dfa_ms = ms1;
     out_tok_ms = ms2;
 }
+#endif // GPUCC_SYCL

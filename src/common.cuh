@@ -9,6 +9,7 @@
 #ifdef GPUCC_SYCL
 #include "gpu_runtime.hpp"
 #include "gpu_collectives.hpp"
+#include "gpu_parser_stack.hpp"
 #define GPUCC_HD inline
 #define GPUCC_INLINE inline
 #define GPUCC_NOINLINE __attribute__((noinline)) inline
@@ -453,6 +454,10 @@ struct TokenStreamSoA {
     uint32_t* d_line;       // [total_tokens] line number within TU
     uint32_t  total_tokens;
     uint32_t  cap_tokens;
+#if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
+    // Set on each work-item's private view before entering the parser.
+    gpu::ParserStack* parser_stack = nullptr;
+#endif
 };
 
 // ============================================================
