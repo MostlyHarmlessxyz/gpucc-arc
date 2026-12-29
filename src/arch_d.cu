@@ -931,100 +931,7 @@ __device__ __forceinline__ bool range_calls_any_inline2(
     return false;
 }
 
-__device__ __forceinline__ bool fast_atom_may_be_const(
-    const uint8_t* f_kind, const uint32_t* f_off, const uint32_t* f_len,
-    const uint64_t* f_val, const char* f_src,
-    const char* wave_src, const TuEnv& env,
-    uint32_t s, uint32_t e, bool allow_nested_sc)
-{
-    if (s >= e) return false;
-    while (s + 1 < e && __ldg(f_kind + s) == TK_BANG) s++;
-    while (s + 1 < e && __ldg(f_kind + s) == TK_LPAREN && __ldg(f_kind + e - 1) == TK_RPAREN) {
-        int d = 0; bool enc = true;
-        for (uint32_t p = s; p < e - 1; p++) {
-            uint8_t tk = __ldg(f_kind + p);
-            if (tk == TK_LPAREN) d++;
-            else if (tk == TK_RPAREN) { d--; if (d == 0) { enc = false; break; } }
-        }
-        if (enc) { s++; e--; } else break;
-    }
-    if (allow_nested_sc) {
-        // Handle 1 nested level of || / && (e.g. `(c>='0' && c<='9') || ...`) without deferring!
-        int pd = 0, bd = 0, sd = 0;
-        uint32_t n_lor = UINT32_MAX, n_land = UINT32_MAX;
-        for (uint32_t p = s; p < e; p++) {
-            uint8_t tk = __ldg(f_kind + p);
-            if (tk == TK_LPAREN) pd++; else if (tk == TK_RPAREN) pd--;
-            else if (tk == TK_LBRACE) bd++; else if (tk == TK_RBRACE) bd--;
-            else if (tk == TK_LBRACK) sd++; else if (tk == TK_RBRACK) sd--;
-            else if (pd == 0 && bd == 0 && sd == 0) {
-                if (tk == TK_QUEST || tk == TK_AMP) return true;
-                if (tk == TK_LOR && n_lor == UINT32_MAX) n_lor = p;
-                if (tk == TK_LAND && n_land == UINT32_MAX) n_land = p;
-            }
-        }
-        if (n_lor != UINT32_MAX || n_land != UINT32_MAX) {
-            uint8_t want = (n_lor != UINT32_MAX) ? TK_LOR : TK_LAND;
-            uint32_t seg_s = s;
-            uint32_t p = (want == TK_LOR) ? n_lor : n_land;
-            pd = 0; bd = 0; sd = 0;
-            while (true) {
-                if (fast_atom_may_be_const(f_kind, f_off, f_len, f_val, f_src, wave_src, env, seg_s, p, false)) {
-                    return true;
-                }
-                if (p >= e) return false;
-                seg_s = p + 1; p = seg_s;
-                while (p < e) {
-                    uint8_t tk = __ldg(f_kind + p);
-                    if (tk == TK_LPAREN) pd++; else if (tk == TK_RPAREN) pd--;
-                    else if (tk == TK_LBRACE) bd++; else if (tk == TK_RBRACE) bd--;
-                    else if (tk == TK_LBRACK) sd++; else if (tk == TK_RBRACK) sd--;
-                    else if (pd == 0 && bd == 0 && sd == 0 && tk == want) break;
-                    p++;
-                }
-            }
-        }
-    }
-    for (uint32_t p = s; p < e; p++) {
-        uint8_t tk = __ldg(f_kind + p);
-        if (tk == TK_IDENT) {
-            uint64_t h  = __ldg(f_val + p);
-            uint32_t ln = __ldg(f_len + p);
-            int32_t sid = tu_find_sym_ro(env, wave_src, env.sym_hash, h, f_src + __ldg(f_off + p), ln);
-            if (sid < 0) return false;
-            uint8_t sk = __ldg(&env.syms[sid].kind);
-            if (sk == SYM_ENUMVAL || sk == SYM_TYPEDEF) continue;
-            if (sk == SYM_FUNC && __ldg(&env.syms[sid].is_inline_asm) == 2 &&
-                p + 1 < e && __ldg(f_kind + p + 1) == TK_LPAREN) {
-                int d = 1; p += 2;
-                while (p < e && d > 0) {
-                    uint8_t ak = __ldg(f_kind + p);
-                    if (ak == TK_LPAREN) d++; else if (ak == TK_RPAREN) d--;
-                    p++;
-                }
-                p--;
-                continue;
-            }
-            return false;
-        } else if (tk == TK_SIZEOF || tk == TK_ALIGNOF || tk == TK_BUILTIN_OFFSETOF ||
-                   tk == TK_BUILTIN_TYPES_COMPAT || tk == TK_BUILTIN_CONSTANT_P) {
-            if (p + 1 < e && __ldg(f_kind + p + 1) == TK_LPAREN) {
-                int d = 1; p += 2;
-                while (p < e && d > 0) {
-                    uint8_t ak = __ldg(f_kind + p);
-                    if (ak == TK_LPAREN) d++; else if (ak == TK_RPAREN) d--;
-                    p++;
-                }
-                p--;
-            }
-        } else if (tk == TK_STR || tk == TK_INC || tk == TK_DEC || tk == TK_ARROW || tk == TK_DOT ||
-                   tk == TK_LBRACK || tk == TK_LBRACE || tk == TK_SEMI ||
-                   (tk >= TK_ASSIGN && tk <= TK_OR_ASSIGN)) {
-            return false;
-        }
-    }
-    return true;
-}
+#include "gpu_d_helpers.cuh"
 
 __device__ __forceinline__ bool fast_may_be_const_range(
     const uint8_t* f_kind, const uint32_t* f_off, const uint32_t* f_len,
@@ -1474,7 +1381,7 @@ __global__ void k_match_cand_parens(
 }
 
 // Fast zero-recursion integer/enum/inline2 arithmetic evaluator for `k_classify_const_eval`
-// Kept __noinline__ so recursive `eval_const_cand_range` carries ZERO local array/spill frame!
+// Keep the arithmetic stacks out of the candidate traversal frame.
 // Returns: 1 = constant (out_val set), 0 = definitely non-const, -1 = complex (defer to general/ConstEval)
 __device__ __noinline__ int cand_try_fast_arith(
     const uint8_t* f_kind, const uint32_t* f_off, const uint32_t* f_len,
@@ -1616,178 +1523,13 @@ __device__ __noinline__ int cand_try_fast_arith(
     return 1;
 }
 
-    // Rare fallback wrapper kept __noinline__ so recursive `eval_const_cand_range` never allocates a ConstEval frame!
+// Keep the full ConstEval frame out of the common arithmetic path.
 __device__ __noinline__ bool cand_fallback_const_eval(
     const TokenStreamSoA& fts, TuEnv& env, uint32_t s, uint32_t e, int cdep, int64_t& out_val)
 {
     TokCursor rc{&fts, s, e, nullptr};
     ConstEval rev{rc, env, 0, nullptr};
     return rev.check_const_p_range(s, e, cdep, &out_val);
-}
-
-// Fast d_match-accelerated constant range evaluator (O(top-level tokens) instead of O(3720 * depth)!):
-// Evaluates Linux `cpu_feature_enabled` / `DISABLED_MASK_BIT_SET` / `BUILD_BUG_ON_ZERO` in ~2us instead of 4.8ms!
-__device__ bool eval_const_cand_range(
-    const TokenStreamSoA& fts, const char* wave_src, TuEnv& env,
-    uint32_t s, uint32_t e, int cdep, int64_t& out_val)
-{
-    const uint8_t*  f_kind = fts.d_kind;
-    const uint32_t* f_off  = fts.d_off;
-    const uint32_t* f_len  = fts.d_len;
-    const uint64_t* f_val  = fts.d_val;
-    const char*     f_src  = fts.d_src;
-    const uint32_t* dm     = fts.d_match;
-    bool invert_res = false;
-
-    while (true) {
-        if (cdep > 48 || s >= e || e - s > 16384u) return false;
-
-        // 1. O(1) peel outer matching parentheses using d_match!
-        while (s + 1 < e && __ldg(f_kind + s) == TK_LPAREN && __ldg(f_kind + e - 1) == TK_RPAREN) {
-            if (dm) {
-                uint32_t m = __ldg(dm + s);
-                if (m == e - 1) { s++; e--; continue; }
-                break;
-            }
-            int d = 0; bool enc = true;
-            for (uint32_t p = s; p < e - 1; p++) {
-                uint8_t tk = __ldg(f_kind + p);
-                if (tk == TK_LPAREN) d++; else if (tk == TK_RPAREN) { d--; if (d == 0) { enc = false; break; } }
-            }
-            if (enc) { s++; e--; } else break;
-        }
-
-        // 2. O(1) fast path for Linux `BUILD_BUG_ON_ZERO(e)` == `(int)sizeof(struct { int : (-!!(e)); })` == 0!
-        if (dm && e - s >= 8u) {
-            uint32_t ps = s, pe = e;
-            if (__ldg(f_kind + ps) == TK_LPAREN && __ldg(f_kind + ps + 1) == TK_INT_KW &&
-                __ldg(f_kind + ps + 2) == TK_RPAREN) {
-                ps += 3;
-                while (ps + 1 < pe && __ldg(f_kind + ps) == TK_LPAREN && __ldg(dm + ps) == pe - 1) { ps++; pe--; }
-            }
-            if (pe - ps >= 8u && __ldg(f_kind + ps) == TK_SIZEOF &&
-                __ldg(f_kind + ps + 1) == TK_LPAREN && __ldg(dm + ps + 1) == pe - 1 &&
-                __ldg(f_kind + ps + 2) == TK_STRUCT && __ldg(f_kind + ps + 3) == TK_LBRACE) {
-                uint32_t rb = __ldg(dm + ps + 3);
-                if (rb == pe - 2 && __ldg(f_kind + ps + 4) == TK_INT_KW &&
-                    __ldg(f_kind + ps + 5) == TK_COLON && __ldg(f_kind + rb - 1) == TK_SEMI) {
-                    out_val = invert_res ? 1 : 0;
-                    return true;
-                }
-            }
-        }
-
-        // 3. O(1) fast path for `__builtin_constant_p(arg)`!
-        if (dm && e - s >= 4u && __ldg(f_kind + s) == TK_BUILTIN_CONSTANT_P &&
-            __ldg(f_kind + s + 1) == TK_LPAREN && __ldg(dm + s + 1) == e - 1) {
-            int64_t dummy = 0;
-            int64_t v = eval_const_cand_range(fts, wave_src, env, s + 2, e - 1, cdep + 1, dummy) ? 1 : 0;
-            out_val = invert_res ? (v == 0 ? 1 : 0) : v;
-            return true;
-        }
-
-        // 4. Single O(top-level tokens) scan for `?:`, `||`, `&&`, `&` using O(1) d_match jumps!
-        uint32_t qpos = UINT32_MAX, cpos = UINT32_MAX;
-        uint32_t first_lor = UINT32_MAX, first_land = UINT32_MAX;
-        bool has_top_amp = false;
-        {
-            int pd = 0, bd = 0, sd = 0, qd = 0;
-            for (uint32_t p = s; p < e; p++) {
-                uint8_t tk = __ldg(f_kind + p);
-                if (tk == TK_LPAREN || tk == TK_LBRACE || tk == TK_LBRACK) {
-                    if (dm) {
-                        uint32_t m = __ldg(dm + p);
-                        if (m != UINT32_MAX && m < e) { p = m; continue; }
-                    }
-                    if (tk == TK_LPAREN) pd++; else if (tk == TK_LBRACE) bd++; else sd++;
-                } else if (tk == TK_RPAREN) pd--;
-                else if (tk == TK_RBRACE) bd--;
-                else if (tk == TK_RBRACK) sd--;
-                else if (pd == 0 && bd == 0 && sd == 0) {
-                    if (tk == TK_QUEST) { if (qd == 0 && qpos == UINT32_MAX) qpos = p; qd++; }
-                    else if (tk == TK_COLON && qd > 0) { qd--; if (qd == 0 && cpos == UINT32_MAX) cpos = p; }
-                    else if (tk == TK_LOR && first_lor == UINT32_MAX) first_lor = p;
-                    else if (tk == TK_LAND && first_land == UINT32_MAX) first_land = p;
-                    else if (tk == TK_AMP && p > s) has_top_amp = true;
-                }
-            }
-        }
-
-        // 5. Top-level ternary `C ? T : F`: evaluate ONLY C, then tail-loop into the taken branch!
-        if (qpos != UINT32_MAX && cpos != UINT32_MAX) {
-            int64_t cv = 0;
-            if (!eval_const_cand_range(fts, wave_src, env, s, qpos, cdep + 1, cv)) return false;
-            if (cv != 0) {
-                if (qpos + 1 == cpos) { out_val = invert_res ? (cv == 0 ? 1 : 0) : cv; return true; }
-                s = qpos + 1; e = cpos; cdep++; continue;
-            }
-            s = cpos + 1; cdep++; continue;
-        }
-
-        // 6. Top-level `||` or `&&` (O(top-level tokens) with O(1) d_match jumps!)
-        if (first_lor != UINT32_MAX || first_land != UINT32_MAX) {
-            uint8_t want = (first_lor != UINT32_MAX) ? TK_LOR : TK_LAND;
-            uint32_t seg_s = s;
-            uint32_t p = (want == TK_LOR) ? first_lor : first_land;
-            bool all_const = true, all_pure = true;
-            int pd = 0, bd = 0, sd = 0;
-            while (true) {
-                int64_t sv = 0;
-                if (eval_const_cand_range(fts, wave_src, env, seg_s, p, cdep + 1, sv)) {
-                    if (want == TK_LOR  && sv != 0 && all_pure) { out_val = invert_res ? 0 : 1; return true; }
-                    if (want == TK_LAND && sv == 0 && all_pure) { out_val = invert_res ? 1 : 0; return true; }
-                } else {
-                    all_const = false;
-                    if (all_pure) {
-                        for (uint32_t q = seg_s; q < p; q++) {
-                            uint8_t qk = __ldg(f_kind + q);
-                            if (qk == TK_INC || qk == TK_DEC || qk == TK_ASM || qk == TK_LBRACE ||
-                                (qk >= TK_ASSIGN && qk <= TK_OR_ASSIGN) ||
-                                (qk == TK_IDENT && q + 1 < p && __ldg(f_kind + q + 1) == TK_LPAREN)) {
-                                all_pure = false; break;
-                            }
-                        }
-                    }
-                    if (!all_pure) return false;
-                }
-                if (p >= e) {
-                    if (!all_const) return false;
-                    int64_t v = (want == TK_LOR) ? 0 : 1;
-                    out_val = invert_res ? (v == 0 ? 1 : 0) : v;
-                    return true;
-                }
-                seg_s = p + 1; p = seg_s;
-                while (p < e) {
-                    uint8_t tk = __ldg(f_kind + p);
-                    if (tk == TK_LPAREN || tk == TK_LBRACE || tk == TK_LBRACK) {
-                        if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
-                        if (tk == TK_LPAREN) pd++; else if (tk == TK_LBRACE) bd++; else sd++;
-                    } else if (tk == TK_RPAREN) pd--;
-                    else if (tk == TK_RBRACE) bd--;
-                    else if (tk == TK_RBRACK) sd--;
-                    else if (pd == 0 && bd == 0 && sd == 0 && tk == want) break;
-                    p++;
-                }
-            }
-        }
-
-        // 7. Leading `!` (tail-loop!)
-        if (s + 1 < e && __ldg(f_kind + s) == TK_BANG) {
-            invert_res = !invert_res;
-            s++; cdep++; continue;
-        }
-
-        // 8. Out-of-line zero-recursion fast arithmetic path (keeps recursive frame tiny!)
-        int64_t v = 0;
-        int fast_r = cand_try_fast_arith(f_kind, f_off, f_len, f_val, f_src, dm, wave_src, env, s, e, v);
-        if (fast_r == 1) { out_val = invert_res ? (v == 0 ? 1 : 0) : v; return true; }
-        if (fast_r == 0 && !has_top_amp) return false;
-
-        // 9. Rare out-of-line fallback to full ConstEval!
-        if (!cand_fallback_const_eval(fts, env, s, e, cdep, v)) return false;
-        out_val = invert_res ? (v == 0 ? 1 : 0) : v;
-        return true;
-    }
 }
 
 // Stage B (1-thread/block persistent workers on ONLY deduplicated candidates!):
@@ -2008,8 +1750,8 @@ __global__ void k_classify_inline4(
 // ============================================================
 // GPU-Parallel Dead `static inline` Function Elimination (BFS)
 // ============================================================
-// Zero-stack inline function-only hash lookup (raw pointers -> STACK: 0!):
-// Skips d_src string fetches for 98% of tokens (locals, typedefs, enums, vars, already-alive calls)!
+// Reachability bit 0 claims one queue entry, bit 2 marks direct calls and
+// bit 3 records address-taking for the symbol's sole writer during pruning.
 __global__ void k_reach_expand_block(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
@@ -2025,12 +1767,12 @@ __global__ void k_reach_expand_block(
     uint32_t* __restrict__ d_def_claimed,
     uint32_t* __restrict__ d_live_def_idx,
     uint32_t* __restrict__ d_live_def_cnt,
-    uint32_t max_deferred)
+    uint32_t max_deferred, uint32_t queue_capacity)
 {
     uint32_t b = blockIdx.x;
     if (b >= front_cnt) return;
     uint32_t jid = d_front_curr[b];
-    const FuncJob fj = d_flat_raw[jid];
+    const FuncJob& fj = d_flat_raw[jid];
     if (fj.body_start + threadIdx.x > fj.body_end) return;
 
     uint32_t tu_id = fj.tu_id;
@@ -2055,8 +1797,7 @@ __global__ void k_reach_expand_block(
             uint32_t didx = (uint32_t)self_s.val;
             if (didx < max_deferred) {
                 uint32_t w = didx >> 5, bit = 1u << (didx & 31u);
-                if ((__ldg(d_def_claimed + w) & bit) == 0u &&
-                    (atomicOr(d_def_claimed + w, bit) & bit) == 0u) {
+                if ((atomicOr(d_def_claimed + w, bit) & bit) == 0u) {
                     uint32_t pos = atomicAdd(d_live_def_cnt, 1u);
                     if (pos < max_deferred) d_live_def_idx[pos] = didx;
                 }
@@ -2105,25 +1846,14 @@ __global__ void k_reach_expand_block(
                 bool is_def_proto = (tjid == UINT32_MAX) && (s.kind == SYM_FUNC) && (s.type_id == UINT32_MAX) && (d_def_claimed != nullptr);
                 if (tjid != UINT32_MAX || is_def_proto) {
                     bool is_direct_call = is_builtin_fn || (p + 1 <= be && __ldg(f_kind + p + 1) == TK_LPAREN);
-                    if (tjid != UINT32_MAX && is_direct_call && (d_job_alive[tjid] & 5u) == 5u) break;
-                    if (is_def_proto) {
-                        uint32_t didx = (uint32_t)s.val;
-                        if (didx < max_deferred && (__ldg(d_def_claimed + (didx >> 5)) & (1u << (didx & 31u))) != 0u) break;
-                    }
                     const char* sname = tu_str_ptr(env, ts.d_src, s.name_off);
                     const char* cmp_t = is_builtin_fn ? tname : (f_src + __ldg(f_off + p));
                     if (dev_streq(sname, len, cmp_t, len)) {
                         if (tjid != UINT32_MAX) {
-                            if (is_direct_call) {
-                                if ((d_job_alive[tjid] & 4u) == 0u) atomicOr(&d_job_alive[tjid], 4u);
-                            } else {
-                                if (env.syms[cur].is_referenced == 0) {
-                                    d_envs[tu_id].syms[cur].is_referenced = 1;
-                                }
-                            }
-                            if ((d_job_alive[tjid] & 1u) == 0u && (atomicOr(&d_job_alive[tjid], 1u) & 1u) == 0u) {
+                            const uint32_t mark = 1u | (is_direct_call ? 4u : 8u);
+                            if ((atomicOr(&d_job_alive[tjid], mark) & 1u) == 0u) {
                                 uint32_t pos = atomicAdd(d_q_tail, 1u);
-                                d_bfs_queue[pos] = tjid;
+                                if (pos < queue_capacity) d_bfs_queue[pos] = tjid;
                             }
                         } else {
                             uint32_t didx = (uint32_t)s.val;
@@ -2168,6 +1898,7 @@ __global__ void k_reach_prune_and_count(
         uint32_t alive = d_job_alive[jid];
         uint32_t sid = d_flat_raw[jid].sym_id;
         if (alive & 1u) {
+            if (alive & 8u) env.syms[sid].is_referenced |= 1u;
             bool is_inline_only = ((d_flat_raw[jid].func_flags & 2u) != 0) && (env.syms[sid].is_referenced == 0);
             if (!is_inline_only) {
                 d_job_alive[jid] = 2u; // mark standalone live for zero-env coalesced compaction!
@@ -2268,39 +1999,6 @@ __device__ __forceinline__ void icf_mix(uint64_t& h0, uint64_t& h1, uint64_t v) 
     h0 *= 1099511628211ULL;
     h1 ^= (v + 0x9e3779b97f4a7c15ULL);
     h1 = (h1 ^ (h1 >> 30)) * 0xbf58476d1ce4e5b9ULL;
-}
-
-__device__ inline bool icf_hash_type_deep(
-    const TuEnv& env, uint32_t tid, int depth, uint64_t& h0, uint64_t& h1)
-{
-    if (tid >= env.max_types || depth > 2) return false;
-    const TypeRec& t = env.types[tid];
-    uint64_t meta = ((uint64_t)t.kind) | ((uint64_t)t.is_unsigned << 8) |
-                    ((uint64_t)t.addr_space << 16) | ((uint64_t)t.is_variadic << 24) |
-                    ((uint64_t)t.size << 32);
-    icf_mix(h0, h1, meta);
-    icf_mix(h0, h1, ((uint64_t)t.align << 32) | (uint64_t)t.members_count);
-    if (t.kind == TY_PTR) {
-        return icf_hash_type_deep(env, t.base, depth + 1, h0, h1);
-    }
-    if (t.kind == TY_ARRAY) {
-        icf_mix(h0, h1, (uint64_t)t.array_len ^ 0xA11AULL);
-        return icf_hash_type_deep(env, t.base, depth + 1, h0, h1);
-    }
-    if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
-        if (t.members_count > 48u || t.size == 0u) return false;
-        if (t.members_start + t.members_count > env.max_fields) return false;
-        for (uint32_t i = 0; i < t.members_count; i++) {
-            const FieldRec& f = env.fields[t.members_start + i];
-            icf_mix(h0, h1, f.name_hash);
-            uint64_t fm = ((uint64_t)f.offset) | ((uint64_t)f.bit_offset << 32) | ((uint64_t)f.bit_width << 48);
-            icf_mix(h0, h1, fm);
-            if (!icf_hash_type_deep(env, f.type_id, depth + 1, h0, h1)) return false;
-        }
-        return true;
-    }
-    if (t.kind == TY_FUNC) return false;
-    return true;
 }
 
 __device__ inline bool icf_hash_func_sig(const TuEnv& env, uint32_t ftid, uint64_t& h0, uint64_t& h1) {
@@ -2682,6 +2380,10 @@ __global__ void k_icf_scatter_code(
     if (jid >= total_funcs) return;
     FuncJob& fj = d_jobs[jid];
     if ((fj.func_flags & 512u) && !(fj.func_flags & 16u)) {
+        if (fj.error_code) {
+            fj.code_len = fj.reloc_count = 0;
+            return;
+        }
         uint32_t cid = d_icf_canon[jid];
         const FuncJob& cj = d_jobs[cid];
         fj.code_off    = cj.code_off;
@@ -2903,84 +2605,6 @@ __device__ __forceinline__ bool par_is_possible_decl_start(
         default:
             return false;
     }
-}
-
-__device__ bool par_advance_stmt(
-    const uint8_t* __restrict__ kinds,
-    const uint32_t* __restrict__ match,
-    uint32_t& p, uint32_t be, int depth)
-{
-    if (depth > 32 || p >= be) return false;
-    // Consume leading `ident:` labels
-    while (p + 1u < be && __ldg(kinds + p) == TK_IDENT && __ldg(kinds + p + 1u) == TK_COLON) {
-        p += 2u;
-    }
-    if (p >= be) return true;
-    uint8_t k = __ldg(kinds + p);
-    if (k == TK_SEMI) { p++; return true; }
-    if (k == TK_LBRACE) {
-        uint32_t rb = __ldg(match + p);
-        if (rb == UINT32_MAX || rb >= be) return false;
-        p = rb + 1u;
-        return true;
-    }
-    if (k == TK_IF) {
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-        while (p < be && __ldg(kinds + p) == TK_ELSE) {
-            p++;
-            if (p < be && __ldg(kinds + p) == TK_IF) {
-                p++;
-                if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-                uint32_t rp2 = __ldg(match + p);
-                if (rp2 == UINT32_MAX || rp2 >= be) return false;
-                p = rp2 + 1u;
-                if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-            } else {
-                if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-                break;
-            }
-        }
-        return true;
-    }
-    if (k == TK_WHILE || k == TK_FOR || k == TK_SWITCH) {
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        return par_advance_stmt(kinds, match, p, be, depth + 1);
-    }
-    if (k == TK_DO) {
-        p++;
-        if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-        if (p >= be || __ldg(kinds + p) != TK_WHILE) return false;
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        if (p < be && __ldg(kinds + p) == TK_SEMI) p++;
-        return true;
-    }
-    // Expression statement / declaration / return / goto / asm -> scan to `;` using O(1) match jumps!
-    while (p < be) {
-        uint8_t tk = __ldg(kinds + p);
-        if (tk == TK_SEMI) { p++; return true; }
-        if (tk == TK_LPAREN || tk == TK_LBRACE || tk == TK_LBRACK) {
-            uint32_t m = __ldg(match + p);
-            if (m == UINT32_MAX || m >= be) return false;
-            p = m + 1u;
-            continue;
-        }
-        if (tk == TK_RBRACE) return false;
-        p++;
-    }
-    return false;
 }
 
 static constexpr uint32_t SOLO_MAX_ITEMS = PAR_MAX_FUNCS;
@@ -3781,87 +3405,6 @@ __device__ __noinline__ bool par_static_eval_int(
     return true;
 }
 
-__device__ __noinline__ bool par_static_eval_fp(
-    const TokenStreamSoA& cts, uint32_t s, uint32_t e, double& out_d)
-{
-    double vst[24];
-    uint8_t ost[24];
-    vst[0] = 0.0; ost[0] = 0u;
-    int vsp = 0, osp = 0;
-    bool expect_val = true;
-    auto prec = [](uint8_t op) -> int {
-        if (op >= 200u) return 4;
-        if (op == 3u || op == 4u) return 3;
-        if (op == 1u || op == 2u) return 2;
-        return 0;
-    };
-    auto apply_top = [&]() -> bool {
-        uint8_t op = ost[--osp];
-        if (op >= 200u) {
-            if (vsp < 1) return false;
-            if (op == 201u) vst[vsp - 1] = -vst[vsp - 1];
-            else if (op == 202u) vst[vsp - 1] = (double)(int64_t)vst[vsp - 1];
-            else if (op == 203u) vst[vsp - 1] = (double)(float)vst[vsp - 1];
-            return true;
-        }
-        if (vsp < 2) return false;
-        double r = vst[--vsp], l = vst[vsp - 1];
-        if (op == 1u) vst[vsp - 1] = l + r;
-        else if (op == 2u) vst[vsp - 1] = l - r;
-        else if (op == 3u) vst[vsp - 1] = l * r;
-        else if (op == 4u) { if (r == 0.0) return false; vst[vsp - 1] = l / r; }
-        else return false;
-        return true;
-    };
-    for (uint32_t p = s; p < e; p++) {
-        uint8_t k = __ldg(cts.d_kind + p);
-        if (expect_val) {
-            if (k == TK_FLOAT) {
-                if (vsp >= 24) return false;
-                uint64_t bits = __ldg(cts.d_val + p);
-                double dv; memcpy(&dv, &bits, 8);
-                if (__ldg(cts.d_flags + p) & TF_FLOAT32) dv = (double)(float)dv;
-                vst[vsp++] = dv; expect_val = false;
-            } else if (k == TK_INT) {
-                if (vsp >= 24) return false;
-                vst[vsp++] = (double)__ldg(cts.d_val + p); expect_val = false;
-            } else if (k == TK_LPAREN) {
-                if (p + 2u < e && __ldg(cts.d_kind + p + 2u) == TK_RPAREN) {
-                    uint8_t tk1 = __ldg(cts.d_kind + p + 1u);
-                    if (tk1 == TK_INT_KW || tk1 == TK_FLOAT_KW || tk1 == TK_DOUBLE) {
-                        if (osp >= 24) return false;
-                        ost[osp++] = (tk1 == TK_INT_KW) ? 202u : (tk1 == TK_FLOAT_KW) ? 203u : 204u;
-                        p += 2u; continue;
-                    }
-                }
-                if (osp >= 24) return false;
-                ost[osp++] = 0u;
-            } else if (k == TK_PLUS || k == TK_MINUS) {
-                if (osp >= 24) return false;
-                ost[osp++] = (k == TK_PLUS) ? 200u : 201u;
-            } else return false;
-        } else {
-            if (k == TK_RPAREN) {
-                while (osp > 0 && ost[osp - 1] != 0u) { if (!apply_top()) return false; }
-                if (osp == 0) return false;
-                osp--;
-            } else {
-                uint8_t mop = (k == TK_PLUS) ? 1u : (k == TK_MINUS) ? 2u : (k == TK_STAR) ? 3u : (k == TK_SLASH) ? 4u : 0u;
-                if (mop == 0u) return false;
-                int pr = prec(mop);
-                while (osp > 0 && ost[osp - 1] != 0u && prec(ost[osp - 1]) >= pr) { if (!apply_top()) return false; }
-                if (osp >= 24) return false;
-                ost[osp++] = mop; expect_val = true;
-            }
-        }
-    }
-    if (expect_val) return false;
-    while (osp > 0) { if (ost[osp - 1] == 0u || !apply_top()) return false; }
-    if (vsp != 1) return false;
-    out_d = vst[0];
-    return true;
-}
-
 __global__ void k_par_local_static_init(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
@@ -3879,7 +3422,7 @@ __global__ void k_par_local_static_init(
     __shared__ int32_t  s_idx[2048];
     __shared__ uint32_t s_seen[128]; // 4096-bit duplicate-index guard for designated inits
     __shared__ uint32_t s_nelems;
-    __shared__ uint32_t s_fallback;
+    bool fallback = false;
     __shared__ uint32_t s_has_desig;
 
     const DeferredLocalStaticInit it = d_items[bi];
@@ -3896,21 +3439,20 @@ __global__ void k_par_local_static_init(
 
     if (tid == 0u) {
         s_nelems    = 0u;
-        s_fallback  = 0u;
         s_has_desig = 0u;
         uint32_t p = it.brace_pos + 1u;
         while (p < rb) {
             uint8_t k = __ldg(kinds + p);
-            if (k == TK_DOT || k == TK_LBRACE) { s_fallback = 1u; break; }
+            if (k == TK_DOT || k == TK_LBRACE) { fallback = true; break; }
             if (k == TK_LBRACK) s_has_desig = 1u;
-            if (s_nelems >= 2048u) { s_fallback = 1u; break; }
+            if (s_nelems >= 2048u) { fallback = true; break; }
             uint32_t es = p;
             int pd = 0, bd = 0, sd = 0;
             while (p < rb) {
                 uint8_t vk = __ldg(kinds + p);
                 if (vk == TK_LPAREN || vk == TK_LBRACE || vk == TK_LBRACK) {
                     uint32_t m = __ldg(dm + p);
-                    if (m != UINT32_MAX && m < rb) { p = m + 1u; continue; }
+                    if (m > p && m < rb) { p = m + 1u; continue; }
                     if (vk == TK_LPAREN) pd++; else if (vk == TK_LBRACE) bd++; else sd++;
                 } else if (vk == TK_RPAREN) pd--;
                 else if (vk == TK_RBRACE) bd--;
@@ -3927,20 +3469,25 @@ __global__ void k_par_local_static_init(
         }
     }
     if (tid < 128u) s_seen[tid] = 0u;
-    __syncthreads();
-
-    if (!s_fallback) {
+    // Vote at each phase boundary so that a failing lane cannot make
+    // another warp skip a barrier by changing a shared guard mid-phase.
+    if (!__syncthreads_or(fallback)) {
         // Phase 2a: Parse optional `[idx] =` designators in parallel across all 256 threads!
         for (uint32_t i = tid; i < s_nelems; i += blockDim.x) {
             uint32_t es = s_es[i], ee = s_ee[i];
             if (__ldg(kinds + es) == TK_LBRACK) {
                 uint32_t rbr = __ldg(dm + es);
                 if (rbr == UINT32_MAX || rbr >= ee || rbr <= es + 1u) {
-                    atomicOr(&s_fallback, 1u);
+                    fallback = true;
                 } else {
+                    uint64_t bits = 0;
                     int64_t iv = 0;
-                    if (!par_static_eval_int(cts, env, ts.d_src, es + 1u, rbr, iv) || iv < 0 || iv > 65536LL) {
-                        atomicOr(&s_fallback, 1u);
+                    bool ok = eval_numeric_init_bits(cts, es + 1u, rbr, env.types[TID_I64],
+                                                     bits, env.compile_flags);
+                    if (ok) iv = (int64_t)bits;
+                    else ok = par_static_eval_int(cts, env, ts.d_src, es + 1u, rbr, iv);
+                    if (!ok || iv < 0 || iv > 65536LL) {
+                        fallback = true;
                     } else {
                         s_idx[i] = (int32_t)iv;
                         uint32_t vp = rbr + 1u;
@@ -3953,12 +3500,12 @@ __global__ void k_par_local_static_init(
                 s_vs[i]  = es;
             }
         }
-        __syncthreads();
+        fallback = __syncthreads_or(fallback);
 
         // Phase 2b: Resolve final element indices & guard against duplicate designated indices!
-        if (tid == 0u && !s_fallback) {
+        if (tid == 0u && !fallback) {
             if (s_has_desig && it.arr_len > 4096u) {
-                s_fallback = 1u;
+                fallback = true;
             } else {
                 uint32_t cur_i = 0u;
                 for (uint32_t i = 0u; i < s_nelems; i++) {
@@ -3966,29 +3513,24 @@ __global__ void k_par_local_static_init(
                     else s_idx[i] = (int32_t)cur_i;
                     if (s_has_desig && cur_i < 4096u) {
                         uint32_t w = cur_i >> 5, b = 1u << (cur_i & 31u);
-                        if (s_seen[w] & b) { s_fallback = 1u; break; }
+                        if (s_seen[w] & b) { fallback = true; break; }
                         s_seen[w] |= b;
                     }
                     cur_i++;
                 }
             }
         }
-        __syncthreads();
 
         // Phase 2c: ALL 256 threads evaluate element values & write to env.data in parallel!
-        if (!s_fallback) {
+        if (!__syncthreads_or(fallback)) {
             for (uint32_t i = tid; i < s_nelems; i += blockDim.x) {
                 uint32_t val_s = s_vs[i], val_e = s_ee[i];
                 uint64_t uv = 0ULL;
-                bool ok = false;
-                if (is_fp) {
-                    double dv = 0.0;
-                    if (par_static_eval_fp(cts, val_s, val_e, dv)) {
-                        if (et.kind == TY_F32) { float fv = (float)dv; uint32_t fb; memcpy(&fb, &fv, 4); uv = fb; }
-                        else memcpy(&uv, &dv, 8);
-                        ok = true;
-                    }
-                } else {
+                // Match scalar, global and nondeferred array initialization.
+                // Resolve the expression type before casting to the element type.
+                bool ok = eval_numeric_init_bits(cts, val_s, val_e, et, uv, env.compile_flags);
+                if (!ok && !is_fp) {
+                    // Named integer constants need the TU symbol table.
                     int64_t ev = 0;
                     uint32_t es = val_s, ee = val_e;
                     for (int t_iter = 0; t_iter < 32 && es < ee; t_iter++) {
@@ -4000,7 +3542,7 @@ __global__ void k_par_local_static_init(
                             uint8_t qk = __ldg(kinds + q);
                             if (qk == TK_LPAREN || qk == TK_LBRACE || qk == TK_LBRACK) {
                                 uint32_t m = __ldg(dm + q);
-                                if (m != UINT32_MAX && m < ee) { q = m + 1u; continue; }
+                                if (m > q && m < ee) { q = m + 1u; continue; }
                                 qpos = UINT32_MAX; break;
                             }
                             if (qk == TK_QUEST) { qpos = q; break; }
@@ -4016,7 +3558,7 @@ __global__ void k_par_local_static_init(
                             uint8_t qk = __ldg(kinds + q);
                             if (qk == TK_LPAREN || qk == TK_LBRACE || qk == TK_LBRACK) {
                                 uint32_t m = __ldg(dm + q);
-                                if (m != UINT32_MAX && m < ee) { q = m + 1u; continue; }
+                                if (m > q && m < ee) { q = m + 1u; continue; }
                                 break;
                             }
                             if (qk == TK_QUEST) qd++;
@@ -4032,33 +3574,29 @@ __global__ void k_par_local_static_init(
                         if (cv != 0) { es = qpos + 1u; ee = colpos; }
                         else         { es = colpos + 1u; }
                     }
-                    if (!ok) {
-                        double dv = 0.0;
-                        if (par_static_eval_fp(cts, val_s, val_e, dv)) { ev = (int64_t)dv; ok = true; }
-                    }
                     if (ok) {
                         if (is_bool) ev = (ev != 0) ? 1 : 0;
                         uv = (uint64_t)ev;
                     }
                 }
                 if (!ok) {
-                    atomicOr(&s_fallback, 1u);
+                    fallback = true;
                 } else {
                     uint32_t idx = (uint32_t)s_idx[i];
-                    if (idx < it.arr_len && it.doff + (idx + 1u) * esz <= env.data_cap) {
-                        uint8_t* dst = env.data + it.doff + idx * esz;
+                    size_t off = size_t(it.doff) + size_t(idx) * esz;
+                    if (idx < it.arr_len && off + esz <= env.data_cap) {
+                        uint8_t* dst = env.data + off;
                         for (uint32_t b = 0; b < esz; b++) dst[b] = (uint8_t)((uv >> (b * 8u)) & 0xFFu);
                     }
                 }
             }
         }
     }
-    __syncthreads();
 
     // Phase 3: Rare exact fallback to serial emit_global_init if any element had non-trivial exprs/relocs!
-    if (s_fallback && tid == 0u) {
+    if (__syncthreads_or(fallback) && tid == 0u) {
         uint32_t sz = at.size ? at.size : 8u;
-        for (uint32_t z = 0; z < sz && it.doff + z < env.data_cap; z++) env.data[it.doff + z] = 0u;
+        for (uint32_t z = 0; z < sz && size_t(it.doff) + z < env.data_cap; z++) env.data[it.doff + z] = 0u;
         TokCursor ec{&cts, it.brace_pos, it.rb_pos + 1u, nullptr};
         emit_global_init(ec, env, it.doff, it.decl_tid, 0, it.ssec, nullptr);
     }
@@ -5543,7 +5081,7 @@ void gpu_run_backend_arch_d(
         cudaEventCreate(&se_3); cudaEventCreate(&se_4); cudaEventCreate(&se_5);
         cudaEventCreate(&se_6); cudaEventCreate(&se_c1); cudaEventCreate(&se_c2);
     }
-    int bfs_iters = 0;
+    uint32_t bfs_iters = 0;
     uint32_t bfs_alive = 0;
     uint32_t n_live_def = 0;
     uint32_t n_const_cands = 0;
@@ -5584,15 +5122,18 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemcpy(&q_tail, d_bumps + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (tr) CUDA_CHECK(cudaEventRecord(se_1));
 
-        // Monotonic flat-queue BFS (zero per-iter cudaMemset, zero-stack 128-thread/func block!)
-        // Simultaneously claims ONLY live/called DeferredFuncDecls into d_live_def_idx[]!
-        for (int iter = 0; iter < 32 && q_head < q_tail; iter++) {
+        // Each round consumes a nonempty frontier. Atomic claims allow at
+        // most raw_total queued jobs, even for cycles and shared callees.
+        for (;;) {
+            if (q_tail < q_head || q_tail > raw_total)
+                throw std::runtime_error("Arch D reachability queue exceeds job bounds");
+            if (q_head == q_tail) break;
             uint32_t front_cnt = q_tail - q_head;
             bfs_iters++;
             k_reach_expand_block<<<front_cnt, 128>>>(
                 ts, pch_ts, d_flat_raw, d_envs, d_sym_map, MAX_SYMS_TU,
                 d_bfs_queue + q_head, front_cnt, d_job_alive, d_bfs_queue, d_bumps + 6,
-                d_def_claimed, d_live_def_idx, d_bumps + 22, h_n_def_pre);
+                d_def_claimed, d_live_def_idx, d_bumps + 22, h_n_def_pre, raw_total);
             q_head = q_tail;
             CUDA_CHECK(cudaMemcpy(&q_tail, d_bumps + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         }
@@ -5742,7 +5283,7 @@ void gpu_run_backend_arch_d(
                 CUDA_CHECK(cudaMemcpy(sfn, pch_ts.d_src + (sr.name_off & 0x3FFFFFFFu), nl, cudaMemcpyDeviceToHost)); sfn[nl] = 0;
             }
         }
-        fprintf(stderr, "[TRACE] Sort done (%.2fms [comp+seed=%.2f bfs=%.2f(it=%d,vis=%u) lazy3Bf=%.2f(n=%u/%u) cls=%.2f(f=%.2f ev=%.2f i4=%.2f c0=%u fnd=%u slow=%uKclk@tu=%u:%s(t=%u)) prune=%.2f compLive=%.2f rsort=%.2f] raw=%u live=%u)\n",
+        fprintf(stderr, "[TRACE] Sort done (%.2fms [comp+seed=%.2f bfs=%.2f(it=%u,vis=%u) lazy3Bf=%.2f(n=%u/%u) cls=%.2f(f=%.2f ev=%.2f i4=%.2f c0=%u fnd=%u slow=%uKclk@tu=%u:%s(t=%u)) prune=%.2f compLive=%.2f rsort=%.2f] raw=%u live=%u)\n",
                 fms, m1, m2, bfs_iters, bfs_alive, m2f, n_live_def, h_n_def_pre, m3, mc1, mc2, mc3, n_const_cands, n_const_found, st[0], st[1], sfn, st[3], m4, m5, m6, raw_total, total_funcs);
         fflush(stderr);
         cudaEventDestroy(se_0); cudaEventDestroy(se_1); cudaEventDestroy(se_2); cudaEventDestroy(se_2f);
@@ -6193,12 +5734,20 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D2: 32-Lane Warp-Cooperative Peephole + SMEM RegAlloc!
     // ========================================================
+    uint32_t ir_used = 0;
+    CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (ir_used > IR_ARENA_CAP)
+        throw gpu::MemoryError("Arch D IR arena exhausted: " + std::to_string(ir_used) +
+                               " operations requested, capacity " + std::to_string(IR_ARENA_CAP));
+    // D2 uses the position map for branch marks. D3 overwrites it with byte offsets.
+    uint32_t* d_ir_to_byte = P.ir_to_byte.ensure<uint32_t>((size_t)ir_used + 16);
+    IrBatch ir_batch{d_jobs, d_vals_out, total_funcs, d_envs, num_tus,
+                     d_ir_arena, d_meta, IR_ARENA_CAP, d_ir_to_byte, ir_used};
     OptTraceRec* d_otr = tr ? P.opt_trace.ensure<OptTraceRec>(1) : nullptr;
     if (tr) CUDA_CHECK(cudaMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (total_funcs > 0) {
-        k_arch_d_opt_regalloc<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, d_otr);
+        k_arch_d_opt_regalloc<<<warp_blocks, 128>>>(ir_batch, d_bumps + 4, d_otr);
     }
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));
@@ -6214,24 +5763,16 @@ void gpu_run_backend_arch_d(
     }
 
     // ========================================================
-    // Kernel D3: Zero-Divergence 32-Warps/SM (1,280 Workers) x86-64 Lowering!
+    // Kernel D3: 32-lane x86-64 lowering
     // ========================================================
-    uint32_t ir_used = 0;
-    CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    if (ir_used > IR_ARENA_CAP) {
-        fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, IR_ARENA_CAP);
-        ir_used = IR_ARENA_CAP;
-    }
-    uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
+    IrOutput ir_output{d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
+                       d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP};
 
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (total_funcs > 0) {
-        k_arch_d_lower_x86<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
-            d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
-            d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
+        k_arch_d_lower_x86<<<warp_blocks, 128>>>(ir_batch, ir_output, d_bumps + 5);
         if (enable_icf) {
             const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
             uint32_t icf_blocks = (total_funcs + 255u) / 256u;
@@ -6240,16 +5781,28 @@ void gpu_run_backend_arch_d(
                 d_icf_canon, d_icf_ok, d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP, total_funcs);
             k_icf_clear_dead_canons<<<icf_blocks, 256>>>(d_jobs, d_meta, total_funcs);
         }
+        // D2's job cursor is idle now. Capture the first failing live job before
+        // ELF reuses FuncJob::error_code for relocation offsets.
+        CUDA_CHECK(cudaMemsetAsync(d_bumps + 4, 0, sizeof(uint32_t)));
+        k_arch_d_ir_errors<<<(total_funcs + 255u) / 256u, 256>>>(d_jobs, total_funcs, d_bumps + 4);
     }
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));
     CUDA_CHECK(cudaEventElapsedTime(&fms, P.ev0, P.ev1));
     prof.gpu_x86_lower_ms = fms;
     {
-        uint32_t h_cr[2] = {0, 0};
-        CUDA_CHECK(cudaMemcpy(h_cr, d_bumps + 2, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
-        if (h_cr[0] > CODE_ARENA_CAP)  fprintf(stderr, "gpucc WARNING: CODE_ARENA_CAP overflow (%u > %u)!\n", h_cr[0], CODE_ARENA_CAP);
-        if (h_cr[1] > RELOC_ARENA_CAP) fprintf(stderr, "gpucc WARNING: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_cr[1], RELOC_ARENA_CAP);
+        uint32_t h_cr[3] = {};
+        CUDA_CHECK(cudaMemcpy(h_cr, d_bumps + 2, sizeof(h_cr), cudaMemcpyDeviceToHost));
+        if (h_cr[2]) {
+            uint32_t jid = total_funcs - h_cr[2];
+            FuncJob job{};
+            CUDA_CHECK(cudaMemcpy(&job, d_jobs + jid, sizeof(job), cudaMemcpyDeviceToHost));
+            throw std::runtime_error("Arch D IR failed for TU " + std::to_string(job.tu_id) +
+                ", function " + std::to_string(jid) + ", symbol " + std::to_string(job.sym_id) +
+                ", error " + std::to_string(job.error_code));
+        }
+        if (h_cr[0] > CODE_ARENA_CAP || h_cr[1] > RELOC_ARENA_CAP)
+            throw gpu::MemoryError("Arch D code or relocation arena exhausted");
     }
 
     // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!
@@ -6487,273 +6040,7 @@ void gpu_run_backend_arch_d(
         code_sum += h_elf_out[i].text_size;
     }
 
-    // If any TU needs Mini-GAS or Full-TU GAS, attach a wave-overlapped async finalizer!
-    // Uses Hybrid In-Process x86-64 Mini-GAS Assembler (zero /usr/bin/as for ~65% of TUs / ~80% of funcs!)
-    // + True LPT Scheduling (heaviest remaining /usr/bin/as jobs start at t=0!) + fast openat/archive I/O!
-    if (!mini_pack.tus.empty() || !full_asm_inputs.empty()) {
-        struct WaveFinalizeState {
-            uint32_t num_tus;
-            const uint8_t* pinned_ptr = nullptr;
-            std::vector<uint8_t> owned_elf_buf;
-            std::vector<uint32_t> tu_off;
-            std::vector<uint32_t> tu_size;
-            std::vector<uint8_t> tu_mode; // 0=pure GPU, 1=mini-GAS+merge, 2=full GAS
-            host_asm::MiniGasWavePack mini_pack;
-            std::vector<host_asm::TuAsmInput> full_inputs;
-            std::shared_ptr<std::vector<char>> lazy_pch_src;
-        };
-        auto st = std::make_shared<WaveFinalizeState>();
-        st->num_tus = num_tus;
-        if (used_pinned) st->pinned_ptr = out.pinned_buf;
-        else st->owned_elf_buf = std::move(out.elf_buf);
-        st->tu_off  = out.tu_off;
-        st->tu_size = out.tu_size;
-        st->tu_mode.assign(num_tus, 0);
-        for (const auto& sl : mini_pack.tus) st->tu_mode[sl.tu_id] = 1;
-        for (const auto& fi : full_asm_inputs) st->tu_mode[fi.tu_id] = 2;
-        st->mini_pack    = std::move(mini_pack);
-        st->full_inputs  = std::move(full_asm_inputs);
-        st->lazy_pch_src = std::move(lazy_pch_src);
-
-        out.async_finalize_and_write = [st](const OutputSink& sink, bool append_archive) -> bool {
-            const uint8_t* base_elf = st->pinned_ptr ? st->pinned_ptr : st->owned_elf_buf.data();
-            const bool to_archive = !sink.archive_path.empty();
-            const bool allow_inproc = (getenv("GPUCC_NO_INPROC_ASM") == nullptr);
-
-            std::vector<std::vector<uint8_t>> arch_owned;
-            std::vector<const uint8_t*> arch_ptrs;
-            std::vector<size_t> arch_sizes;
-            if (to_archive) {
-                arch_owned.resize(st->num_tus);
-                arch_ptrs.resize(st->num_tus, nullptr);
-                arch_sizes.resize(st->num_tus, 0);
-            }
-
-            auto emit_tu_bytes = [&](uint32_t t, const uint8_t* data, size_t sz, std::vector<uint8_t>* owned_move = nullptr) -> bool {
-                if (to_archive) {
-                    if (owned_move) {
-                        arch_owned[t] = std::move(*owned_move);
-                        arch_ptrs[t] = arch_owned[t].data();
-                        arch_sizes[t] = arch_owned[t].size();
-                    } else {
-                        arch_ptrs[t] = data;
-                        arch_sizes[t] = sz;
-                    }
-                    return true;
-                }
-                int fd = (sink.dir_fd >= 0 && t < sink.rel_names.size())
-                             ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
-                             : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                if (fd < 0) return false;
-                size_t done = 0;
-                while (done < sz) {
-                    ssize_t w = ::write(fd, data + done, sz - done);
-                    if (w <= 0) { ::close(fd); return false; }
-                    done += (size_t)w;
-                }
-                ::close(fd);
-                return true;
-            };
-
-            // Fast LPT sort of Mini-GAS TUs (top_asm TUs FIRST, then heaviest func_cnt FIRST — ZERO pre-pass double-parsing!)
-            const bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
-            auto tg_t0 = std::chrono::high_resolution_clock::now();
-            size_t n_mini = st->mini_pack.tus.size();
-            size_t n_full = st->full_inputs.size();
-            std::vector<size_t> mini_order(n_mini);
-            for (size_t i = 0; i < n_mini; i++) mini_order[i] = i;
-            std::sort(mini_order.begin(), mini_order.end(), [&](size_t a, size_t b) {
-                const auto& sa = st->mini_pack.tus[a];
-                const auto& sb = st->mini_pack.tus[b];
-                uint64_t wa = (sa.top_asm_len > 0 ? 1000000ULL + (uint64_t)sa.top_asm_len : 0ULL) + (uint64_t)sa.func_cnt * 16ULL;
-                uint64_t wb = (sb.top_asm_len > 0 ? 1000000ULL + (uint64_t)sb.top_asm_len : 0ULL) + (uint64_t)sb.func_cnt * 16ULL;
-                return wa > wb;
-            });
-
-            std::vector<uint32_t> pure_tus;
-            pure_tus.reserve(st->num_tus);
-            for (uint32_t t = 0; t < st->num_tus; t++) {
-                if (st->tu_mode[t] == 0) pure_tus.push_back(t);
-            }
-            size_t n_pure = pure_tus.size();
-            size_t total_jobs = n_full + n_mini + n_pure;
-            auto tg_t1 = std::chrono::high_resolution_clock::now();
-
-            std::atomic<bool> ok{true};
-            std::atomic<size_t> stat_zero_as{0}, stat_hybrid{0}, stat_tot_fns{0}, stat_as_fns{0};
-            std::atomic<uint64_t> max_as_us{0}, max_inp_us{0};
-            if (total_jobs > 0) {
-                std::atomic<size_t> next_idx{0};
-                unsigned nthr = std::thread::hardware_concurrency();
-                if (nthr < 4) nthr = 4;
-                unsigned max_thr = to_archive ? 28u : 20u;
-                if (nthr > max_thr) nthr = max_thr;
-                if (nthr > total_jobs) nthr = (unsigned)total_jobs;
-                std::vector<std::thread> workers;
-                workers.reserve(nthr);
-                const char* sp = st->mini_pack.strs.data();
-                const size_t ssz = st->mini_pack.strs.size();
-                for (unsigned th = 0; th < nthr; th++) {
-                    workers.emplace_back([&]() {
-                        std::vector<uint8_t> inproc_obj, gas_obj, tmp_obj, merged_obj;
-                        std::vector<uint32_t> all_fns, inproc_fns, gas_fns, inproc_aliases, gas_aliases;
-                        while (true) {
-                            size_t idx = next_idx.fetch_add(1);
-                            if (idx >= total_jobs) break;
-                            if (idx < n_full) {
-                                const auto& fi = st->full_inputs[idx];
-                                const char* fake_src_base = fi.src_slice.data() - fi.pp_off;
-                                std::string gas = host_asm::serialize_tu_to_gas(fi, fake_src_base);
-                                gas_obj.clear();
-                                if (!host_asm::assemble_gas_to_obj(gas, fi.tu_id, gas_obj)) { ok = false; continue; }
-                                if (!emit_tu_bytes(fi.tu_id, gas_obj.data(), gas_obj.size(), &gas_obj)) ok = false;
-                            } else if (idx < n_full + n_mini) {
-                                auto tj0 = do_trace ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
-                                const auto& sl = st->mini_pack.tus[mini_order[idx - n_full]];
-                                if (do_trace) stat_tot_fns.fetch_add(sl.func_cnt, std::memory_order_relaxed);
-
-                                bool need_inproc = false;
-                                bool need_gas = (sl.top_asm_len > 0);
-                                inproc_fns.clear();
-                                gas_fns.clear();
-                                inproc_aliases.clear();
-                                gas_aliases.clear();
-
-                                // Fast 1-pass optimistic in-process assembly (succeeds on 99.1% of TUs with ZERO double-parsing!)
-                                if (allow_inproc && sl.func_cnt > 0) {
-                                    all_fns.resize(sl.func_cnt);
-                                    for (uint32_t fi = 0; fi < sl.func_cnt; fi++) all_fns[fi] = fi;
-                                    for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) inproc_aliases.push_back(ai);
-                                    inproc_obj.clear();
-                                    if (host_asm::assemble_mini_funcs_inproc(
-                                            st->mini_pack, sl, all_fns, inproc_aliases, inproc_obj)) {
-                                        need_inproc = true;
-                                        if (do_trace) {
-                                            if (!need_gas) stat_zero_as.fetch_add(1, std::memory_order_relaxed);
-                                            else stat_hybrid.fetch_add(1, std::memory_order_relaxed);
-                                        }
-                                    } else {
-                                        // Rare fallback (<1% of TUs): split into inproc_fns vs gas_fns!
-                                        inproc_aliases.clear();
-                                        for (uint32_t fi = 0; fi < sl.func_cnt; fi++) {
-                                            const auto& fd = st->mini_pack.funcs[sl.func_off + fi];
-                                            if (host_asm::can_assemble_mini_func_inproc(st->mini_pack, fd))
-                                                inproc_fns.push_back(fi);
-                                            else
-                                                gas_fns.push_back(fi);
-                                        }
-                                        need_inproc = !inproc_fns.empty();
-                                        need_gas = (!gas_fns.empty() || sl.top_asm_len > 0);
-                                        if (do_trace) {
-                                            stat_as_fns.fetch_add(gas_fns.size(), std::memory_order_relaxed);
-                                            if (need_inproc && need_gas) stat_hybrid.fetch_add(1, std::memory_order_relaxed);
-                                        }
-                                        if (sl.alias_cnt > 0) {
-                                            if (!need_inproc) {
-                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
-                                            } else {
-                                                std::unordered_set<std::string_view> inp_names;
-                                                for (uint32_t fi : inproc_fns) {
-                                                    const auto& fd = st->mini_pack.funcs[sl.func_off + fi];
-                                                    if ((size_t)fd.name_off + fd.name_len <= ssz)
-                                                        inp_names.emplace(sp + fd.name_off, fd.name_len);
-                                                }
-                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) {
-                                                    const auto& ad = st->mini_pack.aliases[sl.alias_off + ai];
-                                                    std::string_view tgt = ((size_t)ad.tgt_off + ad.tgt_len <= ssz)
-                                                                               ? std::string_view(sp + ad.tgt_off, ad.tgt_len)
-                                                                               : std::string_view();
-                                                    if (inp_names.count(tgt)) inproc_aliases.push_back(ai);
-                                                    else gas_aliases.push_back(ai);
-                                                }
-                                            }
-                                        }
-                                        if (need_inproc) {
-                                            inproc_obj.clear();
-                                            if (!host_asm::assemble_mini_funcs_inproc(
-                                                    st->mini_pack, sl, inproc_fns, inproc_aliases, inproc_obj)) {
-                                                need_inproc = false;
-                                                need_gas = true;
-                                                gas_fns.clear();
-                                                for (uint32_t fi = 0; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
-                                                gas_aliases.clear();
-                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for (uint32_t fi = 0; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
-                                    for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
-                                    need_gas = (!gas_fns.empty() || sl.top_asm_len > 0);
-                                    if (do_trace) stat_as_fns.fetch_add(gas_fns.size(), std::memory_order_relaxed);
-                                }
-
-                                if (need_gas) {
-                                    std::string gas = host_asm::serialize_mini_subset_to_gas(
-                                        st->mini_pack, sl, gas_fns, gas_aliases, sl.top_asm_len > 0);
-                                    gas_obj.clear();
-                                    if (!host_asm::assemble_gas_to_obj(gas, sl.tu_id, gas_obj)) { ok = false; continue; }
-                                }
-
-                                merged_obj.clear();
-                                const uint8_t* cur_a = base_elf + st->tu_off[sl.tu_id];
-                                size_t cur_a_sz = st->tu_size[sl.tu_id];
-                                if (need_inproc && need_gas) {
-                                    tmp_obj.clear();
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), tmp_obj) ||
-                                        !host_elf::merge_elf64_objs(tmp_obj.data(), tmp_obj.size(), gas_obj.data(), gas_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "gpucc: ELF64 hybrid merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
-                                    }
-                                } else if (need_inproc) {
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "gpucc: ELF64 inproc merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
-                                    }
-                                } else {
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, gas_obj.data(), gas_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "gpucc: ELF64 gas merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
-                                    }
-                                }
-                                gas_obj.clear();
-                                if (!emit_tu_bytes(sl.tu_id, merged_obj.data(), merged_obj.size(), &merged_obj)) ok = false;
-                                if (do_trace) {
-                                    uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
-                                                      std::chrono::high_resolution_clock::now() - tj0).count();
-                                    auto& tgt = need_gas ? max_as_us : max_inp_us;
-                                    uint64_t prev = tgt.load(std::memory_order_relaxed);
-                                    while (us > prev && !tgt.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {}
-                                }
-                            } else {
-                                uint32_t t = pure_tus[idx - n_full - n_mini];
-                                if (!emit_tu_bytes(t, base_elf + st->tu_off[t], st->tu_size[t])) ok = false;
-                            }
-                        }
-                    });
-                }
-                for (auto& w : workers) w.join();
-            }
-            if (!ok.load()) return false;
-            auto tg_t2 = std::chrono::high_resolution_clock::now();
-            bool ret = true;
-            if (to_archive) {
-                ret = write_gnu_ar_archive(sink.archive_path, sink.rel_names, arch_ptrs, arch_sizes, append_archive);
-            }
-            if (do_trace) {
-                auto tg_t3 = std::chrono::high_resolution_clock::now();
-                double cls_ms = std::chrono::duration<double, std::milli>(tg_t1 - tg_t0).count();
-                double wrk_ms = std::chrono::duration<double, std::milli>(tg_t2 - tg_t1).count();
-                double ar_ms  = std::chrono::duration<double, std::milli>(tg_t3 - tg_t2).count();
-                fprintf(stderr, "[TRACE-GAS] wave tus=%u pure=%zu mini=%zu(zero_as=%zu, hybrid=%zu, as_funcs=%zu/%zu) full=%zu\n",
-                        st->num_tus, n_pure, n_mini, stat_zero_as.load(), stat_hybrid.load(),
-                        stat_as_fns.load(), stat_tot_fns.load(), n_full);
-                fprintf(stderr, "[TRACE-GAS-TIME] cls=%.2fms workers=%.2fms(max_as=%.2fms, max_inp=%.2fms) ar=%.2fms\n",
-                        cls_ms, wrk_ms, max_as_us.load() / 1000.0, max_inp_us.load() / 1000.0, ar_ms);
-                fflush(stderr);
-            }
-            return ret;
-        };
-    }
+    host_asm::attach_finalizer(out, num_tus, used_pinned, std::move(mini_pack),
+                               std::move(full_asm_inputs), std::move(lazy_pch_src));
     prof.total_code_bytes = code_sum;
 }

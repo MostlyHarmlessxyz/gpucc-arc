@@ -28,4 +28,8 @@ struct Batch {
     uint32_t select(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, const GpuPchContext* pch = nullptr);
 };
 
+void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, TuDesc* tus,
+          uint32_t n, uint32_t functions, const uint8_t* code, const RelocRec* relocs,
+          CompiledObjResult& out, CompileProfile& prof);
+
 } // namespace gpu::d

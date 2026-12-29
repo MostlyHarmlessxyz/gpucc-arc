@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "compiler_api.hpp"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_ir.cuh"
@@ -16,6 +16,8 @@
 #include <sys/wait.h>
 #include <thread>
 #include <atomic>
+#include <chrono>
+#include <unordered_set>
 
 extern char** environ;
 
@@ -503,7 +505,7 @@ static inline void append_sym_name_of(std::string& dst, const TuAsmInput& ti, co
             uint32_t o = off & 0x3FFFFFFFu;
             if (ti.pch_src && o + len <= ti.pch_src->size()) { dst.append(ti.pch_src->data() + o, len); return; }
         }
-        dst.append(h_src + off, len);
+        dst.append(h_src + (off - ti.pp_off), len);
     };
     if (s.asm_name_len > 0) { app_off(s.asm_name_off, s.asm_name_len); return; }
     app_off(s.name_off, s.name_len);
@@ -649,7 +651,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
             if (ti.pch_src && so + len <= ti.pch_src->size()) return std::string(ti.pch_src->data() + so, len);
             return "";
         }
-        return std::string(h_src + off, len);
+        return std::string(h_src + (off - ti.pp_off), len);
     };
     for (uint32_t c = 0; c < ti.custom_secs.size(); c++) {
         const CustomSecRec& cs = ti.custom_secs[c];
@@ -1203,6 +1205,275 @@ static inline std::string serialize_mini_subset_to_gas(
     }
     out.append("\t.section .note.GNU-stack,\"\",@progbits\n");
     return out;
+}
+
+inline void attach_finalizer(CompiledObjResult& out, uint32_t num_tus, bool used_pinned,
+                             MiniGasWavePack&& mini_pack, std::vector<TuAsmInput>&& full_asm_inputs,
+                             std::shared_ptr<std::vector<char>>&& lazy_pch_src) {
+    if (!mini_pack.tus.empty() || !full_asm_inputs.empty()) {
+        struct WaveFinalizeState {
+            uint32_t num_tus;
+            const uint8_t* pinned_ptr = nullptr;
+            std::vector<uint8_t> owned_elf_buf;
+            std::vector<uint32_t> tu_off;
+            std::vector<uint32_t> tu_size;
+            std::vector<uint8_t> tu_mode; // 0=pure GPU, 1=mini-GAS+merge, 2=full GAS
+            host_asm::MiniGasWavePack mini_pack;
+            std::vector<host_asm::TuAsmInput> full_inputs;
+            std::shared_ptr<std::vector<char>> lazy_pch_src;
+        };
+        auto st = std::make_shared<WaveFinalizeState>();
+        st->num_tus = num_tus;
+        if (used_pinned) st->pinned_ptr = out.pinned_buf;
+        else st->owned_elf_buf = std::move(out.elf_buf);
+        st->tu_off  = out.tu_off;
+        st->tu_size = out.tu_size;
+        st->tu_mode.assign(num_tus, 0);
+        for (const auto& sl : mini_pack.tus) st->tu_mode[sl.tu_id] = 1;
+        for (const auto& fi : full_asm_inputs) st->tu_mode[fi.tu_id] = 2;
+        st->mini_pack    = std::move(mini_pack);
+        st->full_inputs  = std::move(full_asm_inputs);
+        st->lazy_pch_src = std::move(lazy_pch_src);
+
+        out.async_finalize_and_write = [st](const OutputSink& sink, bool append_archive) -> bool {
+            const uint8_t* base_elf = st->pinned_ptr ? st->pinned_ptr : st->owned_elf_buf.data();
+            const bool to_archive = !sink.archive_path.empty();
+            const bool allow_inproc = (getenv("GPUCC_NO_INPROC_ASM") == nullptr);
+
+            std::vector<std::vector<uint8_t>> arch_owned;
+            std::vector<const uint8_t*> arch_ptrs;
+            std::vector<size_t> arch_sizes;
+            if (to_archive) {
+                arch_owned.resize(st->num_tus);
+                arch_ptrs.resize(st->num_tus, nullptr);
+                arch_sizes.resize(st->num_tus, 0);
+            }
+
+            auto emit_tu_bytes = [&](uint32_t t, const uint8_t* data, size_t sz, std::vector<uint8_t>* owned_move = nullptr) -> bool {
+                if (to_archive) {
+                    if (owned_move) {
+                        arch_owned[t] = std::move(*owned_move);
+                        arch_ptrs[t] = arch_owned[t].data();
+                        arch_sizes[t] = arch_owned[t].size();
+                    } else {
+                        arch_ptrs[t] = data;
+                        arch_sizes[t] = sz;
+                    }
+                    return true;
+                }
+                int fd = (sink.dir_fd >= 0 && t < sink.rel_names.size())
+                             ? ::openat(sink.dir_fd, sink.rel_names[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
+                             : ::open(sink.paths[t].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (fd < 0) return false;
+                size_t done = 0;
+                while (done < sz) {
+                    ssize_t w = ::write(fd, data + done, sz - done);
+                    if (w <= 0) { ::close(fd); return false; }
+                    done += (size_t)w;
+                }
+                ::close(fd);
+                return true;
+            };
+
+            // Fast LPT sort of Mini-GAS TUs (top_asm TUs FIRST, then heaviest func_cnt FIRST — ZERO pre-pass double-parsing!)
+            const bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
+            auto tg_t0 = std::chrono::high_resolution_clock::now();
+            size_t n_mini = st->mini_pack.tus.size();
+            size_t n_full = st->full_inputs.size();
+            std::vector<size_t> mini_order(n_mini);
+            for (size_t i = 0; i < n_mini; i++) mini_order[i] = i;
+            std::sort(mini_order.begin(), mini_order.end(), [&](size_t a, size_t b) {
+                const auto& sa = st->mini_pack.tus[a];
+                const auto& sb = st->mini_pack.tus[b];
+                uint64_t wa = (sa.top_asm_len > 0 ? 1000000ULL + (uint64_t)sa.top_asm_len : 0ULL) + (uint64_t)sa.func_cnt * 16ULL;
+                uint64_t wb = (sb.top_asm_len > 0 ? 1000000ULL + (uint64_t)sb.top_asm_len : 0ULL) + (uint64_t)sb.func_cnt * 16ULL;
+                return wa > wb;
+            });
+
+            std::vector<uint32_t> pure_tus;
+            pure_tus.reserve(st->num_tus);
+            for (uint32_t t = 0; t < st->num_tus; t++) {
+                if (st->tu_mode[t] == 0) pure_tus.push_back(t);
+            }
+            size_t n_pure = pure_tus.size();
+            size_t total_jobs = n_full + n_mini + n_pure;
+            auto tg_t1 = std::chrono::high_resolution_clock::now();
+
+            std::atomic<bool> ok{true};
+            std::atomic<size_t> stat_zero_as{0}, stat_hybrid{0}, stat_tot_fns{0}, stat_as_fns{0};
+            std::atomic<uint64_t> max_as_us{0}, max_inp_us{0};
+            if (total_jobs > 0) {
+                std::atomic<size_t> next_idx{0};
+                unsigned nthr = std::thread::hardware_concurrency();
+                if (nthr < 4) nthr = 4;
+                unsigned max_thr = to_archive ? 28u : 20u;
+                if (nthr > max_thr) nthr = max_thr;
+                if (nthr > total_jobs) nthr = (unsigned)total_jobs;
+                std::vector<std::thread> workers;
+                workers.reserve(nthr);
+                const char* sp = st->mini_pack.strs.data();
+                const size_t ssz = st->mini_pack.strs.size();
+                for (unsigned th = 0; th < nthr; th++) {
+                    workers.emplace_back([&]() {
+                        std::vector<uint8_t> inproc_obj, gas_obj, tmp_obj, merged_obj;
+                        std::vector<uint32_t> all_fns, inproc_fns, gas_fns, inproc_aliases, gas_aliases;
+                        while (true) {
+                            size_t idx = next_idx.fetch_add(1);
+                            if (idx >= total_jobs) break;
+                            if (idx < n_full) {
+                                const auto& fi = st->full_inputs[idx];
+                                std::string gas = host_asm::serialize_tu_to_gas(fi, fi.src_slice.data());
+                                gas_obj.clear();
+                                if (!host_asm::assemble_gas_to_obj(gas, fi.tu_id, gas_obj)) { ok = false; continue; }
+                                if (!emit_tu_bytes(fi.tu_id, gas_obj.data(), gas_obj.size(), &gas_obj)) ok = false;
+                            } else if (idx < n_full + n_mini) {
+                                auto tj0 = do_trace ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+                                const auto& sl = st->mini_pack.tus[mini_order[idx - n_full]];
+                                if (do_trace) stat_tot_fns.fetch_add(sl.func_cnt, std::memory_order_relaxed);
+
+                                bool need_inproc = false;
+                                bool need_gas = (sl.top_asm_len > 0);
+                                inproc_fns.clear();
+                                gas_fns.clear();
+                                inproc_aliases.clear();
+                                gas_aliases.clear();
+
+                                // Fast 1-pass optimistic in-process assembly (succeeds on 99.1% of TUs with ZERO double-parsing!)
+                                if (allow_inproc && sl.func_cnt > 0) {
+                                    all_fns.resize(sl.func_cnt);
+                                    for (uint32_t fi = 0; fi < sl.func_cnt; fi++) all_fns[fi] = fi;
+                                    for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) inproc_aliases.push_back(ai);
+                                    inproc_obj.clear();
+                                    if (host_asm::assemble_mini_funcs_inproc(
+                                            st->mini_pack, sl, all_fns, inproc_aliases, inproc_obj)) {
+                                        need_inproc = true;
+                                        if (do_trace) {
+                                            if (!need_gas) stat_zero_as.fetch_add(1, std::memory_order_relaxed);
+                                            else stat_hybrid.fetch_add(1, std::memory_order_relaxed);
+                                        }
+                                    } else {
+                                        // Rare fallback (<1% of TUs): split into inproc_fns vs gas_fns!
+                                        inproc_aliases.clear();
+                                        for (uint32_t fi = 0; fi < sl.func_cnt; fi++) {
+                                            const auto& fd = st->mini_pack.funcs[sl.func_off + fi];
+                                            if (host_asm::can_assemble_mini_func_inproc(st->mini_pack, fd))
+                                                inproc_fns.push_back(fi);
+                                            else
+                                                gas_fns.push_back(fi);
+                                        }
+                                        need_inproc = !inproc_fns.empty();
+                                        need_gas = (!gas_fns.empty() || sl.top_asm_len > 0);
+                                        if (do_trace) {
+                                            stat_as_fns.fetch_add(gas_fns.size(), std::memory_order_relaxed);
+                                            if (need_inproc && need_gas) stat_hybrid.fetch_add(1, std::memory_order_relaxed);
+                                        }
+                                        if (sl.alias_cnt > 0) {
+                                            if (!need_inproc) {
+                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
+                                            } else {
+                                                std::unordered_set<std::string_view> inp_names;
+                                                for (uint32_t fi : inproc_fns) {
+                                                    const auto& fd = st->mini_pack.funcs[sl.func_off + fi];
+                                                    if ((size_t)fd.name_off + fd.name_len <= ssz)
+                                                        inp_names.emplace(sp + fd.name_off, fd.name_len);
+                                                }
+                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) {
+                                                    const auto& ad = st->mini_pack.aliases[sl.alias_off + ai];
+                                                    std::string_view tgt = ((size_t)ad.tgt_off + ad.tgt_len <= ssz)
+                                                                               ? std::string_view(sp + ad.tgt_off, ad.tgt_len)
+                                                                               : std::string_view();
+                                                    if (inp_names.count(tgt)) inproc_aliases.push_back(ai);
+                                                    else gas_aliases.push_back(ai);
+                                                }
+                                            }
+                                        }
+                                        if (need_inproc) {
+                                            inproc_obj.clear();
+                                            if (!host_asm::assemble_mini_funcs_inproc(
+                                                    st->mini_pack, sl, inproc_fns, inproc_aliases, inproc_obj)) {
+                                                need_inproc = false;
+                                                need_gas = true;
+                                                gas_fns.clear();
+                                                for (uint32_t fi = 0; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
+                                                gas_aliases.clear();
+                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (uint32_t fi = 0; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
+                                    for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
+                                    need_gas = (!gas_fns.empty() || sl.top_asm_len > 0);
+                                    if (do_trace) stat_as_fns.fetch_add(gas_fns.size(), std::memory_order_relaxed);
+                                }
+
+                                if (need_gas) {
+                                    std::string gas = host_asm::serialize_mini_subset_to_gas(
+                                        st->mini_pack, sl, gas_fns, gas_aliases, sl.top_asm_len > 0);
+                                    gas_obj.clear();
+                                    if (!host_asm::assemble_gas_to_obj(gas, sl.tu_id, gas_obj)) { ok = false; continue; }
+                                }
+
+                                merged_obj.clear();
+                                const uint8_t* cur_a = base_elf + st->tu_off[sl.tu_id];
+                                size_t cur_a_sz = st->tu_size[sl.tu_id];
+                                if (need_inproc && need_gas) {
+                                    tmp_obj.clear();
+                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), tmp_obj) ||
+                                        !host_elf::merge_elf64_objs(tmp_obj.data(), tmp_obj.size(), gas_obj.data(), gas_obj.size(), merged_obj)) {
+                                        fprintf(stderr, "gpucc: ELF64 hybrid merge failed on tu=%u\n", sl.tu_id);
+                                        ok = false; continue;
+                                    }
+                                } else if (need_inproc) {
+                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), merged_obj)) {
+                                        fprintf(stderr, "gpucc: ELF64 inproc merge failed on tu=%u\n", sl.tu_id);
+                                        ok = false; continue;
+                                    }
+                                } else {
+                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, gas_obj.data(), gas_obj.size(), merged_obj)) {
+                                        fprintf(stderr, "gpucc: ELF64 gas merge failed on tu=%u\n", sl.tu_id);
+                                        ok = false; continue;
+                                    }
+                                }
+                                gas_obj.clear();
+                                if (!emit_tu_bytes(sl.tu_id, merged_obj.data(), merged_obj.size(), &merged_obj)) ok = false;
+                                if (do_trace) {
+                                    uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                                                      std::chrono::high_resolution_clock::now() - tj0).count();
+                                    auto& tgt = need_gas ? max_as_us : max_inp_us;
+                                    uint64_t prev = tgt.load(std::memory_order_relaxed);
+                                    while (us > prev && !tgt.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {}
+                                }
+                            } else {
+                                uint32_t t = pure_tus[idx - n_full - n_mini];
+                                if (!emit_tu_bytes(t, base_elf + st->tu_off[t], st->tu_size[t])) ok = false;
+                            }
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+            }
+            if (!ok.load()) return false;
+            auto tg_t2 = std::chrono::high_resolution_clock::now();
+            bool ret = true;
+            if (to_archive) {
+                ret = write_gnu_ar_archive(sink.archive_path, sink.rel_names, arch_ptrs, arch_sizes, append_archive);
+            }
+            if (do_trace) {
+                auto tg_t3 = std::chrono::high_resolution_clock::now();
+                double cls_ms = std::chrono::duration<double, std::milli>(tg_t1 - tg_t0).count();
+                double wrk_ms = std::chrono::duration<double, std::milli>(tg_t2 - tg_t1).count();
+                double ar_ms  = std::chrono::duration<double, std::milli>(tg_t3 - tg_t2).count();
+                fprintf(stderr, "[TRACE-GAS] wave tus=%u pure=%zu mini=%zu(zero_as=%zu, hybrid=%zu, as_funcs=%zu/%zu) full=%zu\n",
+                        st->num_tus, n_pure, n_mini, stat_zero_as.load(), stat_hybrid.load(),
+                        stat_as_fns.load(), stat_tot_fns.load(), n_full);
+                fprintf(stderr, "[TRACE-GAS-TIME] cls=%.2fms workers=%.2fms(max_as=%.2fms, max_inp=%.2fms) ar=%.2fms\n",
+                        cls_ms, wrk_ms, max_as_us.load() / 1000.0, max_inp_us.load() / 1000.0, ar_ms);
+                fflush(stderr);
+            }
+            return ret;
+        };
+    }
 }
 
 } // namespace host_asm
