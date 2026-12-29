@@ -104,7 +104,9 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
                        e.num_params > e.max_params || e.num_syms > e.max_syms ||
                        e.data_size > e.data_cap || e.rodata_size > e.rodata_cap ||
                        e.num_data_relocs > e.max_data_relocs || e.synth_used > e.synth_cap ||
-                       e.asm_text_used > e.asm_text_cap || count > stride) {
+                       e.asm_text_used > e.asm_text_cap || e.bss_size > INT32_MAX ||
+                       e.num_custom_secs > e.max_custom_secs || e.num_cdata_items > e.max_cdata_items ||
+                       count > stride) {
                 td.error_code = -32;
             }
             td.func_count = cnt[t] = count;

@@ -297,7 +297,7 @@ static GPUCC_NOINLINE void     ensure_type_complete(TuEnv& env, const TokenStrea
 static GPUCC_NOINLINE void emit_global_init(
     TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
     uint8_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
-GPUCC_INLINE uint32_t count_init_array_len(TokCursor cur, TuEnv& env);
+GPUCC_INLINE uint32_t count_init_array_len(const TokCursor& start, TuEnv& env);
 
 GPUCC_INLINE void tu_upsert_cdata_item(
     TuEnv& env, uint32_t sid, uint32_t doff, uint32_t sz, uint32_t al, uint8_t vsec, bool is_new = false)
@@ -3632,6 +3632,10 @@ GPUCC_INLINE uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uint32_t
         cur.pos++;
     }
     uint32_t off = tu_alloc_rodata(env, total + 1, 1);
+    if (off == UINT32_MAX) {
+        out_str_len = 0;
+        return UINT32_MAX;
+    }
     cur.pos = save;
     uint32_t w = 0;
     while (cur.kind() == TK_STR) {
@@ -3675,6 +3679,7 @@ static GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEn
     if (cur.kind() == TK_STR) {
         uint32_t slen = 0;
         uint32_t roff = emit_string_to_rodata(cur, env, slen);
+        if (roff == UINT32_MAX) return res;
         res.has_reloc = true;
         res.reloc_target = roff;
         res.reloc_tkind = REL_RODATA;
@@ -3706,6 +3711,7 @@ static GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEn
                             uint32_t csz = ct.size ? ct.size : 8;
                             uint32_t cal = ct.align ? ct.align : 8;
                             uint32_t anon_off = tu_alloc_data(env, csz, cal);
+                            if (anon_off == UINT32_MAX) { cur.pos = cur.end; return res; }
                             emit_global_init(cur, env, anon_off, clit_tid, depth + 1, SEC_DATA, ltabs);
                             while (inner_parens > 0 && cur.match(TK_RPAREN)) inner_parens--;
                             while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
@@ -4221,7 +4227,10 @@ static GPUCC_NOINLINE void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t
 }
 
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
-GPUCC_INLINE uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
+GPUCC_INLINE uint32_t count_init_array_len(const TokCursor& start, TuEnv& env) {
+    // Sizing is a lookahead. Keep an independent cursor so the caller
+    // can consume the same initializer when it writes the data section.
+    TokCursor cur{start.ts, start.pos, start.end, start.dscr};
     if (cur.kind() == TK_STR) {
         uint32_t len = 1;
         while (cur.kind() == TK_STR) {
@@ -4274,7 +4283,8 @@ GPUCC_INLINE uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
 
 // Compute extra trailing bytes needed for GNU C flexible array member initialization in a struct
 // (e.g. `struct pid init_struct_pid = { ..., .numbers = { { .nr = 0, .ns = &init_pid_ns } } };`)!
-static GPUCC_NOINLINE uint32_t struct_flex_extra_bytes(TokCursor ic, TuEnv& env, uint32_t struct_tid) {
+static GPUCC_NOINLINE uint32_t struct_flex_extra_bytes(const TokCursor& start, TuEnv& env, uint32_t struct_tid) {
+    TokCursor ic{start.ts, start.pos, start.end, start.dscr};
     const TypeRec& vt = env.types[struct_tid];
     if (vt.kind != TY_STRUCT || vt.members_count == 0 || ic.kind() != TK_LBRACE) return 0;
     const FieldRec& last_f = env.fields[vt.members_start + vt.members_count - 1];
@@ -4867,6 +4877,7 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                             : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
                         uint32_t doff = tu_alloc_data(env, sz, al);
+                        if (doff == UINT32_MAX) { cur.pos = cur.end; goto next_top_decl; }
                         uint32_t gi_start = cur.pos;
                         emit_global_init(cur, env, doff, decl_tid, 0, vsec);
                         // Conservatively mark any symbol referenced in global initializers (e.g. function pointer tables!)
@@ -4921,6 +4932,9 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
     next_top_decl:;
     }
 
+#ifdef GPUCC_SYCL
+    tu_prepare_custom_sections(env);
+#endif
     env.single_threaded = 0; // re-enable atomics for parallel function compilation!
     out_num_jobs = n_jobs;
 }

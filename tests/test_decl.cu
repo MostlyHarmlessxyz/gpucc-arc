@@ -149,6 +149,7 @@ float exact = 1.00000005960464477539062500000000000001f;
 double mixed = 1 / 2 + 0.25;
 _Bool truth = -0.25;
 float values[3] = {-0.0f, 0x1p-149f, (16777216.f + 1.f) - 16777216.f};
+int inferred[] = { [2] = 30, [0] = 10, [1] = 20, [3] = 40 };
 static inline int unused(void) { return 13; }
 static inline int leaf(int x) { return x + result; }
 int entry(int x) { return leaf(x); }
@@ -176,6 +177,8 @@ int entry(int x) { return leaf(x); }
     a.bits("record", 8, 2, 0xfffe);
     check(a.find("SCALE", SYM_ENUMVAL).val == 17, "enum constant");
     a.bits("result", 0, 4, 49);
+    check(a.types.at(a.find("inferred").type_id).array_len == 4, "inferred array length");
+    for (unsigned i = 0; i < 4; ++i) a.bits("inferred", i * 4, 4, (i + 1) * 10);
     a.bits("wrapped", 0, 4, 0x1234);
     a.bits("exact", 0, 4, 0x3f800001);
     a.bits("mixed", 0, 8, 0x3fd0000000000000ULL);

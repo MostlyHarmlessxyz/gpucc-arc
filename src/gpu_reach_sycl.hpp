@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "gpu_types.cuh"
+#include "gpu_alias.cuh"
 #include "gpu_algorithms.hpp"
 
 namespace gpu::reach {
@@ -13,9 +14,9 @@ class Compact;
 
 // Keep the one-based TU-local job slot and traversal state together. This
 // avoids a flat copy of the raw jobs and concurrent writes to byte-sized
-// SymRec fields. Only the pruning pass writes back address-taken references.
-constexpr uint32_t live = 1u, taken = 2u;
-constexpr uint32_t slot_shift = 2;
+// SymRec fields. Only the pruning pass writes back references.
+constexpr uint32_t live = 1u, taken = 2u, aliased = 4u;
+constexpr uint32_t slot_shift = 3;
 constexpr uint32_t group_size = 256;
 
 inline const char* builtin_name(uint8_t kind) {
@@ -123,6 +124,16 @@ inline uint32_t compact_live(const TokenStreamSoA& ts, const TokenStreamSoA& pch
             device_atomic(entries[job.sym_id]).fetch_max(value);
         }
         gpu::barrier(it);
+        // An alias attribute names its target in a string. No identifier
+        // token in any body is required to keep the actual definition.
+        for (size_t i = tid; i < env.num_syms; i += reach::group_size) {
+            const auto& sym = env.syms[i];
+            if (!sym.is_alias || !sym.alias_len) continue;
+            int32_t target = tu_alias_target(env, ts.d_src, sym);
+            if (target >= 0 && uint32_t(target) < env.num_syms)
+                device_atomic(entries[target]).fetch_or(reach::live | reach::aliased);
+        }
+        gpu::barrier(it);
         const auto sg = it.get_sub_group();
         const uint32_t lane = sg.get_local_linear_id();
         for (size_t base = 0; base < count; base += reach::group_size) {
@@ -175,6 +186,7 @@ inline uint32_t compact_live(const TokenStreamSoA& ts, const TokenStreamSoA& pch
             const uint32_t entry = cell.load();
             if ((entry >> reach::slot_shift) != i + 1) continue;
             auto& sym = envs[tu].syms[job.sym_id];
+            if (entry & reach::aliased) sym.is_referenced |= 4u;
             if ((entry & reach::taken) && !sym.is_referenced) sym.is_referenced = 1;
             if ((entry & reach::live) && (!(job.func_flags & 2u) || sym.is_referenced)) ++local;
             else {

@@ -224,6 +224,40 @@ void redefinition() {
     b.check();
 }
 
+void alias_targets() {
+    Batch b(1);
+    b.add(0, "target", 1, true, [](Tokens& s) { s.call("child"); });
+    b.add(0, "child", 1, true, empty);
+    b.add(0, "renamed", 257, true, empty);
+    b.add(0, "dead", 1, false, empty);
+    b.syms[3].asm_name_off = b.pch.name("public_name") | 0x40000000u;
+    b.syms[3].asm_name_len = 11;
+    b.expected[3] = b.syms[3];
+    // Neither function has a C caller. The only uses are alias attributes
+    // naming the C identifier and the PCH function's assembly name.
+    auto alias = [&](std::string name, std::string target, uint32_t sid) {
+        uint32_t index = b.envs[0].num_syms++;
+        auto& sym = b.syms[index];
+        sym.kind = SYM_FUNC;
+        sym.linkage = LINK_GLOBAL;
+        sym.is_alias = sym.is_defined = 1;
+        sym.name_off = b.wave.name(name);
+        sym.name_len = name.size();
+        sym.name_hash = fnv1a_hash(name.data(), name.size());
+        sym.alias_off = b.wave.name(target);
+        sym.alias_len = target.size();
+        auto& head = b.hashes[sym.name_hash & (TU_SYM_HASH_CAP - 1)];
+        sym.next_hash = head;
+        head = index;
+        b.expected[index] = sym;
+        b.expected[sid].is_referenced |= 4;
+    };
+    alias("exported", "target", 1);
+    alias("also_exported", "target", 1);
+    alias("wrapped", "public_name", 3);
+    b.check();
+}
+
 } // namespace
 
 int main() try {
@@ -235,6 +269,7 @@ int main() try {
     dead.add(0, "f", 1, false, [](Tokens& s) { s.call("f"); });
     dead.check();
     redefinition();
+    alias_targets();
     graphs();
     puts("SYCL reachability tests passed");
     return 0;

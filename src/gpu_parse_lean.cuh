@@ -554,7 +554,7 @@ struct LeanCompiler {
             pos++;
         }
         uint32_t roff = tu_alloc_rodata(*env, total + 1u, 1u);
-        if (roff + total + 1u > env->rodata_cap) { fail(8u); return 0u; }
+        if (roff >= env->rodata_cap || total >= env->rodata_cap - roff) { fail(8u); return 0u; }
         uint32_t w = 0u;
         uint32_t p = p0;
         while (p < pos) {
@@ -703,7 +703,7 @@ struct LeanCompiler {
                 const SymRec& fs = env->syms[func_sym_id];
                 const char* fnm_p = tu_str_ptr(*env, wave_src, fs.name_off);
                 uint32_t roff = tu_alloc_rodata(*env, fs.name_len + 1u, 1u);
-                if (roff + fs.name_len + 1u > env->rodata_cap) { fail(8u); return {{TID_I8, 1}, false, 0}; }
+                if (roff >= env->rodata_cap || fs.name_len >= env->rodata_cap - roff) { fail(8u); return {{TID_I8, 1}, false, 0}; }
                 for (uint32_t i = 0; i < fs.name_len; i++) env->rodata[roff + i] = (uint8_t)fnm_p[i];
                 env->rodata[roff + fs.name_len] = 0u;
                 rt_ops++;

@@ -122,13 +122,24 @@ struct CustomSecRec {
     uint64_t name_hash;
     uint32_t name_off;   // byte offset in d_src (unquoted)
     uint32_t name_len;
+#ifdef GPUCC_SYCL
+    // D1 can extend the same section from several functions. Each mutable
+    // flag must be an independently addressable atomic word on Xe.
+    uint32_t is_exec;
+    uint32_t is_write;
+    uint32_t is_nobits;
+#else
     uint8_t  is_exec;    // SHF_ALLOC | SHF_EXECINSTR
     uint8_t  is_write;   // SHF_WRITE (0 => read-only SHF_ALLOC)
     uint8_t  is_nobits;  // SHT_NOBITS (.bss*)
     uint8_t  pad;
+#endif
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
     uint32_t reloc_cnt;  // computed in k_elf_layout_tus
+#ifdef GPUCC_SYCL
+    uint64_t published_name; // length and tagged offset, zero for an unused slot
+#endif
 };
 
 struct CustomDataItem {
@@ -307,7 +318,11 @@ GPUCC_INLINE uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     if (base == TID_I8)   return TID_CHARPTR;
     if (base < env.max_types) {
         uint32_t cached = env.single_threaded ? env.types[base].ptr_tid
+#ifdef GPUCC_SYCL
+                                              : gpu::load_acquire(env.types[base].ptr_tid);
+#else
                                               : *((const volatile uint32_t*)&env.types[base].ptr_tid);
+#endif
         if (cached != UINT32_MAX && cached < env.max_types) return cached;
     }
     TypeRec t{};
@@ -318,11 +333,13 @@ GPUCC_INLINE uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
             env.types[base].ptr_tid = id;
         } else {
 #ifdef GPUCC_SYCL
-            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+            uint32_t prev = UINT32_MAX;
+            gpu::device_atomic(env.types[base].ptr_tid).compare_exchange_strong(
+                prev, id, sycl::memory_order::acq_rel, sycl::memory_order::acquire);
 #else
             __threadfence();
-#endif
             uint32_t prev = gpu::atomic_cas(&env.types[base].ptr_tid, UINT32_MAX, id);
+#endif
             if (prev != UINT32_MAX && prev < env.max_types) return prev;
         }
     }
@@ -332,7 +349,9 @@ GPUCC_INLINE uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
 GPUCC_INLINE uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid, uint8_t as) {
     if (as == 0 || tid >= env.max_types) return tid;
     if (env.types[tid].addr_space == as) return tid;
-    TypeRec tr = env.types[tid];
+    // ptr_tid is a mutable cache. Copy only the immutable part of the type.
+    TypeRec tr{};
+    memcpy(&tr, &env.types[tid], offsetof(TypeRec, ptr_tid));
     tr.addr_space = as;
     tr.ptr_tid = UINT32_MAX;
     return tu_alloc_type(env, tr);
@@ -517,12 +536,29 @@ GPUCC_INLINE bool tu_find_field(
 // ============================================================
 // Top-Level Symbol Table Lookup & Insert
 // ============================================================
-// Read-only / single-threaded fast lookup (full L1D caching, zero volatile!)
+GPUCC_INLINE uint32_t tu_symbol_count(const TuEnv& env) {
+#ifdef GPUCC_SYCL
+    uint32_t count = env.single_threaded ? env.num_syms : gpu::load_acquire(env.num_syms);
+    // A failed reservation increments num_syms past the end of the pool.
+    return count < env.max_syms ? count : env.max_syms;
+#else
+    return env.num_syms;
+#endif
+}
+
+// Only the head changes after publication. Readers of a mutable SYCL table
+// must acquire it even when the requested symbol was present before D1.
 GPUCC_INLINE int32_t tu_find_sym_ro(
     const TuEnv& env, const char* src, const int32_t* htab,
     uint64_t h, const char* name, uint32_t len)
 {
-    int32_t idx = htab[(uint32_t)(h & (TU_SYM_HASH_CAP - 1))];
+    const int32_t& head = htab[(uint32_t)(h & (TU_SYM_HASH_CAP - 1))];
+#ifdef GPUCC_SYCL
+    int32_t idx = env.single_threaded || (env.sym_hash_ro && htab == env.sym_hash)
+                    ? head : gpu::load_acquire(head);
+#else
+    int32_t idx = head;
+#endif
     int steps = 0;
     while (idx >= 0 && (uint32_t)idx < env.max_syms && steps++ < 4096) {
         const SymRec& s = env.syms[idx];
@@ -578,6 +614,9 @@ GPUCC_INLINE int32_t tu_find_sym(
         }
         return tu_find_sym_ro(env, src, htab, h, name, len);
     }
+#ifdef GPUCC_SYCL
+    return tu_find_sym_ro(env, src, htab, h, name, len);
+#else
     if (env.sym_hash_ro && htab == env.sym_hash) {
         return tu_find_sym_ro(env, src, htab, h, name, len);
     }
@@ -596,6 +635,7 @@ GPUCC_INLINE int32_t tu_find_sym(
         idx = *((const volatile int32_t*)&s.next_hash);
     }
     return -1;
+#endif
 }
 
 // Zero-GDDR6-load typedef lookup on SMEM hot-cache hit!
@@ -699,25 +739,53 @@ GPUCC_INLINE int32_t tu_add_sym(
     env.syms[idx] = rec;
     env.syms[idx].next_hash = -1;
     uint32_t slot = (uint32_t)(rec.name_hash & (TU_SYM_HASH_CAP - 1));
+#ifdef GPUCC_SYCL
+    auto head = gpu::device_atomic(htab[slot]);
+    int32_t old = head.load(sycl::memory_order::acquire);
+    // A failed strong CAS implies a different insertion succeeded. The list
+    // only grows, so retries are bounded by the number of allocated symbols.
+    do {
+        env.syms[idx].next_hash = old;
+    } while (!head.compare_exchange_strong(old, (int32_t)idx, sycl::memory_order::acq_rel,
+                                            sycl::memory_order::acquire));
+#else
     // Proper lock-free CAS prepend with threadfence so readers NEVER see uninitialized next_hash!
     int32_t old = *((volatile int32_t*)&htab[slot]);
     for (int tries = 0; tries < 64; tries++) {
         env.syms[idx].next_hash = old;
-#ifdef GPUCC_SYCL
-        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
-#else
         __threadfence();
-#endif
         int32_t prev = gpu::atomic_cas(&htab[slot], old, (int32_t)idx);
         if (prev == old) break;
         old = prev;
     }
+#endif
     return (int32_t)idx;
 }
 
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
 GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
     if (align == 0) align = 1u;
+#ifdef GPUCC_SYCL
+    // TU pools use at most 31 offset bits. Reserve UINT32_MAX for a failed
+    // reservation and leave the usage counter above capacity for D0/D1.
+    // A subsequent reservation must never wrap the error back into range.
+    const uint64_t mask = uint64_t(align) - 1;
+    const uint64_t padded = (uint64_t(bytes ? bytes : 1u) + mask) & ~mask;
+    uint32_t used = single_threaded ? *size_ptr : gpu::device_atomic(*size_ptr).load();
+    for (;;) {
+        if (used > cap || used == UINT32_MAX) return UINT32_MAX;
+        const uint64_t off = (uint64_t(used) + mask) & ~mask;
+        const uint64_t end = off + padded;
+        const bool fits = !(align & (align - 1u)) && end <= cap && end < UINT32_MAX;
+        const uint32_t next = fits ? uint32_t(end) : UINT32_MAX;
+        if (single_threaded) {
+            *size_ptr = next;
+        } else if (!gpu::device_atomic(*size_ptr).compare_exchange_strong(used, next)) {
+            continue;
+        }
+        return fits ? uint32_t(off) : UINT32_MAX;
+    }
+#else
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
     if (single_threaded) {
@@ -739,6 +807,7 @@ GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_
         if (prev == old) return off;
         old = prev;
     }
+#endif
 }
 
 GPUCC_INLINE uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
@@ -754,20 +823,84 @@ GPUCC_INLINE uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
 }
 
 GPUCC_INLINE uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {
+#ifdef GPUCC_SYCL
+    if (!bytes) return UINT32_MAX;
+    return tu_alloc_aligned(&env.asm_text_used, env.asm_text ? env.asm_text_cap : 0,
+                            bytes, 1, env.single_threaded != 0);
+#else
     if (!env.asm_text || bytes == 0) return UINT32_MAX;
     uint32_t off = env.single_threaded ? (env.asm_text_used += bytes, env.asm_text_used - bytes)
                                        : gpu::atomic_add(&env.asm_text_used, bytes);
     if (off + bytes > env.asm_text_cap) return UINT32_MAX;
     return off;
+#endif
 }
 
 GPUCC_INLINE uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {
+#ifdef GPUCC_SYCL
+    if (!bytes) return UINT32_MAX;
+    return tu_alloc_aligned(&env.synth_used, env.synth_names ? env.synth_cap : 0,
+                            bytes, 1, env.single_threaded != 0);
+#else
     if (!env.synth_names || bytes == 0) return UINT32_MAX;
     uint32_t off = env.single_threaded ? (env.synth_used += bytes, env.synth_used - bytes)
                                        : gpu::atomic_add(&env.synth_used, bytes);
     if (off + bytes > env.synth_cap) return UINT32_MAX;
     return off;
+#endif
 }
+
+#ifdef GPUCC_SYCL
+// Run once at the end of serial declarations, after a possible PCH clone.
+// The descriptor must reflect the current tagged name offset. New entries
+// start with the identities for OR (flags), AND (NOBITS) and max (alignment).
+GPUCC_INLINE void tu_prepare_custom_sections(TuEnv& env) {
+    if (!env.custom_secs) return;
+    for (uint32_t i = 0; i < env.max_custom_secs; ++i) {
+        CustomSecRec& cs = env.custom_secs[i];
+        if (i < env.num_custom_secs) {
+            cs.published_name = ((uint64_t)cs.name_len << 32) | cs.name_off;
+        } else {
+            cs = {};
+            cs.is_nobits = 1;
+        }
+    }
+}
+
+// Publish the complete name in a single CAS. A competing work-item can
+// compare names immediately, without waiting for the owner to run again.
+// Only the owner writes the ordinary ELF fields. They are consumed after D1.
+GPUCC_INLINE uint8_t tu_publish_custom_section(
+    TuEnv& env, const char* src, uint32_t name_off, uint32_t name_len,
+    bool exec, bool write, bool nobits, uint32_t align)
+{
+    uint64_t name = (uint64_t(name_len) << 32) | name_off;
+    const char* nm = tu_str_ptr(env, src, name_off);
+    for (uint32_t i = 0; i < env.max_custom_secs; ++i) {
+        CustomSecRec& cs = env.custom_secs[i];
+        auto key = gpu::device_atomic(cs.published_name);
+        uint64_t previous = key.load(sycl::memory_order::acquire);
+        if (!previous && key.compare_exchange_strong(previous, name, sycl::memory_order::acq_rel,
+                                                       sycl::memory_order::acquire)) {
+            cs.name_hash = fnv1a_hash(nm, name_len);
+            cs.name_off = name_off;
+            cs.name_len = name_len;
+            gpu::atomic_max(&env.num_custom_secs, i + 1);
+        } else if (previous != name &&
+                   (uint32_t(previous >> 32) != name_len ||
+                    !dev_streq(tu_str_ptr(env, src, uint32_t(previous)), name_len, nm, name_len))) {
+            continue;
+        }
+        if (exec) gpu::device_atomic(cs.is_exec).store(1);
+        if (write) gpu::device_atomic(cs.is_write).store(1);
+        if (!nobits) gpu::device_atomic(cs.is_nobits).store(0);
+        gpu::atomic_max(&cs.align, align ? align : 1u);
+        return uint8_t(SEC_FIRST_CUSTOM + i);
+    }
+    gpu::atomic_max(&env.num_custom_secs, env.max_custom_secs + 1);
+    return exec ? SEC_TEXT : SEC_DATA;
+}
+#endif
 
 // Register or find custom ELF section (__attribute__((section("...")))) -> returns SymSection (1..4 or >=5)
 GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
@@ -780,9 +913,14 @@ GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
     if (name_len == 7 && dev_streq_cstr(nm, 7, ".rodata")) return SEC_RODATA;
     if (name_len == 5 && dev_streq_cstr(nm, 5, ".data")) return SEC_DATA;
     if (name_len == 4 && dev_streq_cstr(nm, 4, ".bss")) return SEC_BSS;
-    if (!env.custom_secs || env.max_custom_secs == 0) return is_exec ? SEC_TEXT : SEC_DATA;
+    if (!env.custom_secs || env.max_custom_secs == 0) {
+#ifdef GPUCC_SYCL
+        if (env.single_threaded) env.num_custom_secs = env.max_custom_secs + 1;
+        else gpu::atomic_max(&env.num_custom_secs, env.max_custom_secs + 1);
+#endif
+        return is_exec ? SEC_TEXT : SEC_DATA;
+    }
 
-    uint64_t h = fnv1a_hash(nm, name_len);
     // Determine write flag: writable unless exec or const-without-.data-prefix
     bool force_write = (name_len >= 5 && dev_streq_cstr(nm, 5, ".data")) ||
                        (name_len >= 4 && dev_streq_cstr(nm, 4, ".bss")) ||
@@ -792,7 +930,14 @@ GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
     bool force_nobits = is_nobits && (name_len >= 4 && dev_streq_cstr(nm, 4, ".bss"));
     bool want_write = !is_exec && (force_write || !is_const);
 
+#ifdef GPUCC_SYCL
+    if (!env.single_threaded)
+        return tu_publish_custom_section(env, src, name_off, name_len, is_exec, want_write, force_nobits, align);
+    uint32_t cur_n = env.num_custom_secs;
+#else
     uint32_t cur_n = env.single_threaded ? env.num_custom_secs : *((volatile uint32_t*)&env.num_custom_secs);
+#endif
+    uint64_t h = fnv1a_hash(nm, name_len);
     for (uint32_t i = 0; i < cur_n && i < env.max_custom_secs; i++) {
         CustomSecRec& cs = env.custom_secs[i];
         const char* cnm = tu_str_ptr(env, src, cs.name_off);
@@ -813,7 +958,11 @@ GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
     cs.is_exec   = is_exec ? 1 : 0;
     cs.is_write  = want_write ? 1 : 0;
     cs.is_nobits = force_nobits ? 1 : 0;
+#ifdef GPUCC_SYCL
+    cs.published_name = ((uint64_t)name_len << 32) | name_off;
+#else
     cs.pad       = 0;
+#endif
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;

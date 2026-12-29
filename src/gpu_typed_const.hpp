@@ -85,7 +85,7 @@ GPUCC_INLINE int64_t fp_binary(uint8_t op, typename F::Bits a, typename F::Bits 
     return 0;
 }
 
-GPUCC_NOINLINE void apply_fp(uint8_t op, int64_t& a, uint8_t& ac, int64_t b, uint8_t bc) {
+static GPUCC_NOINLINE void apply_fp(uint8_t op, int64_t& a, uint8_t& ac, int64_t b, uint8_t bc) {
     uint8_t ct = ac > bc ? ac : bc;
     if (ct == Float32) a = fp_binary<softfloat::F32>(op, as_f32(a, ac), as_f32(b, bc));
     else a = fp_binary<softfloat::F64>(op, as_f64(a, ac), as_f64(b, bc));
@@ -312,7 +312,7 @@ GPUCC_INLINE uint8_t builtin_cast(const uint8_t* kinds, uint32_t& pos, uint32_t 
 
 // Bounded fast path for literal expressions. On any unsupported operand or
 // stack overflow the cursor is left untouched for the general evaluator.
-GPUCC_NOINLINE bool numeric(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end,
+static GPUCC_NOINLINE bool numeric(const TokenStreamSoA& ts, uint32_t& pos, uint32_t end,
                             uint32_t flags, int64_t& value, uint8_t& ct) {
     constexpr int capacity = 32;
     constexpr uint8_t paren = 1, question = 20, select = 21;

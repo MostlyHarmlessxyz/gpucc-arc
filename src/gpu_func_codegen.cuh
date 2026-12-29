@@ -4,6 +4,7 @@
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
+#include <type_traits>
 
 // ============================================================
 // Arch C: Massively Parallel Function-Per-Thread C99 Compiler
@@ -11,6 +12,9 @@
 // ============================================================
 // All per-function mutable tables live in a VRAM FuncScratch workspace
 // (zero large stack arrays -> tiny CUDA stack, handles giant functions like sqlite3VdbeExec!).
+
+static constexpr int32_t FC_ERR_CAPACITY = -96;
+static constexpr int32_t FC_ERR_DEPTH    = -97;
 
 static constexpr uint32_t FC_MAX_LOCALS   = 2048;
 static constexpr uint32_t FC_MAX_SCOPES   = 64;
@@ -339,6 +343,19 @@ struct FuncCompilerT {
     bool                     par_ifchain_has_more;
 #endif
 
+    // A full table is an error only when another entry is needed. Split
+    // switches have independent tables in the skeleton and in each chunk.
+    GPUCC_INLINE bool has_slot(uint32_t used, uint32_t capacity) {
+        if (used < capacity) return true;
+        if (!err_code) err_code = FC_ERR_CAPACITY;
+        return false;
+    }
+    GPUCC_INLINE bool too_deep(int depth) {
+        if (depth <= 128) return false;
+        if (!err_code) err_code = FC_ERR_DEPTH;
+        return true;
+    }
+
     GPUCC_INLINE bool is_kernel_model() const {
         if constexpr (!KERNEL_MODEL) return false;
         return (env->compile_flags & CF_KERNEL_MODEL) != 0;
@@ -459,7 +476,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_INLINE void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1) {
-        if (num_locals < FC_MAX_LOCALS) {
+        if (has_slot(num_locals, FC_MAX_LOCALS)) {
             uint32_t idx = num_locals++;
             uint32_t b = (uint32_t)(nh & 255u);
             LocalVar& lv = sc->locals[idx];
@@ -507,7 +524,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_INLINE void push_scope() {
-        if (scope_depth < FC_MAX_SCOPES) {
+        if (has_slot(scope_depth, FC_MAX_SCOPES)) {
             sc->scope_base[scope_depth] = num_locals;
             sc->ltypedef_base[scope_depth] = num_ltypedefs;
             sc->scope_frame_base[scope_depth] = frame_used;
@@ -1467,7 +1484,7 @@ struct FuncCompilerT {
 
     // Skip one balanced C statement (for dead-branch elimination on constant `if (0)` / `if (1)`)!
     GPUCC_NOINLINE void skip_dead_stmt(int depth = 0) {
-        if (depth > 128 || cur.pos >= cur.end) return;
+        if (too_deep(depth) || cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
         if (k == TK_SEMI) { cur.pos++; return; }
         if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); return; }
@@ -1539,11 +1556,10 @@ struct FuncCompilerT {
         uint64_t h = fnv1a_hash(cname, clen);
         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, cname, clen);
         if (sid >= 0) return sid;
-        uint32_t soff = gpu::atomic_add(&env->synth_used, clen + 1);
-        if (soff + clen < env->synth_cap) {
-            for (uint32_t i = 0; i < clen; i++) env->synth_names[soff + i] = cname[i];
-            env->synth_names[soff + clen] = '\0';
-        }
+        uint32_t soff = tu_alloc_synth(*env, clen + 1);
+        if (!has_slot(soff, env->synth_cap)) return -1;
+        for (uint32_t i = 0; i < clen; i++) env->synth_names[soff + i] = cname[i];
+        env->synth_names[soff + clen] = '\0';
         TypeRec ft{};
         ft.kind = TY_FUNC; ft.is_complete = 1; ft.size = 8; ft.align = 8; ft.base = ret_t;
         uint32_t ftid = tu_alloc_type(*env, ft);
@@ -2206,7 +2222,7 @@ struct FuncCompilerT {
     GPUCC_NOINLINE ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
         // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
         // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
-        if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
+        if (direct_sym >= 0 && (uint32_t)direct_sym < tu_symbol_count(*env) &&
             env->syms[direct_sym].is_inline_asm == 3 && cur.kind() == TK_LPAREN) {
             uint32_t lp = cur.pos;
             uint32_t rp = 0;
@@ -2237,7 +2253,7 @@ struct FuncCompilerT {
         }
         // Outlined GPU-side constant/symbol-propagating inlining for `is_inline_asm == 1` & `is_inline_asm == 4`!
         if constexpr (ENABLE_INLINE_ASM) {
-            if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
+            if (direct_sym >= 0 && (uint32_t)direct_sym < tu_symbol_count(*env) &&
                 direct_sym != (int32_t)func_sym_id &&
                 (env->syms[direct_sym].is_inline_asm == 1 || env->syms[direct_sym].is_inline_asm == 4) &&
                 inline_depth < 8 && depth < 112) {
@@ -2291,6 +2307,7 @@ struct FuncCompilerT {
                 } else if (ak0 == TK_STR) {
                     uint32_t slen = 0;
                     uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+                    if (!has_slot(roff, env->rodata_cap)) return {TID_I32, false, 0, 0};
                     a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
                     av = {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
                     arg_fast = true;
@@ -2335,7 +2352,7 @@ struct FuncCompilerT {
                 }
             }
 
-            if (nargs < MAX_CALL_ARGS) {
+            if (has_slot(nargs, MAX_CALL_ARGS)) {
                 ArgSlot& as = args[nargs++];
                 as.tid = atid;
                 as.cls_lo = as.cls_hi = as.n_eb = 0;
@@ -2507,7 +2524,7 @@ struct FuncCompilerT {
 
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
     GPUCC_NOINLINE ExprVal gen_addr(int depth) {
-        if (depth > 128) return {TID_I32, true, 0, 0};
+        if (too_deep(depth)) return {TID_I32, true, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
             cur.pos++;
@@ -2592,6 +2609,7 @@ struct FuncCompilerT {
         if (cur.kind() == TK_STR) {
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+            if (!has_slot(roff, env->rodata_cap)) return {TID_I32, false, 0, 0};
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
             return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
         }
@@ -2689,7 +2707,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE ExprVal gen_primary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (too_deep(depth)) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
 
         if (k == TK_INT) {
@@ -2722,6 +2740,7 @@ struct FuncCompilerT {
         if (k == TK_STR) {
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+            if (!has_slot(roff, env->rodata_cap)) return {TID_I32, false, 0, 0};
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
             return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
         }
@@ -2740,6 +2759,7 @@ struct FuncCompilerT {
                 const SymRec& fs = env->syms[func_sym_id];
                 const char* fnm_p = tu_str_ptr(*env, cur.ts->d_src, fs.name_off);
                 uint32_t roff = tu_alloc_rodata(*env, fs.name_len + 1, 1);
+                if (!has_slot(roff, env->rodata_cap)) return {TID_I32, false, 0, 0};
                 for (uint32_t i = 0; i < fs.name_len && roff + i < env->rodata_cap; i++)
                     env->rodata[roff + i] = (uint8_t)fnm_p[i];
                 if (roff + fs.name_len < env->rodata_cap) env->rodata[roff + fs.name_len] = 0;
@@ -2911,7 +2931,7 @@ struct FuncCompilerT {
                         dup_lbl = true; break;
                     }
                 }
-                if (num_labels < FC_MAX_LABELS) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
+                if (has_slot(num_labels, FC_MAX_LABELS)) sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
                 if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                 cur.pos += 2;
             }
@@ -3560,7 +3580,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE ExprVal gen_unary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (too_deep(depth)) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
 
@@ -5343,7 +5363,7 @@ struct FuncCompilerT {
     }
 
     GPUCC_NOINLINE void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
-        if (depth > 128) return;
+        if (too_deep(depth)) return;
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
         const TypeRec& t = env->types[tid];
@@ -5384,6 +5404,7 @@ struct FuncCompilerT {
             if (!zero_done) emit_zero_stack(base_rbp_off, t.size);
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+            if (!has_slot(roff, env->rodata_cap)) return;
             uint32_t copy_n = (slen < t.size) ? slen : t.size;
             a.push(RDI); a.push(RSI); a.push(RCX);
             a.lea_rip_reloc(RSI, roff, 0, REL_RODATA);
@@ -5884,7 +5905,7 @@ struct FuncCompilerT {
 
                 if (flags & SF_TYPEDEF) {
                     add_local(nh, no, nl, decl_tid, 0, 2);
-                    if (num_ltypedefs < 128) {
+                    if (has_slot(num_ltypedefs, 128)) {
                         sc->ltypedefs[num_ltypedefs++] = {nh, tag_cur_off(no), nl, decl_tid};
                     }
                 } else if (flags & SF_EXTERN || env->types[decl_tid].kind == TY_FUNC) {
@@ -5927,11 +5948,10 @@ struct FuncCompilerT {
                     do { tmp[k++] = '0' + (v2 % 10); v2 /= 10; } while (v2);
                     while (k--) nbuf[npos++] = tmp[k];
 
-                    uint32_t soff = gpu::atomic_add(&env->synth_used, (uint32_t)npos + 1);
-                    if (soff + npos < env->synth_cap) {
-                        for (int c = 0; c < npos; c++) env->synth_names[soff + c] = nbuf[c];
-                        env->synth_names[soff + npos] = '\0';
-                    }
+                    uint32_t soff = tu_alloc_synth(*env, (uint32_t)npos + 1);
+                    if (!has_slot(soff, env->synth_cap)) return;
+                    for (int c = 0; c < npos; c++) env->synth_names[soff + c] = nbuf[c];
+                    env->synth_names[soff + npos] = '\0';
 
                     SymRec sr{};
                     sr.name_hash = fnv1a_hash(nbuf, (uint32_t)npos);
@@ -5948,13 +5968,15 @@ struct FuncCompilerT {
                             ? tu_get_or_add_custom_sec(*env, cur.src, sec_off_t, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                             : SEC_DATA;
                         uint32_t doff = tu_alloc_data(*env, sz, al);
+                        if (!has_slot(doff, env->data_cap)) return;
                         for (uint32_t z = 0; z < sz && doff + z < env->data_cap; z++) env->data[doff + z] = 0;
                         // Register symbol & local BEFORE emit_global_init so self-referential initializers
                         // (e.g. `LIST_HEAD_INIT(fn##_na.list)` in `register_nmi_handler`) resolve to `sym_idx`!
                         sr.section = ssec;
                         sr.val = (int64_t)doff;
                         uint32_t sym_idx = gpu::atomic_add(&env->num_syms, 1u);
-                        if (sym_idx < env->max_syms) env->syms[sym_idx] = sr;
+                        if (!has_slot(sym_idx, env->max_syms)) return;
+                        env->syms[sym_idx] = sr;
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
                             uint32_t ci = gpu::atomic_add(&env->num_cdata_items, 1u);
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, doff, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
@@ -5999,8 +6021,10 @@ struct FuncCompilerT {
                         else if (ssec == SEC_DATA) sr.val = (int64_t)tu_alloc_data(*env, sz, al);
                         else if (ssec == SEC_RODATA) sr.val = (int64_t)tu_alloc_rodata(*env, sz, al);
                         else sr.val = (int64_t)tu_alloc_bss(*env, sz, al);
+                        if (!has_slot((uint32_t)sr.val, UINT32_MAX)) return;
                         uint32_t sym_idx = gpu::atomic_add(&env->num_syms, 1u);
-                        if (sym_idx < env->max_syms) env->syms[sym_idx] = sr;
+                        if (!has_slot(sym_idx, env->max_syms)) return;
+                        env->syms[sym_idx] = sr;
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
                             uint32_t ci = gpu::atomic_add(&env->num_cdata_items, 1u);
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, UINT32_MAX, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
@@ -6339,7 +6363,7 @@ struct FuncCompilerT {
 
         auto parse_operand_list = [&](bool is_out) {
             while (cur.pos < cur.end && cur.kind() != TK_COLON) {
-                if (n_ops >= MAX_ASM_OPS) {
+                if (!has_slot(n_ops, MAX_ASM_OPS)) {
                     while (cur.pos < cur.end && cur.kind() != TK_COLON) cur.pos++;
                     break;
                 }
@@ -6452,7 +6476,7 @@ struct FuncCompilerT {
                     }
                     if (cur.match(TK_COLON)) {
                         // Goto labels (`asm goto (... : : : : lbl1, lbl2)`)
-                        while (cur.pos < cur.end && n_ops < MAX_ASM_OPS) {
+                        while (cur.pos < cur.end && has_slot(n_ops, MAX_ASM_OPS)) {
                             if (cur.kind() == TK_IDENT) {
                                 AsmOp& op = ops[n_ops++];
                                 memset(&op, 0, sizeof(op));
@@ -6536,6 +6560,7 @@ struct FuncCompilerT {
                         TokCursor sc_str{cur.ts, ss, se, cur.dscr};
                         uint32_t slen = 0;
                         uint32_t roff = emit_string_to_rodata(sc_str, *env, slen);
+                        if (!has_slot(roff, env->rodata_cap)) return;
                         op.kind = 7; op.imm_val = (int64_t)roff; continue;
                     }
                 }
@@ -6690,7 +6715,7 @@ struct FuncCompilerT {
         cur.end = tpl_tok_e;
         tpl_len = decode_strs(tpl, 4095);
         for (int i = 0; i < n_ops; i++) {
-            if ((ops[i].kind == 2 || ops[i].kind == 4) && ops[i].sym_id < env->num_syms) {
+            if ((ops[i].kind == 2 || ops[i].kind == 4) && ops[i].sym_id < tu_symbol_count(*env)) {
                 env->syms[ops[i].sym_id].is_referenced = 2;
             }
         }
@@ -7295,7 +7320,7 @@ struct FuncCompilerT {
                 }
                 uint32_t pick = (match_pos != UINT32_MAX) ? match_pos : def_pos;
                 uint32_t b_start = num_breaks;
-                if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
+                if (has_slot(loop_depth, FC_MAX_LOOPS)) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
                 if (pick != UINT32_MAX) {
                     TokCursor saved = cur;
                     cur.pos = pick;
@@ -7349,10 +7374,10 @@ struct FuncCompilerT {
         uint32_t b_start = num_breaks;
         uint32_t c_start = num_cases;
 
-        if (switch_depth < FC_MAX_SWITCHES) {
+        if (has_slot(switch_depth, FC_MAX_SWITCHES)) {
             sc->switches[switch_depth++] = {j_disp, c_start, 0, -1, b_start, etid, slot};
         }
-        if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
+        if (has_slot(loop_depth, FC_MAX_LOOPS)) sc->loops[loop_depth++] = {b_start, num_conts, true, num_locals};
 
         invalidate_mutated_locals(cur.pos, cur.end);
 #ifdef GPUCC_ARCH_D_ONLY
@@ -7386,11 +7411,11 @@ struct FuncCompilerT {
             }
             par_desc->has_outer_loop = has_ol ? 1u : 0u;
             uint32_t d_brk = a.jmp_rel32();
-            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+            if (has_slot(num_breaks, FC_MAX_BREAKS)) sc->break_patches[num_breaks++] = d_brk;
             uint32_t d_cnt = a.jmp_rel32();
-            if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+            if (has_ol && has_slot(num_conts, FC_MAX_CONTS)) sc->cont_patches[num_conts++] = d_cnt;
             uint32_t d_ret = a.jmp_rel32();
-            if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+            if (has_slot(num_rets, FC_MAX_RETS)) sc->ret_patches[num_rets++] = d_ret;
             par_desc->suffix_skel_pos = a.pos;
             par_desc->skel_ok = (!has_any_cleanup && num_locals < FC_MAX_LOCALS) ? 1u : 0u;
             pop_scope(false);
@@ -7447,7 +7472,7 @@ struct FuncCompilerT {
     // ---- Statement Codegen ----
     GPUCC_NOINLINE void gen_stmt(int depth) {
         stmt_terminated = false;
-        if (depth > 128 || cur.pos >= cur.end) return;
+        if (too_deep(depth) || cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
 
         if (k == TK_SEMI) { cur.pos++; return; }
@@ -7501,11 +7526,11 @@ struct FuncCompilerT {
                         bool has_ol = (loop_depth > 0);
                         par_desc->has_outer_loop = has_ol ? 1u : 0u;
                         uint32_t d_brk = a.jmp_rel32();
-                        if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+                        if (has_ol && has_slot(num_breaks, FC_MAX_BREAKS)) sc->break_patches[num_breaks++] = d_brk;
                         uint32_t d_cnt = a.jmp_rel32();
-                        if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+                        if (has_ol && has_slot(num_conts, FC_MAX_CONTS)) sc->cont_patches[num_conts++] = d_cnt;
                         uint32_t d_ret = a.jmp_rel32();
-                        if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+                        if (has_slot(num_rets, FC_MAX_RETS)) sc->ret_patches[num_rets++] = d_ret;
                         par_desc->suffix_skel_pos = a.pos;
                         par_desc->skel_brk_pos = a.pos;
                         par_desc->skel_ok = 1;
@@ -7574,7 +7599,7 @@ struct FuncCompilerT {
                             dup_lbl = true; break;
                         }
                     }
-                    if (num_labels < FC_MAX_LABELS) {
+                    if (has_slot(num_labels, FC_MAX_LABELS)) {
                         sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
                     }
                     if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
@@ -7590,13 +7615,17 @@ struct FuncCompilerT {
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
                         val_hi = parse_const_expr(cur, *env, 0);
-                        if (val_hi - val > 256) val_hi = val + 256;
                     }
                     cur.match(TK_COLON);
-                    if (switch_depth > 0) {
-                        for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
-                            sc->cases[num_cases++] = {cv, a.pos, 0};
-                            sc->switches[switch_depth - 1].case_count++;
+                    if (switch_depth > 0 && val <= val_hi) {
+                        uint64_t span = uint64_t(val_hi) - uint64_t(val);
+                        if (span >= FC_MAX_CASES - num_cases) {
+                            if (!err_code) err_code = FC_ERR_CAPACITY;
+                        } else {
+                            for (uint32_t i = 0; i <= span; ++i) {
+                                sc->cases[num_cases++] = {val + i, a.pos, 0};
+                                sc->switches[switch_depth - 1].case_count++;
+                            }
                         }
                     }
                     continue;
@@ -7632,11 +7661,11 @@ struct FuncCompilerT {
                     bool has_ol = (loop_depth > 0);
                     par_desc->has_outer_loop = has_ol ? 1u : 0u;
                     uint32_t d_brk = a.jmp_rel32();
-                    if (has_ol && num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = d_brk;
+                    if (has_ol && has_slot(num_breaks, FC_MAX_BREAKS)) sc->break_patches[num_breaks++] = d_brk;
                     uint32_t d_cnt = a.jmp_rel32();
-                    if (has_ol && num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = d_cnt;
+                    if (has_ol && has_slot(num_conts, FC_MAX_CONTS)) sc->cont_patches[num_conts++] = d_cnt;
                     uint32_t d_ret = a.jmp_rel32();
-                    if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = d_ret;
+                    if (has_slot(num_rets, FC_MAX_RETS)) sc->ret_patches[num_rets++] = d_ret;
                     par_desc->suffix_skel_pos = a.pos;
                     par_desc->skel_brk_pos = a.pos;
                     par_desc->skel_ok = 1;
@@ -7762,7 +7791,7 @@ struct FuncCompilerT {
                         else par_chunk_abort = true;
                     } else
 #endif
-                    if (sc->if_jmp_sp < 512) {
+                    if (has_slot(sc->if_jmp_sp, 512)) {
                         sc->if_end_jmps[sc->if_jmp_sp++] = j_end;
                         n_end_jmps++;
                     }
@@ -7808,7 +7837,7 @@ struct FuncCompilerT {
             uint32_t j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (has_slot(loop_depth, FC_MAX_LOOPS)) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
@@ -7831,7 +7860,7 @@ struct FuncCompilerT {
             cur.pos++;
             uint32_t loop_top = a.pos;
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (has_slot(loop_depth, FC_MAX_LOOPS)) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
@@ -7887,7 +7916,7 @@ struct FuncCompilerT {
             cur.match(TK_RPAREN);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
-            if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            if (has_slot(loop_depth, FC_MAX_LOOPS)) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
             branch_depth++;
             gen_stmt(depth + 1);
             if (loop_depth > 0) loop_depth--;
@@ -7927,7 +7956,7 @@ struct FuncCompilerT {
             if (loop_depth > 0 && has_cleanup_in(sc->loops[loop_depth - 1].local_base)) {
                 emit_cleanups_down_to(sc->loops[loop_depth - 1].local_base);
             }
-            if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = a.jmp_rel32();
+            if (has_slot(num_breaks, FC_MAX_BREAKS)) sc->break_patches[num_breaks++] = a.jmp_rel32();
             stmt_terminated = true;
             return;
         }
@@ -7939,7 +7968,7 @@ struct FuncCompilerT {
                     break;
                 }
             }
-            if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = a.jmp_rel32();
+            if (has_slot(num_conts, FC_MAX_CONTS)) sc->cont_patches[num_conts++] = a.jmp_rel32();
             stmt_terminated = true;
             return;
         }
@@ -7947,7 +7976,7 @@ struct FuncCompilerT {
             cur.pos++;
             if (cur.kind() == TK_IDENT) {
                 uint32_t jp = a.jmp_rel32();
-                if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, cur_inline_id};
+                if (has_slot(num_gotos, FC_MAX_GOTOS)) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, cur_inline_id};
                 cur.pos++;
             }
             cur.match(TK_SEMI);
@@ -8019,7 +8048,7 @@ struct FuncCompilerT {
                     emit_cleanups_down_to(fn_local_base);
                 }
             }
-            if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = a.jmp_rel32();
+            if (has_slot(num_rets, FC_MAX_RETS)) sc->ret_patches[num_rets++] = a.jmp_rel32();
             stmt_terminated = true;
             return;
         }
@@ -8225,7 +8254,8 @@ struct FuncCompilerT {
         for (uint32_t i = 0; i < num_locals; i++) {
             local_hash_ptr[(uint32_t)(sc->locals[i].name_hash & 255u)] = -1;
         }
-        if (par_desc && par_desc->skel_ok) {
+        // Only an IR recorder has a hole to patch for a split function.
+        if constexpr (!std::is_same_v<AsmT, X64Asm>) if (par_desc && par_desc->skel_ok) {
             uint32_t hpos = par_desc->hole_ir_pos;
             if (a.overflow || err_code != 0 || num_labels > FC_MAX_LABELS || num_gotos > FC_MAX_GOTOS ||
                 hpos + 3u > a.cap) {
