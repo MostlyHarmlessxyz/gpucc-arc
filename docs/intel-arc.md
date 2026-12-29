@@ -104,26 +104,34 @@ the selection.
 
 The native declaration pass first identifies common function signatures in
 parallel. Each candidate spans at most 128 tokens, with up to eight
-parameters and two pointer levels per type. An accepted header contains
-no internal semicolon or brace, so different workers can record the
+parameters and three pointer levels per type. The planner recognizes
+sign-first integer spellings such as `unsigned long long int` and
+distinguishes explicit `signed char` from plain `char`. An accepted header
+contains no internal semicolon or brace, so different workers can record the
 results in disjoint portions of a one-word-per-token buffer. Typedef
 lookup, type allocation and symbol registration still follow source order.
 The general parser handles unsupported syntax, unresolved types and waves
 without room for that buffer.
 
-The same prepass recognizes file-scope integer arrays with 64 to 4,096
-integer or character literals. D0 still resolves types, completes inferred
-lengths, checks the extent and reserves zeroed storage in source order.
-Only after every TU succeeds does a separate kernel write each accepted
-element to its own location. Expressions, designators, nested lists and
-other element types use the ordinary initializer. Both parser paths
-resolve plain character signedness and wide escapes before consuming
-the tokens.
+The same prepass recognizes file-scope tables with up to 4,096 integer
+or character literals, including optional unary signs. It handles flat
+arrays, complete rows of a rectangular matrix and records with two union
+fields initialized through their first integer members. Each literal
+records its distance to the outer brace and its element index. D0 checks
+the actual types, sizes and offsets, completes inferred lengths and
+reserves zeroed storage in source order. Only after every TU succeeds
+does a separate kernel write each element. Negation uses the literal's
+promoted type before conversion to the destination. Ragged rows,
+designators and compound expressions use the ordinary initializer.
 
 The SYCL declaration tests check inferred lengths, zero padding, late
 fallback to the general initializer and both plain character modes.
 An explicit file-scope array whose dimension or byte size would wrap
 the 32-bit layout fields is rejected before publishing an object.
+Nested structs share 2,048 scratch slots per worker. Only fields already
+parsed in the enclosing structs occupy slots during a nested definition.
+Exhaustion is an error. This also preserves the tail of large callback
+tables such as SQLite's 270-member extension API.
 
 The native workers use SIMD8. Each hardware thread has separate 128 KiB
 scratch and private stacks. The guards track them independently, with
@@ -151,8 +159,9 @@ the assembly line where each routine starts. Call targets separate
 routines, including compiler-generated clones. `load` and `store` count
 UGM instructions, with byte loads also listed under `byte`. `spill` and
 `fill` count annotated frame accesses, including register saves across
-calls. `stack` and `local` count call sites using the stack and local
-calling conventions. A site may execute many times or never execute.
+calls. `spill_B` and `fill_B` sum the encoded payload sizes of those
+instructions once per site. `stack` and `local` count call sites using the
+stack and local calling conventions. A site may execute many times or never execute.
 Use the stage timers to measure its effect on compilation.
 
 The native declaration image has exclusive access to its TU tables.
@@ -168,8 +177,11 @@ Ties select the earliest switch. Tag resolution and fragment boundaries
 stay in source order. The IR checker uses the same group size to validate
 branch destinations. The native parser also recognizes empty statements
 and discarded integer literals from disabled assertions directly in the
-block loop. It still evaluates calls and other expressions with side
-effects. Falling off the end of `int main` returns zero.
+block loop. A standalone direct call in a compound block goes straight
+to the call generator after checking for local shadowing and confirming
+the callee is a function. Indirect calls and expressions with postfix
+operators retain normal expression parsing. Falling off the end of
+`int main` returns zero.
 
 ### Stack recovery
 
@@ -214,12 +226,16 @@ number of local retries or a full replay. Both paths run on the GPU.
   No FP64 driver emulation is needed.
 * D follows reachable functions to a fixed point and sorts jobs by length.
   It can split large switches, braced `if` / `else if` chains and long
-  runs of assignments. The skeleton records the surrounding control flow
+  runs of assignments, as well as sequences of complete statements at
+  function scope. The skeleton records the surrounding control flow
   and visible locals. Once those snapshots are ready, fragments can run
   alongside ordinary functions. Each stitch group copies IR in source
   order and resolves branches, including named jumps between fragments.
-  A failed split that could have published symbols or data causes a fresh
-  declaration pass and a replay with the extended splitting rules disabled.
+  A sequence fragment ending in dead code before the last fragment
+  invalidates the split. This prevents the next fragment from emitting
+  unreachable calls. A failed split that could have published symbols or
+  data causes a fresh declaration pass and a replay with the extended
+  splitting rules disabled.
   Isolated switch failures still retry locally. Only identical optimized
   IR without relocations is eligible for sharing machine-code generation.
   Each emitted function keeps its own symbol and address.
@@ -384,6 +400,77 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## DG2 call frames and long-running tasks
+
+The comparison below uses `32ebd0b` and `ff558fe`. Both AOT builds use
+SIMD8 and 128 GRFs. Frame bytes sum the payloads of annotated instructions
+across the entire image. The last column is IGC's separate `.spill size`
+field. Neither quantity measures runtime memory traffic.
+
+| Image | Instructions | UGM loads | UGM stores | Spill bytes | Fill bytes | Scratch frame sum (B) |
+|---|---:|---:|---:|---:|---:|---:|
+| D0 before | 205,714 | 8,120 | 4,443 | 50,304 | 69,248 | 33,600 |
+| D0 after | 163,140 | 6,824 | 3,441 | 37,888 | 48,992 | 27,840 |
+| D1 before | 503,207 | 25,768 | 18,453 | 122,752 | 155,392 | 83,712 |
+| D1 after | 464,485 | 24,525 | 17,560 | 111,712 | 134,336 | 78,400 |
+
+In separate diagnostic images, device clock reads lowered to moves from
+`tm0.0`. Timestamps at top-level declaration boundaries attributed about
+46% of the `sqlite3.c` declaration loop to 5,497 already planned function
+headers out of 6,992 declarations. Two tree initializers accounted for
+about 30% of the loop in zlib's `trees.c`. The tree and CRC tables now
+use parallel writes. The complete `.data` sections of `trees.o` and
+`crc32.o` matched the earlier output byte for byte.
+
+The two D0 copies of `try_parse_fast_fnptr_field_dev` originally contained
+20,090 and 19,734 instructions. Native workers never create deferred
+structs. Removing that path and moving array dimension evaluation out
+of the common field routine leaves one 3,022-instruction routine and
+an 8,564-instruction evaluator. The build verified 16 guarded D0 frames
+and 41 guarded D1 frames with unchanged stack allocations.
+
+The old `gen_stmt`, `gen_assign` and `gen_binop` prologues each saved
+2,112 bytes of registers including the frame header. Standalone direct
+calls can now bypass those three entries. Timing individual tasks also
+identified `sqlite3Select` and `deflate` as the longest jobs in their
+respective second waves. Splitting complete statements gave four and
+five fragments respectively. SQLite used 171 fragments across 19
+functions and zlib used 17 across three, with no replay in either run.
+
+The uninstrumented AOT runs used the same workstation with the competing
+compute workload stopped. We ran the old and new versions in both orders,
+giving 40 daemon requests and ten fresh processes per version and workload.
+All runs completed in one wave and matched GCC. The pairs below give
+median / P95 compiler wall time in milliseconds including object writes
+and excluding linking.
+
+| Workload | Warm before | Warm after | New process before | New process after |
+|---|---:|---:|---:|---:|
+| C99 | 35.68 / 37.94 | 34.20 / 35.11 | 255.77 / 262.11 | 240.26 / 260.66 |
+| Kernel | 17.22 / 19.19 | 16.52 / 18.55 | 228.55 / 249.35 | 212.56 / 252.30 |
+| Inline asm | 15.31 / 16.39 | 15.08 / 16.26 | 229.14 / 242.92 | 210.36 / 254.89 |
+| Two PCHs | 11.40 / 13.91 | 11.23 / 12.73 | 211.56 / 229.02 | 202.97 / 235.24 |
+| zlib | 54.45 / 56.37 | 45.88 / 50.72 | 278.32 / 311.04 | 259.43 / 275.37 |
+| SQLite | 227.20 / 234.95 | 209.67 / 215.84 | 516.86 / 529.81 | 493.42 / 510.03 |
+
+Warm median time fell 7.72% on SQLite and 15.74% on zlib. On SQLite,
+D0 fell from 113.63 to 107.26 ms and D1 from 53.61 to 43.58 ms. On zlib,
+D0 fell from 14.65 to 10.96 ms and D1 from 18.20 to 13.64 ms. More
+fragments increased peak tracked USM by 9.19 MiB for SQLite and 0.86 MiB
+for zlib. New-process P95 rose for Kernel, inline assembly and two PCHs.
+With ten samples this percentile is the slowest observation.
+
+Changing the SQLite version string on each of 20 additional requests
+forced fresh preprocessing. Median / P95 wall time fell from
+332.14 / 368.73 to 319.92 / 340.59 ms. Each generated shell reported
+the new version and reproduced the reference query results.
+
+The corresponding CUDA 11.8 `sm_86` build passed the C99, kernel and
+inline assembly suites on an RTX 3090, plus all ten backend test groups
+including A/B/C. Its 13,925-byte preprocessor fixture matched the A750
+output. This run exercised the modified shared parser. The CUDA device
+images contained changes in both code and constant sections.
 
 ## DG2 instruction counts and parallel checks
 
@@ -709,9 +796,10 @@ The A750 port retains scalar type resolution and expression parsing.
 CUDA retains additional specialized warp paths and an optional Lean
 parser. The benchmark harness leaves the CUDA Lean parser disabled.
 Extended splitting requires a region covering at least half the function
-and a body of at least 3,600 tokens. Kernel-model code, inline assembly,
-packing pragmas, computed jumps and other unsupported constructs stay on
-the conservative path. Oversized unsplittable bodies can hit parser limits.
+and a body of at least 2,400 tokens. Kernel-model code, inline assembly,
+packing pragmas, computed jumps, `__builtin_constant_p` and other
+unsupported constructs stay on the conservative path. Oversized
+unsplittable bodies can hit parser limits.
 The type walker falls back to the ABI memory class when an aggregate
 exceeds its traversal limit. Interoperability beyond that limit is
 untested. The host linker can warn about unused declarations such as
