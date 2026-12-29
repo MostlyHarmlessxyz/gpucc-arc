@@ -2152,7 +2152,13 @@ GPUCC_INLINE bool layout_struct_fields_dev(
 // Exact C99-promotion zero-recursion integer constant expression evaluator for `[s, e)`:
 // Uses ConstEval::ce_int_lit_ct / ce_enum_ct / ce_apply_unary / ce_apply_binary for 100% bit-exact parity!
 // Handles INT, CHAR, SYM_ENUMVAL, (), unary + - ~ !, binary * / % + - << >> & ^ | (returns false on anything else).
-GPUCC_INLINE bool try_eval_simple_int_expr_dev(
+// Keep the expression stacks off the common function-pointer field path.
+#ifdef GPUCC_XE_NATIVE
+GPUCC_NOINLINE
+#else
+GPUCC_INLINE
+#endif
+bool try_eval_simple_int_expr_dev(
     const TokenStreamSoA& ts, const TuEnv& env, uint32_t s, uint32_t e, int64_t& out_val)
 {
     if (s >= e || e - s > 64u) return false;
@@ -2746,6 +2752,9 @@ static GPUCC_NOINLINE void ensure_type_complete(
         if (t.is_complete) t.size = et.size * t.array_len;
         return;
     }
+#ifndef GPUCC_XE_NATIVE
+    // Xe workers parse fields at the definition site. They never enqueue
+    // deferred structs, so no second copy of the field parser is needed.
     if ((t.kind == TY_STRUCT || t.kind == TY_UNION) && !t.is_complete && t.base > 0 && dscr && ts) {
         DeclScratchHdr* ds = (DeclScratchHdr*)dscr;
         if (!ds->deferred_structs) return;
@@ -2766,6 +2775,7 @@ static GPUCC_NOINLINE void ensure_type_complete(
         }
         layout_struct_fields_dev(env, tid, def.is_union != 0, (def.sflags & SF_PACKED) != 0, def.salign, true, def.pack_align);
     }
+#endif
 }
 
 GPUCC_INLINE bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_t lim) {
@@ -2821,6 +2831,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
 
     // Defer top-level struct/union definitions (including anonymous nested structs/unions & builtin sizeof!) to parallel Phase 3B-Struct!
     DeclScratchHdr* ds = (DeclScratchHdr*)cur.dscr;
+#ifndef GPUCC_XE_NATIVE
     if (depth <= 1 && env.serial() && ds && ds->deferred_structs && ds->deferred_struct_cnt &&
         !env.types[tid].is_complete && env.types[tid].base == 0) {
         uint32_t lb = cur.pos;
@@ -2868,6 +2879,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
         }
     }
 
+#endif
     cur.pos++; // consume '{'
 
     // Collect fields in per-worker VRAM scratchpad (zero 8KB stack array!)

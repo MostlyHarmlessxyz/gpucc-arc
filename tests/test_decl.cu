@@ -118,7 +118,7 @@ struct Symbols {
         const auto& type = types.at(sym.type_id);
         check(sym.section == SEC_DATA && sym.is_defined && sym.val >= 0 && type.align &&
               sym.val % type.align == 0 && size_t(sym.val) + type.size <= data.size() &&
-              offset + width <= type.size && width <= 8, "bad data layout for " + name);
+              size_t(offset) + width <= type.size && width <= 8, "bad data layout for " + name);
         uint64_t actual = 0;
         std::memcpy(&actual, data.data() + sym.val + offset, width);
         check(actual == expected, name + " at byte " + std::to_string(offset) + " expected " +
@@ -174,6 +174,58 @@ void check_literal_arrays(const Symbols& a, const Symbols& b) {
     b.bits("sparse", 517 * 4, 4, 77);
 }
 
+std::string table_initializers() {
+    std::string rows, pairs, negatives;
+    for (unsigned i = 0; i < 32; ++i) {
+        rows += "{" + std::to_string(i) + ",0xff00,'Z',},";
+        pairs += "{{" + std::to_string(256 + i) + ",},{" + std::to_string(i % 2 * 256) + "}},";
+        negatives += "-1u,-1,";
+    }
+    // A short row, a union designator or an expression forces late fallback.
+    return "typedef struct { union { unsigned short code; unsigned bits; } key;\n"
+           "                 union { _Bool set; unsigned long long raw; } value; } Entry;\n"
+           "unsigned short matrix[][3] = {" + rows + "};\n"
+           "unsigned short ragged[][3] = {" + rows + "{42}};\n"
+           "Entry pairs[] = {" + pairs + "};\n"
+           "Entry designated[] = {" + pairs + "{{9},{.raw=0x1122334455667788ULL}}};\n"
+           "unsigned long long negatives[] = {" + negatives + "};\n"
+           "unsigned long long calculated[] = {" + negatives + "-2 + 7};\n";
+}
+
+void check_tables(const Symbols& s) {
+    auto layout = [&](const std::string& name, uint32_t count, uint32_t stride) {
+        const auto& type = s.types.at(s.find(name).type_id);
+        check(type.kind == TY_ARRAY && type.is_complete && type.array_len == count &&
+              type.size == uint64_t(count) * stride, "table layout for " + name);
+    };
+    layout("matrix", 32, 6);
+    layout("ragged", 33, 6);
+    layout("pairs", 32, 16);
+    layout("designated", 33, 16);
+    layout("negatives", 64, 8);
+    layout("calculated", 65, 8);
+    for (uint32_t i = 0; i < 32; ++i) {
+        for (auto name : {"matrix", "ragged"}) {
+            s.bits(name, 6 * i, 2, i);
+            s.bits(name, 6 * i + 2, 2, 0xff00);
+            s.bits(name, 6 * i + 4, 2, 'Z');
+        }
+        for (auto name : {"pairs", "designated"}) {
+            s.bits(name, 16 * i, 2, 256 + i);
+            s.bits(name, 16 * i + 8, 8, i % 2);
+        }
+        for (auto name : {"negatives", "calculated"}) {
+            s.bits(name, 16 * i, 8, UINT32_MAX);
+            s.bits(name, 16 * i + 8, 8, UINT64_MAX);
+        }
+    }
+    s.bits("ragged", 32 * 6, 2, 42);
+    s.bits("ragged", 32 * 6 + 2, 4, 0);
+    s.bits("designated", 32 * 16, 2, 9);
+    s.bits("designated", 32 * 16 + 8, 8, 0x1122334455667788ULL);
+    s.bits("calculated", 64 * 8, 8, 5);
+}
+
 void test_small() {
     Project p;
     // Force late fallback for expressions and designators after the same long literal prefix.
@@ -211,10 +263,12 @@ unsigned char bytes[] = {)" + values + "'\\n','Z',};\n"
              "unsigned long long wide[] = {" + values + "0xfedcba9876543210ULL,};\n"
              "unsigned extent = sizeof(wide);\n"
              "unsigned sparse[] = {" + values + "[516]=300,77};\n";
+    chain += table_initializers();
     p.declare({source, p.write("chain.c", chain)});
 
     Symbols a(p, 0), b(p, 1);
     check_literal_arrays(a, b);
+    check_tables(b);
     const auto& rec = a.find("record");
     const auto& type = a.types.at(rec.type_id);
     check(type.kind == TY_STRUCT && type.size == 12 && type.align == 4 && type.members_count == 3 &&
@@ -281,6 +335,11 @@ void test_signatures(uint32_t flags) {
 typedef char Row[4];
 typedef int Handler(char);
 extern char *probe(char, Row, Handler);
+extern unsigned long long int ***widths(signed char a, unsigned char b, signed short int c,
+                                        unsigned short d, signed e, unsigned int f,
+                                        long long int g, unsigned long *const **h);
+extern short deeper(signed long count, unsigned ****ptr);
+extern long int reordered(short unsigned int n);
 static inline char **dispatch(char tag, Row line, Handler handler, long double total,
                               int key, float ratio, _Bool ok, void *ctx, ...) { return 0; }
 extern int nine(int a, int b, int c, int d, int e, int f, int g, int h, char last);
@@ -306,10 +365,13 @@ long long octets[] = {)" + chars + "};\n");
               "parameter " + std::to_string(i) + " expected '" + name + "'");
         return arg.type_id;
     };
-    auto pointee = [&](uint32_t id) {
-        const auto& ptr = s.types.at(id);
-        check(ptr.kind == TY_PTR, "expected pointer type");
-        return ptr.base;
+    auto pointee = [&](uint32_t id, unsigned depth = 1) {
+        for (unsigned i = 0; i < depth; ++i) {
+            const auto& ptr = s.types.at(id);
+            check(ptr.kind == TY_PTR, "expected pointer type");
+            id = ptr.base;
+        }
+        return id;
     };
 
     uint32_t ch = flags & CF_UNSIGNED_CHAR ? TID_U8 : TID_I8;
@@ -317,6 +379,12 @@ long long octets[] = {)" + chars + "};\n");
     check(s.find("probe", SYM_FUNC).linkage == LINK_EXTERN && !s.find("probe", SYM_FUNC).is_defined &&
           pointee(probe.base) == ch && param(probe, 0, "") == ch && param(probe, 1, "") == probe.base &&
           pointee(param(probe, 2, "")) == s.find("Handler", SYM_TYPEDEF).type_id, "prototype parameter decay");
+    const auto& widths = function("widths", 8);
+    check(pointee(widths.base, 3) == TID_U64 && param(widths, 0, "a") == TID_I8 &&
+          param(widths, 1, "b") == TID_U8 && param(widths, 2, "c") == TID_I16 &&
+          param(widths, 3, "d") == TID_U16 && param(widths, 4, "e") == TID_I32 &&
+          param(widths, 5, "f") == TID_U32 && param(widths, 6, "g") == TID_I64 &&
+          pointee(param(widths, 7, "h"), 3) == TID_U64, "integer widths and triple pointers");
     const auto& fn = function("dispatch", 8, true);
     check(pointee(fn.base) == probe.base && param(fn, 0, "tag") == ch && param(fn, 1, "line") == probe.base &&
           param(fn, 2, "handler") == param(probe, 2, "") && param(fn, 3, "total") == TID_F80 &&
@@ -329,6 +397,11 @@ long long octets[] = {)" + chars + "};\n");
 
     // Each header only becomes ineligible after a valid prefix. A rejected
     // signature must leave all its parameters for the general parser.
+    const auto& deeper = function("deeper", 2);
+    check(deeper.base == TID_I16 && param(deeper, 0, "count") == TID_I64 &&
+          pointee(param(deeper, 1, "ptr"), 4) == TID_U32, "fourth pointer level");
+    const auto& reordered = function("reordered", 1);
+    check(reordered.base == TID_I64 && param(reordered, 0, "n") == TID_U16, "reordered specifiers");
     const auto& nine = function("nine", 9);
     check(nine.base == TID_I32 && param(nine, 7, "h") == TID_I32 && param(nine, 8, "last") == ch,
           "ninth parameter");
@@ -339,7 +412,7 @@ long long octets[] = {)" + chars + "};\n");
     const auto& weak = function("optional", 1);
     check(s.find("optional", SYM_FUNC).is_weak && weak.base == ch && param(weak, 0, "tag") == ch,
           "trailing weak attribute");
-    check(params.size() == 25, "unexpected speculative parameter allocations");
+    check(params.size() == 36, "unexpected speculative parameter allocations");
 }
 
 std::string int_fields(unsigned count) {

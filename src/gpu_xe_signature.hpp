@@ -11,7 +11,7 @@ struct XeSignature {
 // each parameter use one byte each for type (or typedef marker),
 // pointer depth, name offset and typedef offset. Offsets fit in 7 bits.
 constexpr uint32_t signature_span = 128;
-constexpr uint32_t max_params = 8, max_stars = 2;
+constexpr uint32_t max_params = 8, max_stars = 3;
 constexpr uint32_t signature_bit = 1u << 31;
 constexpr uint32_t variadic_bit = 1u << 12;
 
@@ -45,10 +45,34 @@ inline bool plan_signature(const TokenStreamSoA& ts, uint32_t start, uint32_t co
             case TK_FLOAT_KW: case TK_FLOAT32: part.base = TID_F32; break;
             case TK_DOUBLE: case TK_FLOAT64: case TK_FLOAT32X: part.base = TID_F64; break;
             case TK_FLOAT64X: part.base = TID_F80; break;
-            case TK_LONG:
-                part.base = TID_I64;
-                if (cur.kind(1) == TK_DOUBLE) { part.base = TID_F80; ++cur.pos; }
+            case TK_SIGNED: case TK_UNSIGNED: case TK_SHORT: case TK_LONG: {
+                const bool uns = kind == TK_UNSIGNED;
+                const bool sign = uns || kind == TK_SIGNED;
+                // Consume only standard sign-first spellings. Other orders
+                // leave an extra keyword and fail the enclosing match.
+                const uint8_t width = cur.kind(sign);
+                if (width == TK_LONG) {
+                    cur.pos += sign;
+                    if (!sign && cur.kind(1) == TK_DOUBLE) {
+                        ++cur.pos;
+                        part.base = TID_F80;
+                        break;
+                    }
+                    if (cur.kind(1) == TK_LONG) ++cur.pos;
+                    part.base = uns ? TID_U64 : TID_I64;
+                } else if (width == TK_SHORT) {
+                    cur.pos += sign;
+                    part.base = uns ? TID_U16 : TID_I16;
+                } else if (width == TK_CHAR_KW) {
+                    ++cur.pos;
+                    part.base = uns ? TID_U8 : TID_I8;
+                    break;
+                } else {
+                    part.base = uns ? TID_U32 : TID_I32;
+                }
+                if (cur.kind(1) == TK_INT_KW) ++cur.pos;
                 break;
+            }
             case TK_IDENT:
                 if (segment(cur.tok_val())) return false;
                 part.base = TID_FIRST_CUSTOM;
