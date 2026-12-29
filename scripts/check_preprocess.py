@@ -52,6 +52,19 @@ def suites(temp):
     # normally define __GNUC__ or __GNUC_MINOR__ in userspace mode.
     version = run(["gcc", "-dumpfullversion"]).stdout.decode().strip().split(".")
     defines = ["-D__GNUC__=" + version[0], "-D__GNUC_MINOR__=" + version[1]]
+    probe = temp / "limits.c"
+    probe.write_text(
+        "#include <limits.h>\n"
+        "_Static_assert(INT_MAX == 2147483647, \"limits\");\n"
+        "_Static_assert(__ATOMIC_RELAXED == 0 && __ATOMIC_CONSUME == 1 && "
+        "__ATOMIC_ACQUIRE == 2 && __ATOMIC_RELEASE == 3 && "
+        "__ATOMIC_ACQ_REL == 4 && __ATOMIC_SEQ_CST == 5, \"atomic orders\");\n"
+    )
+    for mode in MODES:
+        for flags in [[], ["-nostdinc"]]:
+            preprocessed = temp / "limits.i"
+            run([binary(mode), "-E", *flags, *defines, probe, "-o", preprocessed])
+            run(["gcc", "-fsyntax-only", preprocessed])
     for name in ("c99_torture", "kernel_features_test", "asm_torture"):
         flags = ["-funsigned-char"] if name == "kernel_features_test" else []
         src = ROOT / "tests" / (name + ".c")

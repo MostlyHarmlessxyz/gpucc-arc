@@ -26,6 +26,12 @@
 #define LLONG_MAX   9223372036854775807LL
 #define ULLONG_MAX  18446744073709551615ULL
 
+#ifndef __GPUCC_NOSTDINC__
+// glibc checks this guard before looking for another compiler limits.h.
+#if defined(__GNUC__) && !defined(_GCC_LIMITS_H_)
+#define _GCC_LIMITS_H_ 1
+#endif
 #include_next <limits.h>
+#endif
 
 #endif

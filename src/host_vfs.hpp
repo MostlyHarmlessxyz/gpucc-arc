@@ -1797,6 +1797,7 @@ struct HostVfsBuilder {
 
         std::string pd;
         pd.reserve(4096);
+        if (nostdinc) pd += "#define __GPUCC_NOSTDINC__ 1\n";
         pd += "#define __STDC__ 1\n";
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
@@ -1819,6 +1820,12 @@ struct HostVfsBuilder {
             "#define __ORDER_BIG_ENDIAN__ 4321\n"
             "#define __BYTE_ORDER__ 1234\n"
             "#define __FLOAT_WORD_ORDER__ 1234\n"
+            "#define __ATOMIC_RELAXED 0\n"
+            "#define __ATOMIC_CONSUME 1\n"
+            "#define __ATOMIC_ACQUIRE 2\n"
+            "#define __ATOMIC_RELEASE 3\n"
+            "#define __ATOMIC_ACQ_REL 4\n"
+            "#define __ATOMIC_SEQ_CST 5\n"
             "#define __SIZEOF_POINTER__ 8\n"
             "#define __SIZEOF_LONG__ 8\n"
             "#define __SIZEOF_LONG_LONG__ 8\n"
