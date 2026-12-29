@@ -258,6 +258,44 @@ void alias_targets() {
     b.check();
 }
 
+void reuse_scratch() {
+    Batch b(2);
+    b.add(0, "entry", 0, true, [](Tokens& s) { s.call("helper"); });
+    b.add(0, "helper", 1, true, [](Tokens&) {});
+    b.add(0, "dead", 1, false, [](Tokens&) {});
+    b.add(1, "main", 0, true, [](Tokens&) {});
+    auto ts = b.wave.stream(), pts = b.pch.stream();
+    gpu::DeviceBuffer<TuDesc> dt;
+    gpu::DeviceBuffer<TuEnv> de;
+    gpu::DeviceBuffer<SymRec> ds;
+    gpu::DeviceBuffer<FuncJob> dr, jobs;
+    gpu::DeviceBuffer<uint32_t> dc;
+    gpu::DeviceBuffer<int32_t> dh;
+    auto* d_syms = upload(ds, b.syms);
+    auto* d_hashes = upload(dh, b.hashes);
+    for (uint32_t t = 0; t < b.n; ++t) {
+        b.envs[t].syms = d_syms + size_t(t) * Batch::sym_cap;
+        b.envs[t].sym_hash = d_hashes + size_t(t) * TU_SYM_HASH_CAP;
+    }
+    auto* tus = upload(dt, b.tus);
+    auto* envs = upload(de, b.envs);
+    auto* raw = upload(dr, b.raw);
+    auto* counts = upload(dc, b.counts);
+    gpu::ReachScratch scratch;
+    uint32_t first = gpu::compact_live(ts, pts, tus, envs, b.n, Batch::sym_cap,
+                                       raw, counts, Batch::job_cap, jobs, scratch);
+    if (first != b.live.size()) throw std::runtime_error("unexpected first reachability count");
+    upload(dt, b.tus);
+    upload(ds, b.syms);
+    const auto before = gpu::allocation_stats();
+    uint32_t second = gpu::compact_live(ts, pts, tus, envs, b.n, Batch::sym_cap,
+                                        raw, counts, Batch::job_cap, jobs, scratch);
+    const auto after = gpu::allocation_stats();
+    if (second != first) throw std::runtime_error("unexpected second reachability count");
+    if (after.allocations != before.allocations || after.releases != before.releases)
+        throw std::runtime_error("steady-state reachability performed USM allocations or releases");
+}
+
 } // namespace
 
 int main() try {
@@ -271,6 +309,7 @@ int main() try {
     redefinition();
     alias_targets();
     graphs();
+    reuse_scratch();
     puts("SYCL reachability tests passed");
     return 0;
 } catch (const std::exception& e) {

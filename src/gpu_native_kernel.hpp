@@ -9,6 +9,7 @@ namespace gpu {
 // ocloc native images use the same queue, context and event timer as SYCL kernels.
 class NativeKernel {
     sycl::kernel kernel_;
+    mutable DeviceBuffer<uint8_t> args_;
 
     static sycl::kernel load(const unsigned char* bytes, size_t size, const char* entry) {
         if (!bytes || !size || !entry || !*entry)
@@ -61,12 +62,18 @@ public:
         }));
     }
 
+    void release_args() const { args_.release(); }
+
     template<class Work>
     void run(const Work& work, size_t workers) const {
         static_assert(std::is_trivially_copyable_v<Work>);
-        DeviceBuffer<Work> args;
-        gpu::memcpy(args.ensure(1), &work, sizeof(work));
-        launch(args.data(), workers);
+        static_assert(alignof(Work) <= 64);
+        if (!workers) return;
+        // The runtime queue is in-order, so this upload cannot overwrite
+        // arguments still being read by an earlier submission of this kernel.
+        auto* dst = args_.ensure(sizeof(Work));
+        gpu::memcpy(dst, &work, sizeof(Work));
+        launch(dst, workers);
     }
 };
 

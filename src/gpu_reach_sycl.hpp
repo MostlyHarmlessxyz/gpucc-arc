@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "sycl_d.hpp"
 #include "gpu_types.cuh"
 #include "gpu_alias.cuh"
 #include "gpu_algorithms.hpp"
@@ -78,17 +79,17 @@ namespace gpu {
 
 inline uint32_t compact_live(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, TuDesc* tus,
                              TuEnv* envs, uint32_t n, uint32_t max_syms, const FuncJob* raw,
-                             const uint32_t* counts, uint32_t job_cap, DeviceBuffer<FuncJob>& jobs) {
+                             const uint32_t* counts, uint32_t job_cap, DeviceBuffer<FuncJob>& jobs,
+                             ReachScratch& scratch) {
     if (!n) return 0;
     if (!tus || !envs || !counts || (job_cap && !raw))
         throw std::invalid_argument("missing reachability storage");
     checked_offset(job_cap, UINT32_MAX >> reach::slot_shift);
     const uint32_t slots = checked_offset(checked_mul(n, job_cap));
     const sycl::nd_range<1> groups(size_t(n) * reach::group_size, reach::group_size);
-    DeviceBuffer<uint32_t> symbols, frontier, status, offsets;
-    auto* map = symbols.ensure(checked_mul(n, max_syms));
-    auto* work = frontier.ensure(slots);
-    auto* tail = status.ensure(2);
+    auto* map = scratch.symbols.ensure(checked_mul(n, max_syms));
+    auto* work = scratch.frontier.ensure(slots);
+    auto* tail = scratch.status.ensure(2);
     auto& q = queue();
     q.fill(tail, 0u, 2);
     KernelTimer::record(q.parallel_for<reach::Seed>(groups,
@@ -172,9 +173,8 @@ inline uint32_t compact_live(const TokenStreamSoA& ts, const TokenStreamSoA& pch
         head = end;
         gpu::memcpy(&end, tail, sizeof(end));
     }
-    frontier.release();
 
-    auto* starts = offsets.ensure(size_t(n) + 1);
+    auto* starts = scratch.offsets.ensure(size_t(n) + 1);
     q.fill(starts + n, 0u, 1);
     KernelTimer::record(q.parallel_for<reach::Prune>(groups,
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -198,8 +198,7 @@ inline uint32_t compact_live(const TokenStreamSoA& ts, const TokenStreamSoA& pch
         uint32_t count = sycl::reduce_over_group(it.get_group(), local, sycl::plus<uint32_t>());
         if (!tid) starts[tu] = count;
     }));
-    AlgorithmScratch scratch;
-    exclusive_scan(q, scratch, starts, starts, size_t(n) + 1);
+    exclusive_scan(q, scratch.scan, starts, starts, size_t(n) + 1);
     uint32_t total;
     gpu::memcpy(&total, starts + n, sizeof(total));
     auto* out = jobs.ensure(total);
@@ -234,6 +233,13 @@ inline uint32_t compact_live(const TokenStreamSoA& ts, const TokenStreamSoA& pch
         }
     })));
     return total;
+}
+
+inline uint32_t compact_live(const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, TuDesc* tus,
+                             TuEnv* envs, uint32_t n, uint32_t max_syms, const FuncJob* raw,
+                             const uint32_t* counts, uint32_t job_cap, DeviceBuffer<FuncJob>& jobs) {
+    ReachScratch scratch;
+    return compact_live(ts, pch_ts, tus, envs, n, max_syms, raw, counts, job_cap, jobs, scratch);
 }
 
 } // namespace gpu

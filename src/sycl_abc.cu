@@ -104,14 +104,19 @@ static void reject(GpuArchMode mode, uint32_t index, const FuncJob& job) {
 struct Plan {
     DeviceBuffer<uint64_t> spans;
     DeviceBuffer<uint32_t> order;
+    DeviceBuffer<uint32_t> status, sorting;
     uint32_t functions = 0;
     size_t code_size = 0, reloc_count = 0;
+    bool sorted = false;
 
     // Keep the ELF jobs in TU/source order. Only C uses a separate
     // length-sorted schedule. Like the CUDA experiments, emit all definitions.
-    void build(GpuArchMode mode, d::Batch& batch, TuDesc* tus, uint32_t n) {
+    void build(GpuArchMode mode, d::Batch& batch, TuDesc* tus, uint32_t n, AlgorithmScratch& scratch) {
+        functions = 0;
+        code_size = 0;
+        reloc_count = 0;
+        sorted = false;
         auto& q = queue();
-        AlgorithmScratch scratch;
         auto* counts = batch.counts.data();
         checked_offset(checked_mul(n, batch.job_cap));
         exclusive_scan(q, scratch, counts, counts, size_t(n) + 1);
@@ -120,7 +125,6 @@ struct Plan {
         const auto* raw = batch.raw.data();
         auto* jobs = batch.jobs.ensure(functions);
         auto* envs = batch.envs.data();
-        DeviceBuffer<uint32_t> status, sorting;
         auto* bad = status.ensure(1);
         q.fill(bad, UINT32_MAX, 1);
         const bool sort = mode == ARCH_C_FUNC_DIRECT && functions;
@@ -159,7 +163,6 @@ struct Plan {
             throw std::runtime_error(stage(mode) + " TU " + std::to_string(failed) +
                                      " file-scope assembly requires --arch=D");
         if (!functions) return;
-        batch.raw.release();
         exclusive_scan(q, scratch, bytes, bytes, slots);
         exclusive_scan(q, scratch, reloc, reloc, slots);
         gpu::memcpy(&code_size, bytes + functions, sizeof(code_size));
@@ -169,30 +172,45 @@ struct Plan {
         if (sort) {
             radix_sort_pairs(q, scratch, keys, keys + size_t(functions) * 2, keys + functions,
                              order.ensure(functions), functions, 0, 32, true);
+            sorted = true;
         }
     }
 };
 
+struct Workspace {
+    d::Batch batch;
+    d::EmitScratch emit_scratch;
+    Plan plan;
+    DeviceBuffer<uint8_t> text;
+    DeviceBuffer<RelocRec> relocs;
+    DeviceBuffer<uint32_t> status;
+    DeviceBuffer<Worker> storage;
+    AlgorithmScratch scratch;
+};
+
+static std::unique_ptr<Workspace> workspace;
+
 static void generate(GpuArchMode mode, const TokenStreamSoA& ts, const TuDesc* tus, uint32_t n,
-                     d::Batch& batch, const Plan& plan, uint8_t* code, RelocRec* relocs) {
+                     Workspace& ws, uint8_t* code, RelocRec* relocs) {
+    auto& batch = ws.batch;
+    const auto& plan = ws.plan;
     const uint32_t functions = plan.functions;
     if (!functions) return;
     const auto* bytes = plan.spans.data();
     const auto* positions = bytes + size_t(functions) + 1;
-    const auto* order = plan.order.data();
+    const auto* order = plan.sorted ? plan.order.data() : nullptr;
     auto* envs = batch.envs.data();
     auto* jobs = batch.jobs.data();
-    DeviceBuffer<uint32_t> status;
-    auto* first = status.ensure(1);
+    auto* first = ws.status.ensure(1);
     queue().fill(first, UINT32_MAX, 1);
     // A assigns a whole TU to one item. B assigns it to a full subgroup,
     // and C assigns each item one function from the descending length order.
     constexpr size_t width = 16;
     const size_t lanes = mode == ARCH_B_TU_WARP ? width : 1;
     const size_t tasks = order ? functions : n;
-    const size_t groups = worker_count(tasks, lanes, width, 0, sizeof(Worker) * lanes);
-    DeviceBuffer<Worker> storage;
-    auto* pool = storage.ensure(checked_mul(groups, lanes));
+    const size_t groups = worker_count(tasks, lanes, width, 0, sizeof(Worker) * lanes, false,
+                                       checked_bytes<Worker>(ws.storage.capacity()));
+    auto* pool = ws.storage.ensure(checked_mul(groups, lanes));
     KernelTimer::record(queue().parallel_for<Compile>(sycl::nd_range<1>(groups * lanes, lanes),
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto& worker = pool[it.get_global_linear_id()];
@@ -228,30 +246,35 @@ static void generate(GpuArchMode mode, const TokenStreamSoA& ts, const TuDesc* t
 
 static void run(GpuArchMode mode, const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
                 CompileProfile& prof, CompiledObjResult& out) {
-    d::Batch batch;
+    if (!workspace) workspace = std::make_unique<Workspace>();
+    auto& ws = *workspace;
     {
         KernelTimer timer;
-        batch.declare(ts, tus, n, CF_NONE);
+        ws.batch.declare(ts, tus, n, CF_NONE);
         prof.gpu_decl_pass_ms = timer.finish();
     }
-    DeviceBuffer<uint8_t> text;
-    DeviceBuffer<RelocRec> relocs;
     {
-        Plan plan;
-        {
-            KernelTimer timer;
-            plan.build(mode, batch, tus, n);
-            prof.total_funcs = plan.functions;
-            prof.gpu_func_sort_ms = timer.finish();
-        }
         KernelTimer timer;
-        generate(mode, ts, tus, n, batch, plan, text.ensure(plan.code_size), relocs.ensure(plan.reloc_count));
+        ws.plan.build(mode, ws.batch, tus, n, ws.scratch);
+        prof.total_funcs = ws.plan.functions;
+        prof.gpu_func_sort_ms = timer.finish();
+    }
+    {
+        KernelTimer timer;
+        generate(mode, ts, tus, n, ws, ws.text.ensure(ws.plan.code_size),
+                 ws.relocs.ensure(ws.plan.reloc_count));
         prof.gpu_func_parse_ir_ms = timer.finish();
     }
-    d::emit(batch, ts, {}, tus, n, prof.total_funcs, text.data(), relocs.data(), out, prof);
+    d::emit(ws.batch, ts, {}, tus, n, prof.total_funcs, ws.text.data(), ws.relocs.data(),
+            out, prof, ws.emit_scratch);
 }
 
 } // namespace gpu::direct
+
+void gpu_arch_abc_release_pool() {
+    gpu::direct::workspace.reset();
+    gpu::d::release_native_decl_args();
+}
 
 void gpu_run_backend_arch_a(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
                             CompileProfile& prof, CompiledObjResult& out) {

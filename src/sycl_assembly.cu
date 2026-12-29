@@ -10,15 +10,10 @@ struct Assembly {
     std::shared_ptr<std::vector<char>> pch;
 };
 
-namespace {
-constexpr uint32_t width = 128;
-class CountAssembly;
-class PackAssembly;
-
-struct Size {
+struct AssemblySize {
     size_t funcs, aliases, ops, names, text;
 
-    void append(const Size& other) {
+    void append(const AssemblySize& other) {
         funcs = checked_offset(checked_add(funcs, other.funcs));
         aliases = checked_offset(checked_add(aliases, other.aliases));
         ops = checked_offset(checked_add(ops, other.ops));
@@ -27,11 +22,19 @@ struct Size {
     }
 };
 
-struct Plan {
-    Size count;
+struct AssemblyPlan {
+    AssemblySize count;
     uint32_t mode, flags, top;
     bool invalid;
 };
+
+namespace {
+constexpr uint32_t width = 128;
+class CountAssembly;
+class PackAssembly;
+
+using Size = AssemblySize;
+using Plan = AssemblyPlan;
 
 struct Packed {
     host_asm::MiniFuncDesc* funcs;
@@ -309,15 +312,15 @@ void capture_full(Assembly& all, uint32_t t, const Input& in, const TokenStreamS
 } // namespace
 
 std::shared_ptr<Assembly> capture_assembly(const Batch& batch, const Program& program,
-        const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* tus, uint32_t n) {
+        const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* tus, uint32_t n,
+        AssemblyScratch& scratch) {
     if (!n) return {};
     if (!tus || batch.envs.capacity() < n || !ts.d_src)
         throw std::invalid_argument("invalid assembly batch");
     Input in{batch.envs.data(), tus, batch.jobs.data(), program.meta.data(), program.ops.data(),
              std::min(batch.jobs.capacity(), program.meta.capacity()), program.ops.capacity(),
              ts.d_src, ts.src_size, pch_ts.src_size};
-    DeviceBuffer<Plan> storage;
-    auto* plan = storage.ensure(n);
+    auto* plan = scratch.storage.ensure(n);
     const sycl::nd_range<1> groups(size_t(n) * width, width);
     KernelTimer::record(queue().parallel_for<CountAssembly>(groups,
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { gather<false>(it, in, plan, {}); }));
@@ -339,12 +342,9 @@ std::shared_ptr<Assembly> capture_assembly(const Batch& batch, const Program& pr
     }
     if (mini.tus.empty()) return result->full.empty() ? nullptr : result;
     gpu::memcpy(plan, host.data(), checked_bytes<Plan>(n));
-    DeviceBuffer<host_asm::MiniFuncDesc> funcs;
-    DeviceBuffer<host_asm::MiniAliasDesc> aliases;
-    DeviceBuffer<IrOp> ops;
-    DeviceBuffer<char> names, text;
-    Packed out{funcs.ensure(size.funcs), aliases.ensure(size.aliases), ops.ensure(size.ops),
-               names.ensure(size.names), text.ensure(size.text)};
+    Packed out{scratch.funcs.ensure(size.funcs), scratch.aliases.ensure(size.aliases),
+               scratch.ops.ensure(size.ops), scratch.names.ensure(size.names),
+               scratch.text.ensure(size.text)};
     KernelTimer::record(queue().parallel_for<PackAssembly>(groups,
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { gather<true>(it, in, plan, out); }));
     download(mini.funcs, out.funcs, size.funcs);
@@ -353,6 +353,12 @@ std::shared_ptr<Assembly> capture_assembly(const Batch& batch, const Program& pr
     download(mini.strs, out.names, size.names);
     download(mini.asms, out.text, size.text);
     return result;
+}
+
+std::shared_ptr<Assembly> capture_assembly(const Batch& batch, const Program& program,
+        const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, const TuDesc* tus, uint32_t n) {
+    AssemblyScratch scratch;
+    return capture_assembly(batch, program, ts, pch_ts, tus, n, scratch);
 }
 
 void finish_assembly(std::shared_ptr<Assembly> inputs, CompiledObjResult& out) {

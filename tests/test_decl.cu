@@ -695,6 +695,26 @@ void test_pch() {
     }
 }
 
+void test_workspace_reuse() {
+    Project p;
+    const auto a = p.write("a.c", "static int helper(int x) { return x + 1; }\n"
+                                  "int entry(int x) { return helper(x); }\n");
+    const auto b = p.write("b.c", "int other(int x) { return x * 2; }\n");
+    p.declare({a, b});
+    const uint32_t first = p.batch.select(p.ts, p.tus.data(), 2);
+    check(first == 3, "expected 3 live functions on first declaration wave");
+    std::vector<TuDesc> desc = read_device(p.tus.data(), 2);
+    for (auto& td : desc) td.error_code = 0;
+    gpu::memcpy(p.tus.data(), desc.data(), gpu::checked_bytes<TuDesc>(2));
+    const auto before = gpu::allocation_stats();
+    p.batch.declare(p.ts, p.tus.data(), 2, CF_NONE);
+    const uint32_t second = p.batch.select(p.ts, p.tus.data(), 2);
+    const auto after = gpu::allocation_stats();
+    check(second == first, "expected matching live function count on second declaration wave");
+    check(after.allocations == before.allocations && after.releases == before.releases,
+          "steady-state declaration and reachability wave performed USM allocations or releases");
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -708,6 +728,7 @@ int main(int argc, char** argv) try {
     test_registration();
     test_full_type_pool();
     test_declaration_limits();
+    test_workspace_reuse();
     if (argc == 1) test_pch();
     puts("D0 declaration tests passed");
     return 0;

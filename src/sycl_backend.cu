@@ -8,6 +8,7 @@ struct Pipeline {
     Batch batch;
     Program program;
     MachineCode code;
+    AssemblyScratch assembly_scratch;
     std::unique_ptr<ParsedWave> parsed;
     bool restored = false;
 };
@@ -18,6 +19,8 @@ static std::unique_ptr<Pipeline> pipeline;
 
 void gpu_arch_d_release_pool() {
     gpu::d::pipeline.reset();
+    gpu::d::release_native_decl_args();
+    gpu::d::release_native_parse_args();
 }
 
 bool gpu_restore_parsed_wave(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, CompileProfile& prof,
@@ -83,7 +86,7 @@ void gpu_run_backend_arch_d(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
     prof.total_funcs = functions;
     code.lower(batch, program, n, functions, prof);
     gpu::KernelTimer assembly_timer;
-    auto assembly = capture_assembly(batch, program, ts, headers, tus, n);
+    auto assembly = capture_assembly(batch, program, ts, headers, tus, n, pipeline->assembly_scratch);
     const double assembly_ms = assembly_timer.finish();
     emit(batch, ts, headers, tus, n, functions, code.text.data(), code.relocs.data(), out, prof, code.scratch);
     prof.gpu_elf_build_ms += assembly_ms;

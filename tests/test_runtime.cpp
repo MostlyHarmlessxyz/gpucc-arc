@@ -89,6 +89,8 @@ static void test_budget() {
     auto* device = gpu::malloc_device<uint8_t>(budget - 1, 256);
     check((uintptr_t)device % 256 == 0, "explicit device alignment");
     check(gpu::memory_budget().available_bytes == 0, "aligned allocation budget");
+    check(gpu::worker_count(50, 256, 32, 0, budget / 4, false, budget) == 4,
+          "worker scratch budget credits reusable workspace");
     expect_error<gpu::MemoryError>([] { gpu::malloc_device<uint8_t>(1); }, "VRAM budget");
     check(gpu::memory_budget().allocated_bytes == budget, "failed allocation accounting");
     auto* host = gpu::malloc_host<int>(16);
@@ -107,11 +109,18 @@ static void test_transfers() {
     check(gpu::memory_budget().allocated_bytes == 0, "host allocation charged to VRAM");
     check((uintptr_t)host % 256 == 0, "host alignment");
     {
+        const auto start_stats = gpu::allocation_stats();
         gpu::DeviceBuffer<int> buffer;
         int* dev = buffer.ensure(count);
+        const auto after_alloc = gpu::allocation_stats();
+        check(after_alloc.allocations == start_stats.allocations + 1 &&
+              after_alloc.releases == start_stats.releases, "allocation stats after initial ensure");
         check(sycl::get_pointer_type(dev, gpu::queue().get_context()) == sycl::usm::alloc::device, "device USM");
         check((uintptr_t)dev % 64 == 0, "device alignment");
         check(buffer.ensure(1) == dev && buffer.capacity() == count, "workspace reuse");
+        const auto after_reuse = gpu::allocation_stats();
+        check(after_reuse.allocations == after_alloc.allocations &&
+              after_reuse.releases == after_alloc.releases, "allocation stats unchanged on reuse");
         check(gpu::memory_budget().allocated_bytes == bytes, "device allocation accounting");
         gpu::memset(dev, 0x7b, bytes);
         gpu::memcpy(host, dev, bytes);
@@ -132,6 +141,9 @@ static void test_transfers() {
         buffer.ensure(count * 2);
         check(buffer.capacity() == count * 2 && gpu::memory_budget().allocated_bytes == bytes * 2,
               "workspace growth");
+        const auto after_grow = gpu::allocation_stats();
+        check(after_grow.allocations == after_alloc.allocations + 1 &&
+              after_grow.releases == after_alloc.releases + 1, "allocation stats after growth");
         gpu::queue().memset(buffer.data(), 0x42, bytes);
         gpu::queue().memcpy(host, buffer.data(), bytes);
     }

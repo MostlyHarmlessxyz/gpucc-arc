@@ -370,6 +370,7 @@ struct DaemonState {
         invalidate_vram_caches();
         gpu_frontend_release_cache();
         gpu_arch_d_release_pool();
+        gpu_arch_abc_release_pool();
         wave.release();
         vfs_slab.release();
     }
@@ -646,6 +647,7 @@ struct CompileRequest {
         gpu_release_multi_pch(local_pch_ctx);
         gpu_frontend_release_cache();
         gpu_arch_d_release_pool();
+        gpu_arch_abc_release_pool();
         wave().release();
     }
 
@@ -701,6 +703,9 @@ struct CompileRequest {
         }
 #endif
         gpu_arch_d_release_pool();
+#ifdef GPUCC_SYCL
+        gpu_arch_abc_release_pool();
+#endif
         gpu_frontend_release_cache();
         HostVfsBuilder::free_gpu(vfs);
     } catch (const std::exception& e) {

@@ -581,6 +581,16 @@ void reject(const FuncJob& job, const Failure& failure) {
 
 } // namespace
 
+#ifdef GPUCC_XE_MODULES
+static const NativeKernel* parse_kernel_instance = nullptr;
+#endif
+
+void release_native_parse_args() {
+#ifdef GPUCC_XE_MODULES
+    if (parse_kernel_instance) parse_kernel_instance->release_args();
+#endif
+}
+
 void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
                     uint32_t n, uint32_t functions, bool allow_native, bool expand_splits) {
     capacity = 0;
@@ -614,13 +624,10 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     match_pairs(ts);
     match_pairs(pch_ts);
 
-    DeviceBuffer<Failure> errors;
     auto* status = errors.ensure(functions);
-    DeviceBuffer<SplitPlan> plans;
     auto* plan = plans.ensure(functions);
     constexpr size_t width = 128;
     const bool small = functions <= width;
-    DeviceBuffer<uint32_t> sorter;
     auto* lengths = small ? nullptr : sorter.ensure(checked_mul(functions, 3));
     auto* ordinals = small ? nullptr : lengths + functions;
     const sycl::nd_range<1> by_function(size_t(functions) * width, width);
@@ -668,7 +675,6 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     std::vector<Failure> failed(functions);
     const size_t status_bytes = checked_bytes<Failure>(functions);
     {
-        AlgorithmScratch scratch;
         KernelTimer sort_timer;
         auto& q = queue();
         if (small) {
@@ -684,7 +690,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             }));
         } else {
             const unsigned bits = 32u - gpu::leading_zeros(max_length);
-            radix_sort_pairs(q, scratch, lengths, ordinals + functions, ordinals, sorted,
+            radix_sort_pairs(q, sort_scratch, lengths, ordinals + functions, ordinals, sorted,
                              functions, 0, bits, true);
         }
         // finish drains this in-order queue but times only the sort kernels.
@@ -699,7 +705,6 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             throw;
         }
     }
-    sorter.release();
     auto check = [&] {
         for (uint32_t j = 0; j < functions; ++j)
             if (failed[j].code) reject(host[j], failed[j]);
@@ -738,11 +743,6 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         }
     }
 
-    DeviceBuffer<ParFuncDesc> descriptors;
-    DeviceBuffer<ParChunkResult> parts;
-    DeviceBuffer<IrOp> scratch_ir;
-    DeviceBuffer<Task> list;
-    DeviceBuffer<uint8_t> needs_retry;
     const size_t num_parts = chunks.size();
     // Long ordinary functions must not delay the launch of a large
     // switch's children. Publish just the skeletons, then run both sorts
@@ -763,10 +763,8 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
 #else
     constexpr bool native = false;
 #endif
-    DeviceBuffer<ParseWorker> storage;
     const auto requested = std::max(size_t(functions), num_parts);
     const auto target = worker_count(requested, 1, 8, 0, 0);
-    if (!native || native_scratch.capacity() != target) native_scratch.release();
     size_t workers;
     try {
         needs_retry.ensure(split.size());
@@ -776,10 +774,20 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         list.ensure(max_tasks);
         // A retry can replace this pool with explicit frames. Size the
         // worker count for that larger stride even in the native path.
-        workers = native_scratch.capacity();
-        if (!workers) workers = worker_count(requested, 1, 8, 0, sizeof(ParseWorker));
-        if (native) native_scratch.ensure(workers);
-        else storage.ensure(workers);
+        if (native) {
+            if (native_scratch.capacity() >= target) {
+                workers = target;
+            } else {
+                workers = worker_count(requested, 1, 8, 0, sizeof(ParseWorker), false,
+                                       checked_bytes<FuncScratch>(native_scratch.capacity()));
+                native_scratch.ensure(workers);
+            }
+        } else {
+            if (native_scratch.capacity()) native_scratch.release();
+            workers = worker_count(requested, 1, 8, 0, sizeof(ParseWorker), false,
+                                   checked_bytes<ParseWorker>(storage.capacity()));
+            storage.ensure(workers);
+        }
     } catch (const MemoryError&) {
         if (!mixed) throw;
         throw RetryParse{true};
@@ -803,6 +811,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         if (use_native) {
             static const NativeKernel kernel(_binary_d1_bin_start, _binary_d1_bin_end - _binary_d1_bin_start,
                                              "gpucc_d1");
+            parse_kernel_instance = &kernel;
             kernel.run(batch_work, scalar_groups(active));
             if (std::getenv("GPUCC_TRACE"))
                 std::fprintf(stderr, "[TRACE-D1] native workers=%zu tasks=%zu\n", active, count);

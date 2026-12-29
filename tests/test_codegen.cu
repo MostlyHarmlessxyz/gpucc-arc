@@ -102,6 +102,18 @@ int main() try {
     program.parse(batch, ts, {}, 1, n);
     gpu::d::MachineCode code;
     code.lower(batch, program, 1, n, prof);
+    // Run an identical second wave and verify zero steady-state USM allocations or releases.
+    gpu::memcpy(tus, &desc, sizeof(desc));
+    const auto before = gpu::allocation_stats();
+    gpu_run_frontend(vfs, tus, 1, ts, prof);
+    batch.declare(ts, tus, 1, CF_NONE);
+    if (batch.select(ts, tus, 1) != n)
+        throw std::runtime_error("unexpected job count on second wave");
+    program.parse(batch, ts, {}, 1, n);
+    code.lower(batch, program, 1, n, prof);
+    const auto after = gpu::allocation_stats();
+    if (after.allocations != before.allocations || after.releases != before.releases)
+        throw std::runtime_error("steady-state second wave performed USM allocations or releases");
     std::vector<FuncJob> jobs(n);
     gpu::memcpy(jobs.data(), batch.jobs.data(), gpu::checked_bytes<FuncJob>(n));
     if (!(jobs[3].func_flags & 512u) || jobs[0].code_off != jobs[3].code_off)

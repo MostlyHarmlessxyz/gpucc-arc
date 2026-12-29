@@ -156,6 +156,7 @@ void gpu_arch_d_release_pool();
 void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 #ifdef GPUCC_SYCL
+void gpu_arch_abc_release_pool();
 void gpu_release_stream(TokenStreamSoA& ts);
 #endif
 

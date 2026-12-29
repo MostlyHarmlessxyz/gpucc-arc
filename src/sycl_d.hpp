@@ -5,7 +5,19 @@
 
 struct ElfOutputDesc;
 
+namespace gpu {
+
+struct ReachScratch {
+    DeviceBuffer<uint32_t> symbols, frontier, status, offsets;
+    DeviceBuffer<uint8_t> scan;
+};
+
+} // namespace gpu
+
 namespace gpu::d {
+
+struct DeclWorker;
+namespace registration { struct Name; }
 
 // The backing tables stay resident from declaration through ELF emission.
 // Each TU owns a slice of every table and a separate pair of hash tables.
@@ -23,12 +35,19 @@ struct Batch {
     DeviceBuffer<CustomDataItem> items;
     DeviceBuffer<FuncJob> raw, jobs;
     DeviceBuffer<uint32_t> counts;
+    DeviceBuffer<DeclWorker> decl_workers;
+    DeviceBuffer<uint32_t> decl_indices;
+    DeviceBuffer<registration::Name> decl_names;
+    ReachScratch reach_scratch;
     uint32_t job_cap = 0, sym_cap = 0;
 
     void declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t flags,
                  const GpuPchContext* pch = nullptr, const int8_t* ids = nullptr);
     uint32_t select(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, const GpuPchContext* pch = nullptr);
+    void release_scratch();
 };
+
+void release_native_decl_args();
 
 namespace post { struct Progress; }
 

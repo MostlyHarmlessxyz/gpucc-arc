@@ -39,6 +39,27 @@ static void character_values(const TokenStreamSoA& ts, uint32_t flags) {
     }));
 }
 
+#ifdef GPUCC_XE_MODULES
+static const NativeKernel* decl_kernel_instance = nullptr;
+#endif
+
+void release_native_decl_args() {
+#ifdef GPUCC_XE_MODULES
+    if (decl_kernel_instance) decl_kernel_instance->release_args();
+#endif
+}
+
+void Batch::release_scratch() {
+    decl_workers.release();
+    decl_indices.release();
+    decl_names.release();
+    reach_scratch.symbols.release();
+    reach_scratch.frontier.release();
+    reach_scratch.status.release();
+    reach_scratch.offsets.release();
+    reach_scratch.scan.release();
+}
+
 void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t flags,
                     const GpuPchContext* pch, const int8_t* ids) {
     if (!n || !tus || !ts.d_src || !ts.total_tokens)
@@ -114,15 +135,16 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     initialize();
     character_values(ts, flags);
 
-    const size_t workers = worker_count(n, 1, 8, 0, sizeof(DeclWorker));
-    DeviceBuffer<DeclWorker> storage;
-    auto pool = storage.ensure(workers);
+    const size_t workers = worker_count(n, 1, 8, 0, sizeof(DeclWorker), false,
+                                        checked_bytes<DeclWorker>(decl_workers.capacity()));
+    auto pool = decl_workers.ensure(workers);
     DeclWork batch_work{ts, tus, env, list, cnt, pool, n, stride, workers};
     bool run_stack = true;
 #ifdef GPUCC_XE_MODULES
     if (native_parser(false)) {
         static const NativeKernel kernel(_binary_d0_bin_start, _binary_d0_bin_end - _binary_d0_bin_start,
                                          "gpucc_d0");
+        decl_kernel_instance = &kernel;
         // Only publish parameter slices and array destinations when
         // each token has a single TU owner and a dense TU ID.
         bool exclusive = ts.d_depth && ts.d_match;
@@ -130,26 +152,33 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
             exclusive = desc[i].tu_id == i &&
                         (!i || desc[i - 1].tok_start + desc[i - 1].tok_count <= desc[i].tok_start);
         // The full parser remains available without the extra word per token.
-        DeviceBuffer<uint32_t> indices;
-        DeviceBuffer<registration::Name> names;
         registration::Runs runs{};
+        bool have_plans = false;
         const auto plan_bytes = checked_bytes<uint32_t>(ts.total_tokens);
+        const auto indices_bytes = checked_bytes<uint32_t>(decl_indices.capacity());
+        const auto names_bytes = checked_bytes<registration::Name>(decl_names.capacity());
+        const auto available_bytes = memory_budget().available_bytes;
+        const auto extra_plan = plan_bytes > indices_bytes ? plan_bytes - indices_bytes : 0;
         if (exclusive && capacity <= parameter_type_limit && plan_bytes <= caps().max_alloc_bytes &&
-            checked_add(plan_bytes, sizeof(DeclWork)) <= memory_budget().available_bytes) {
+            checked_add(extra_plan, sizeof(DeclWork)) <= available_bytes) {
             const uint32_t buckets = tokens < 65536 ? 8192 : 65536;
             const auto slots = size_t(n) * (buckets + 1);
             const auto table_bytes = checked_bytes<registration::Name>(slots);
+            const auto grouped_plan_bytes = checked_mul(plan_bytes, 3);
+            const auto extra_grouped_plan = grouped_plan_bytes > indices_bytes
+                ? grouped_plan_bytes - indices_bytes : 0;
+            const auto extra_table = table_bytes > names_bytes ? table_bytes - names_bytes : 0;
             const bool grouped = !pch && tokens >= 4096 && !desc.front().tok_start &&
                 desc.back().tok_start + desc.back().tok_count == ts.total_tokens &&
-                table_bytes <= caps().max_alloc_bytes && plan_bytes * 3 <= caps().max_alloc_bytes &&
-                table_bytes + plan_bytes * 3 + sizeof(DeclWork) <= memory_budget().available_bytes;
+                table_bytes <= caps().max_alloc_bytes && grouped_plan_bytes <= caps().max_alloc_bytes &&
+                checked_add(checked_add(extra_table, extra_grouped_plan), sizeof(DeclWork)) <= available_bytes;
             const size_t count = size_t(ts.total_tokens) * (grouped ? 3 : 1);
-            auto* words = indices.ensure(count);
+            auto* words = decl_indices.ensure(count);
             KernelTimer::record(queue().fill(words, 0u, count));
             const auto range = sycl::range<1>(ts.total_tokens);
             if (grouped) {
                 runs = {ts, tus, n, buckets, words, words + ts.total_tokens, words + 2 * size_t(ts.total_tokens),
-                        names.ensure(slots)};
+                        decl_names.ensure(slots)};
                 KernelTimer::record(queue().memset(runs.names, 0, table_bytes));
             }
             KernelTimer::record(queue().parallel_for<PlanDeclarations>(sycl::range<1>(ts.total_tokens),
@@ -165,15 +194,16 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
                 KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) { runs.link(i[0]); }));
                 KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) { runs.prefix(i[0]); }));
             }
+            have_plans = true;
             batch_work.plans = words;
         }
         kernel.run(batch_work, scalar_groups(workers));
         batch_work.plans = nullptr;
         auto original = desc;
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
-        if (indices.data() &&
+        if (have_plans &&
             std::none_of(desc.begin(), desc.end(), [](const auto& td) { return td.error_code; })) {
-            const auto* words = indices.data();
+            const auto* words = decl_indices.data();
             if (runs.names) {
                 const auto range = sycl::range<1>(ts.total_tokens);
                 KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) { runs.validate(i[0]); }));
@@ -260,7 +290,7 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
 
 uint32_t gpu::d::Batch::select(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, const GpuPchContext* pch) {
     return gpu::compact_live(ts, pch ? pch->pch_ts : TokenStreamSoA{}, tus, envs.data(), n, sym_cap,
-                             raw.data(), counts.data(), job_cap, jobs);
+                             raw.data(), counts.data(), job_cap, jobs, reach_scratch);
 }
 
 void gpu_build_multi_pch(const GpuVfs& vfs, const std::vector<int32_t>& fids, uint32_t flags,
@@ -283,6 +313,7 @@ void gpu_build_multi_pch(const GpuVfs& vfs, const std::vector<int32_t>& fids, ui
         auto tables = std::make_shared<gpu::d::Batch>();
         gpu::KernelTimer timer;
         tables->declare(pch.pch_ts, tus, n, flags);
+        tables->release_scratch();
         gpu::tag_pch(tables->envs.data(), tables->raw.data(), tables->counts.data(), n, tables->job_cap);
         ms += timer.finish();
         pch.pch_max_jobs = tables->job_cap;

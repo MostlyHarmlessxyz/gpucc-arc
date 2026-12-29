@@ -32,6 +32,10 @@ struct MemoryBudget {
     size_t allocated_bytes, peak_bytes;
 };
 
+struct AllocationStats {
+    uint64_t allocations, releases;
+};
+
 namespace detail {
 
 inline sycl::device select_a750() {
@@ -88,6 +92,7 @@ struct Runtime {
     std::mutex allocation_mutex, error_mutex;
     std::unordered_map<void*, size_t> allocations; // device bytes, zero for host USM
     size_t allocated = 0, peak = 0;
+    uint64_t alloc_count = 0, release_count = 0;
     std::exception_ptr pending_error;
     sycl::queue queue{device, [this](sycl::exception_list errors) {
         for (const auto& error : errors) record_error(error);
@@ -113,6 +118,7 @@ struct Runtime {
         sycl::free(ptr, queue);
         allocated -= it->second;
         allocations.erase(it);
+        ++release_count;
     }
 
     ~Runtime() {
@@ -161,6 +167,12 @@ inline MemoryBudget memory_budget() {
     auto& r = detail::runtime();
     std::lock_guard<std::mutex> lock(r.allocation_mutex);
     return r.budget_locked();
+}
+
+inline AllocationStats allocation_stats() {
+    auto& r = detail::runtime();
+    std::lock_guard<std::mutex> lock(r.allocation_mutex);
+    return {r.alloc_count, r.release_count};
 }
 
 inline void synchronize() {
@@ -263,6 +275,7 @@ inline T* allocate(size_t count, size_t alignment, bool device) {
         r.allocated += bytes;
         r.peak = std::max(r.peak, r.allocated);
     }
+    ++r.alloc_count;
     return static_cast<T*>(ptr);
 }
 
@@ -329,7 +342,8 @@ template <typename T = uint8_t> using HostBuffer = UsmBuffer<T, true>;
 // One worker is a work-group. This is a scheduling budget, never a guarantee
 // that all groups are resident. Scratch is one slab shared across workers.
 inline size_t worker_count(size_t tasks, size_t group_size, size_t subgroup_size,
-                           size_t slm_per_group, size_t scratch_per_group, bool large_grf = false) {
+                           size_t slm_per_group, size_t scratch_per_group, bool large_grf = false,
+                           size_t reusable_scratch_bytes = 0) {
     if (!tasks) return 0;
     const auto& c = caps();
     if (!group_size || group_size > c.max_work_group_size)
@@ -343,7 +357,8 @@ inline size_t worker_count(size_t tasks, size_t group_size, size_t subgroup_size
     if (slm_per_group) groups = std::min(groups, c.local_mem_bytes / slm_per_group);
     size_t count = std::min(tasks, groups * c.xe_cores);
     if (scratch_per_group) {
-        size_t scratch = std::min(memory_budget().available_bytes, c.max_alloc_bytes);
+        size_t scratch = std::min(checked_add(memory_budget().available_bytes, reusable_scratch_bytes),
+                                  c.max_alloc_bytes);
         count = std::min(count, scratch / scratch_per_group);
     }
     if (!count) throw MemoryError("insufficient A750 resources for a single worker");

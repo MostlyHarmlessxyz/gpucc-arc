@@ -54,6 +54,13 @@ class Gather;
 class Ranges;
 
 struct Cache {
+    struct Progress {
+        uint64_t used;
+        uint32_t needed, next;
+        int32_t error;
+        uint32_t tu;
+    };
+
     Index index;
     StatePool initial, pchs, wave;
     DeviceBuffer<char> forced_text, scratch, stage;
@@ -61,6 +68,7 @@ struct Cache {
     DeviceBuffer<uint32_t> counts, offsets, partitions, starts, tu_first, tu_count;
     DeviceBuffer<uint64_t> lengths, positions;
     DeviceBuffer<int32_t> errors;
+    DeviceBuffer<Progress> progress;
     AlgorithmScratch scan;
     const char* data = nullptr;
     uint32_t forced_size = 0;
@@ -121,7 +129,7 @@ struct Cache {
             uint32_t branches[PP_MAX_IF_DEPTH];
             char bytes[256 * 1024];
         };
-        const size_t workers = worker_count(n, 1, 8, 0, sizeof(Stack));
+        const size_t workers = worker_count(n, 1, 8, 0, sizeof(Stack), false, scratch.capacity());
         auto stacks = reinterpret_cast<Stack*>(scratch.ensure(checked_mul(workers, sizeof(Stack))));
         uint32_t limit = std::min(65536u, std::max(256u, nd + 32));
         for (;;) {
@@ -202,13 +210,6 @@ struct Cache {
         auto len = lengths.ensure(size_t(n) + 1);
         auto pos = positions.ensure(size_t(n) + 1);
         auto where = starts.ensure(n);
-        struct Progress {
-            uint64_t used;
-            uint32_t needed, next;
-            int32_t error;
-            uint32_t tu;
-        };
-        DeviceBuffer<Progress> progress;
         auto result = progress.ensure(1);
         // Most inputs are short split pieces. Grow on overflow before any
         // result is published. A large expansion can also reduce the pool.
