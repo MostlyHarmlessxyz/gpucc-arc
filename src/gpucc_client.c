@@ -7,7 +7,10 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include "daemon_sock.h"
 
 #define DAEMON_MAGIC 0x47505543u /* "GPUC" */
 #define DCMD_COMPILE 1u
@@ -118,20 +121,8 @@ static int relay_str_fd(int sock_fd, int dst_fd) {
     return 1;
 }
 
-static int connect_daemon_sock(const char *sock_path) {
-    size_t slen = strlen(sock_path);
-    struct sockaddr_un addr;
-    if (slen >= sizeof(addr.sun_path)) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, sock_path, slen + 1);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+static int connect_daemon_sock(const char *sock_path, int *peer_rejected) {
+    return gpucc_daemon_connect(sock_path, peer_rejected);
 }
 
 static int resolve_daemon_exe(char *out, size_t out_sz) {
@@ -176,13 +167,17 @@ int main(int argc, char **argv) {
         if (env_s && env_s[0]) {
             sock_path = env_s;
         } else {
-            snprintf(default_sock, sizeof(default_sock), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
+            if (!gpucc_default_daemon_sock(default_sock, sizeof(default_sock))) {
+                fprintf(stderr, "gpucc-client: cannot establish private daemon socket directory\n");
+                _exit(1);
+            }
             sock_path = default_sock;
         }
     }
 
-    int fd = connect_daemon_sock(sock_path);
-    if (fd < 0 && !stop_cmd) {
+    int peer_rejected = 0;
+    int fd = connect_daemon_sock(sock_path, &peer_rejected);
+    if (fd < 0 && !stop_cmd && !peer_rejected) {
         char exe_path[4096];
         if (resolve_daemon_exe(exe_path, sizeof(exe_path))) {
             pid_t pid = fork();
@@ -199,15 +194,25 @@ int main(int argc, char **argv) {
                 char *dargv[] = { exe_path, (char *)"--daemon", (char *)"--daemon-sock", (char *)sock_path, NULL };
                 execv(exe_path, dargv);
                 _exit(127);
-            }
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = connect_daemon_sock(sock_path);
-                if (fd >= 0) break;
+            } else if (pid > 0) {
+                for (int tries = 0; tries < 2000; tries++) {
+                    usleep(5000);
+                    fd = connect_daemon_sock(sock_path, &peer_rejected);
+                    if (fd >= 0 || peer_rejected) break;
+                    int status = 0;
+                    if (waitpid(pid, &status, WNOHANG) == pid) {
+                        fd = connect_daemon_sock(sock_path, &peer_rejected);
+                        break;
+                    }
+                }
             }
         }
     }
     if (fd < 0) {
+        if (peer_rejected) {
+            fprintf(stderr, "gpucc-client: daemon socket peer UID mismatch at %s\n", sock_path);
+            _exit(1);
+        }
         if (stop_cmd) _exit(0);
         fprintf(stderr, "gpucc-client: cannot connect to daemon at %s\n", sock_path);
         _exit(1);

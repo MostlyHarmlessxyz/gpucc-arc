@@ -53,7 +53,7 @@ all: build/gpucc build/gpucc-client
 build $(OBJDIR):
 	mkdir -p $@
 
-build/gpucc-client: src/gpucc_client.c | build
+build/gpucc-client: src/gpucc_client.c src/daemon_sock.h | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
 $(OBJDIR)/%.o: src/%.cu Makefile | $(OBJDIR)

@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include "daemon_sock.h"
 
 static std::string resolve_builtin_inc() {
     if (const char* env_inc = getenv("GPUCC_INCLUDE_DIR")) {
@@ -1485,7 +1486,9 @@ static std::string default_daemon_sock() {
         if (e[0]) return std::string(e);
     }
     char buf[128];
-    snprintf(buf, sizeof(buf), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
+    if (!gpucc_default_daemon_sock(buf, sizeof(buf))) {
+        return std::string();
+    }
     return std::string(buf);
 }
 
@@ -1573,23 +1576,14 @@ static void send_response(int fd, int rc, int out, int err) {
     if (write_all_fd(fd, header.data(), header.size())) relay_bytes(err, fd, (uint32_t)err_len);
 }
 
-static int connect_daemon_sock(const std::string& sock_path) {
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) { ::close(fd); return -1; }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
+static int connect_daemon_sock(const std::string& sock_path, int* peer_rejected = nullptr) {
+    return gpucc_daemon_connect(sock_path.c_str(), peer_rejected);
 }
 
 static int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool stop_cmd) {
-    int fd = connect_daemon_sock(sock_path);
-    if (fd < 0 && !stop_cmd) {
+    int peer_rejected = 0;
+    int fd = connect_daemon_sock(sock_path, &peer_rejected);
+    if (fd < 0 && !stop_cmd && !peer_rejected) {
         // Auto-spawn detached resident daemon in background!
         char exe_path[4096];
         ssize_t el = ::readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
@@ -1609,16 +1603,26 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
                 char* dargv[] = { exe_path, (char*)"--daemon", (char*)"--daemon-sock", (char*)sock_path.c_str(), nullptr };
                 ::execv(exe_path, dargv);
                 _exit(127);
-            }
-            // Wait up to 10s for daemon socket to come up
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = connect_daemon_sock(sock_path);
-                if (fd >= 0) break;
+            } else if (pid > 0) {
+                // Wait up to 10s for daemon socket to come up
+                for (int tries = 0; tries < 2000; tries++) {
+                    usleep(5000);
+                    fd = connect_daemon_sock(sock_path, &peer_rejected);
+                    if (fd >= 0 || peer_rejected) break;
+                    int status = 0;
+                    if (::waitpid(pid, &status, WNOHANG) == pid) {
+                        fd = connect_daemon_sock(sock_path, &peer_rejected);
+                        break;
+                    }
+                }
             }
         }
     }
     if (fd < 0) {
+        if (peer_rejected) {
+            fprintf(stderr, "gpucc --client: daemon socket peer UID mismatch at %s\n", sock_path.c_str());
+            return 1;
+        }
         if (stop_cmd) return 0; // already stopped
         fprintf(stderr, "gpucc --client: cannot connect to daemon at %s\n", sock_path.c_str());
         return 1;
@@ -1675,25 +1679,10 @@ static int run_daemon_server(const std::string& sock_path) {
     DaemonState daemon;
     daemon.init_once();
 
-    ::unlink(sock_path.c_str());
-    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0) { perror("gpucc --daemon socket"); return 1; }
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "gpucc --daemon: socket path too long\n");
-        ::close(srv);
-        return 1;
-    }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        perror("gpucc --daemon bind");
-        ::close(srv);
-        return 1;
-    }
-    if (::listen(srv, 64) != 0) {
-        perror("gpucc --daemon listen");
-        ::close(srv);
+    char bind_err[512];
+    int srv = gpucc_daemon_bind(sock_path.c_str(), bind_err, sizeof(bind_err));
+    if (srv < 0) {
+        fprintf(stderr, "gpucc --daemon: %s\n", bind_err);
         return 1;
     }
 
@@ -1708,9 +1697,9 @@ static int run_daemon_server(const std::string& sock_path) {
     };
 
     while (true) {
-        int cfd = ::accept(srv, nullptr, nullptr);
+        int cfd = gpucc_daemon_accept(srv);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EACCES) continue;
             break;
         }
         uint32_t magic = 0, cmd = 0;
@@ -1882,7 +1871,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 int main(int argc, char** argv) try {
     // Handle IPC before initializing the device.
     bool is_daemon = false, is_client = false, is_stop = false;
-    std::string sock_path = default_daemon_sock();
+    std::string sock_path;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--daemon") is_daemon = true;
@@ -1893,6 +1882,14 @@ int main(int argc, char** argv) try {
     if (!is_daemon && !is_stop && !is_client) {
         const char* env_d = getenv("GPUCC_DAEMON");
         if (env_d && env_d[0] && env_d[0] != '0') is_client = true;
+    }
+
+    if ((is_stop || is_client || is_daemon) && sock_path.empty()) {
+        sock_path = default_daemon_sock();
+        if (sock_path.empty()) {
+            fprintf(stderr, "gpucc: cannot establish private daemon socket directory\n");
+            return 1;
+        }
     }
 
     if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
