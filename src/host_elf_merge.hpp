@@ -81,6 +81,11 @@ static constexpr uint8_t  M_STB_GLOBAL  = 1;
 static constexpr uint8_t  M_STB_WEAK    = 2;
 static constexpr uint8_t  M_STT_SECTION = 3;
 
+static inline bool in_range(uint64_t off, uint64_t size, size_t len) {
+    uint64_t ulen = (uint64_t)len;
+    return off <= ulen && size <= ulen - off;
+}
+
 struct ParsedElf {
     const uint8_t* buf = nullptr;
     size_t sz = 0;
@@ -96,25 +101,40 @@ struct ParsedElf {
     size_t strtab_sz = 0;
 
     bool parse(const uint8_t* data, size_t len) {
+        *this = ParsedElf{};
         buf = data; sz = len;
-        if (len < sizeof(Elf64_Ehdr)) return false;
+        if (!data || len < sizeof(Elf64_Ehdr)) return false;
         eh = reinterpret_cast<const Elf64_Ehdr*>(data);
         if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' || eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F') return false;
-        if (eh->e_shoff == 0 || eh->e_shoff + (size_t)eh->e_shnum * sizeof(Elf64_Shdr) > len) return false;
+        if (eh->e_shentsize != sizeof(Elf64_Shdr) || eh->e_shnum == 0) return false;
+        if (eh->e_shoff == 0 || eh->e_shoff > (uint64_t)len) return false;
+        if ((size_t)eh->e_shnum > (len - (size_t)eh->e_shoff) / sizeof(Elf64_Shdr)) return false;
         sh = reinterpret_cast<const Elf64_Shdr*>(data + eh->e_shoff);
         nsh = eh->e_shnum;
+        for (uint32_t i = 0; i < nsh; i++) {
+            if (sh[i].sh_type != M_SHT_NOBITS && !in_range(sh[i].sh_offset, sh[i].sh_size, len)) return false;
+        }
         if (eh->e_shstrndx >= nsh) return false;
-        shstr = reinterpret_cast<const char*>(data + sh[eh->e_shstrndx].sh_offset);
-        shstr_sz = (size_t)sh[eh->e_shstrndx].sh_size;
+        const Elf64_Shdr& shstr_sec = sh[eh->e_shstrndx];
+        if (shstr_sec.sh_type == M_SHT_NOBITS || shstr_sec.sh_size == 0) return false;
+        shstr = reinterpret_cast<const char*>(data + shstr_sec.sh_offset);
+        shstr_sz = (size_t)shstr_sec.sh_size;
+        if (shstr[shstr_sz - 1] != '\0') return false;
         for (uint32_t i = 0; i < nsh; i++) {
             if (sh[i].sh_type == M_SHT_SYMTAB) {
+                uint64_t sym_count = sh[i].sh_size / sizeof(Elf64_Sym);
+                if (sym_count > UINT32_MAX) return false;
+                if (sh[i].sh_link >= nsh) return false;
+                const Elf64_Shdr& str_sec = sh[sh[i].sh_link];
+                if (str_sec.sh_type == M_SHT_NOBITS || str_sec.sh_size == 0) return false;
+                const char* st = reinterpret_cast<const char*>(data + str_sec.sh_offset);
+                size_t st_sz = (size_t)str_sec.sh_size;
+                if (st[st_sz - 1] != '\0') return false;
                 symtab_idx = (int)i;
                 syms = reinterpret_cast<const Elf64_Sym*>(data + sh[i].sh_offset);
-                nsyms = (uint32_t)(sh[i].sh_size / sizeof(Elf64_Sym));
-                if (sh[i].sh_link < nsh) {
-                    strtab = reinterpret_cast<const char*>(data + sh[sh[i].sh_link].sh_offset);
-                    strtab_sz = (size_t)sh[sh[i].sh_link].sh_size;
-                }
+                nsyms = (uint32_t)sym_count;
+                strtab = st;
+                strtab_sz = st_sz;
                 break;
             }
         }
@@ -377,6 +397,7 @@ static inline bool merge_elf64_objs(
     // 3a. Process all A symbols
     for (uint32_t i = 1; i < A.nsyms; i++) {
         const Elf64_Sym& s = A.syms[i];
+        if (s.st_shndx < M_SHN_LORESERVE && s.st_shndx >= A.nsh) return false;
         uint8_t bind = s.st_info >> 4;
         uint8_t stt  = s.st_info & 0xf;
         if (stt == M_STT_SECTION) {
@@ -404,6 +425,7 @@ static inline bool merge_elf64_objs(
                     a_sym_tag[i] = b_sym_tag[bi];
                 } else {
                     const Elf64_Sym& bs = B.syms[bi];
+                    if (bs.st_shndx < M_SHN_LORESERVE && bs.st_shndx >= B.nsh) return false;
                     uint8_t bbind = bs.st_info >> 4;
                     uint8_t bstt  = bs.st_info & 0xf;
                     uint16_t msh = (bs.st_shndx >= M_SHN_LORESERVE) ? bs.st_shndx : (uint16_t)map_sec_B[bs.st_shndx];
@@ -438,6 +460,7 @@ static inline bool merge_elf64_objs(
     for (uint32_t i = 1; i < B.nsyms; i++) {
         if (b_def_emitted[i]) continue;
         const Elf64_Sym& bs = B.syms[i];
+        if (bs.st_shndx < M_SHN_LORESERVE && bs.st_shndx >= B.nsh) return false;
         uint8_t bbind = bs.st_info >> 4;
         uint8_t bstt  = bs.st_info & 0xf;
         if (bstt == M_STT_SECTION) {

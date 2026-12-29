@@ -395,11 +395,267 @@ static void test_sections() {
     }
 }
 
+struct IndexedLayoutData {
+    static constexpr uint32_t kNumFuncs = 64;
+    static constexpr uint32_t kNumAsmAliases = 64;
+    static constexpr uint32_t kNumChained = 8;
+    // Functions + undefined duplicate asm decls + direct asm aliases + chained aliases + 1 unresolved alias
+    static constexpr uint32_t kNumSyms = kNumFuncs * 2 + kNumAsmAliases + kNumChained + 1;
+    static constexpr uint32_t kNumCdata = 256;
+    static constexpr uint32_t kNumExtraCdata = 8; // zero-sized + nobits
+    static constexpr uint32_t kTotalCdata = kNumCdata + kNumExtraCdata;
+    static constexpr uint32_t kNumRelocs = kNumCdata;
+    static constexpr uint32_t kCodeStride = 16;
+
+    TuDesc tu;
+    TuEnv env;
+    SymRec sym[kNumSyms];
+    int32_t sym_hash[TU_SYM_HASH_CAP];
+    int32_t tag_hash[TU_SYM_HASH_CAP];
+    CustomSecRec sec[3];
+    CustomDataItem items[kTotalCdata];
+    RelocRec dr[kNumRelocs];
+    unsigned char data[kNumCdata * 16];
+    char src[32768];
+    FuncJob jobs[kNumFuncs];
+    unsigned char code[kNumFuncs * kCodeStride];
+    ElfOutputDesc out;
+    uint32_t sizes[2], offs[2], map[kNumSyms];
+};
+
+class EncodeIndexedFuncs;
+
+static void test_asm_probe_order() {
+    // A declaration and an alias can share an asm label. Simulate the
+    // declaration winning the atomic insert despite appearing second.
+    constexpr char label[] = "renamed";
+    constexpr uint32_t len = sizeof(label) - 1;
+    const auto hash = fnv1a_hash(label, len);
+    SymRec syms[2]{};
+    syms[0].is_alias = 1;
+    syms[0].asm_name_len = syms[1].asm_name_len = len;
+    std::vector<int32_t> slots(TU_SYM_HASH_CAP, -1);
+    slots[hash & (TU_SYM_HASH_CAP - 1)] = 1;
+    slots[(hash + 1) & (TU_SYM_HASH_CAP - 1)] = 0;
+    TuEnv env{};
+    env.syms = syms;
+    env.tag_hash = slots.data();
+    check(elf_find_asm_linear(env, label, 2, label, len) == 0 &&
+          elf_find_asm_hash(env, label, hash, label, len) == 0,
+          "asm alias selection must not depend on insertion order");
+}
+
+static void test_indexed_layout() {
+    auto run_case = [](bool use_tag_hash) {
+        using D = IndexedLayoutData;
+        gpu::DeviceBuffer<D> dev;
+        auto d = dev.ensure(1);
+        D h{};
+        std::fill_n(h.sym_hash, TU_SYM_HASH_CAP, -1);
+        std::fill_n(h.tag_hash, TU_SYM_HASH_CAP, 0x55555555);
+
+        h.tu.tu_id = 0;
+        h.tu.func_start = 0;
+        h.tu.func_count = D::kNumFuncs;
+
+        auto& e = h.env;
+        e.syms = d->sym;
+        e.num_syms = e.max_syms = D::kNumSyms;
+        e.sym_hash = d->sym_hash;
+        e.tag_hash = use_tag_hash ? d->tag_hash : nullptr;
+        e.custom_secs = d->sec;
+        e.num_custom_secs = e.max_custom_secs = 3;
+        e.cdata_items = d->items;
+        e.num_cdata_items = e.max_cdata_items = D::kTotalCdata;
+        e.data = d->data;
+        e.data_size = sizeof(h.data);
+        e.data_relocs = d->dr;
+        e.num_data_relocs = e.max_data_relocs = D::kNumRelocs;
+        e.wave_src = d->src;
+
+        uint32_t cursor = 0;
+        auto add_str = [&](const char* s, uint32_t& off, uint32_t& len) {
+            off = cursor;
+            len = uint32_t(std::strlen(s));
+            std::memcpy(h.src + cursor, s, len + 1);
+            cursor += len + 1;
+        };
+        auto insert_sym_hash = [&](uint32_t idx) {
+            auto& s = h.sym[idx];
+            s.name_hash = fnv1a_hash(h.src + s.name_off, s.name_len);
+            auto& slot = h.sym_hash[s.name_hash & (TU_SYM_HASH_CAP - 1u)];
+            s.next_hash = slot;
+            slot = int32_t(idx);
+        };
+
+        // Undefined declarations with duplicate asm_name placed BEFORE the real definitions
+        // to verify defined-symbol preference in both hash and linear fallback paths.
+        const uint32_t def_base = D::kNumFuncs;
+        char buf[64];
+        for (uint32_t i = 0; i < D::kNumFuncs; ++i) {
+            auto& s = h.sym[i];
+            std::snprintf(buf, sizeof(buf), "decl_u%03u", i);
+            add_str(buf, s.name_off, s.name_len);
+            std::snprintf(buf, sizeof(buf), "asm_fn_%03u", i);
+            add_str(buf, s.asm_name_off, s.asm_name_len);
+            s.kind = SYM_FUNC;
+            s.linkage = LINK_EXTERN;
+            s.section = SEC_UNDEF;
+            s.is_defined = 0;
+            insert_sym_hash(i);
+        }
+        // Defined functions with __asm__("asm_fn_XXX")
+        for (uint32_t i = 0; i < D::kNumFuncs; ++i) {
+            auto& s = h.sym[def_base + i];
+            std::snprintf(buf, sizeof(buf), "impl_f%03u", i);
+            add_str(buf, s.name_off, s.name_len);
+            s.asm_name_off = h.sym[i].asm_name_off;
+            s.asm_name_len = h.sym[i].asm_name_len;
+            s.kind = SYM_FUNC;
+            s.linkage = LINK_GLOBAL;
+            s.section = SEC_TEXT;
+            s.is_defined = 1;
+            insert_sym_hash(def_base + i);
+        }
+        // Direct aliases referencing asm_name targets (misses env.sym_hash)
+        const uint32_t alias_base = D::kNumFuncs * 2;
+        for (uint32_t i = 0; i < D::kNumAsmAliases; ++i) {
+            auto& s = h.sym[alias_base + i];
+            std::snprintf(buf, sizeof(buf), "al_asm_%03u", i);
+            add_str(buf, s.name_off, s.name_len);
+            s.kind = SYM_FUNC;
+            s.linkage = LINK_GLOBAL;
+            s.is_alias = 1;
+            s.alias_off = h.sym[def_base + i].asm_name_off;
+            s.alias_len = h.sym[def_base + i].asm_name_len;
+            insert_sym_hash(alias_base + i);
+        }
+        // Chained aliases: chain[0] -> al_asm_000 -> asm_fn_000, chain[k] -> chain[k-1]
+        const uint32_t chain_base = alias_base + D::kNumAsmAliases;
+        for (uint32_t i = 0; i < D::kNumChained; ++i) {
+            auto& s = h.sym[chain_base + i];
+            std::snprintf(buf, sizeof(buf), "al_ch_%02u", i);
+            add_str(buf, s.name_off, s.name_len);
+            s.kind = SYM_FUNC;
+            s.linkage = LINK_GLOBAL;
+            s.is_alias = 1;
+            const auto& tgt = h.sym[i == 0 ? alias_base : (chain_base + i - 1)];
+            s.alias_off = tgt.name_off;
+            s.alias_len = tgt.name_len;
+            insert_sym_hash(chain_base + i);
+        }
+        // Unresolved alias
+        {
+            auto& s = h.sym[chain_base + D::kNumChained];
+            add_str("al_missing", s.name_off, s.name_len);
+            add_str("nonexistent_asm_sym", s.alias_off, s.alias_len);
+            s.kind = SYM_FUNC;
+            s.linkage = LINK_GLOBAL;
+            s.is_alias = 1;
+            insert_sym_hash(chain_base + D::kNumChained);
+        }
+
+        // Custom sections: .cdata0, .cdata1, .cbss
+        add_str(".cdata0", h.sec[0].name_off, h.sec[0].name_len);
+        h.sec[0].is_write = 1; h.sec[0].align = 8;
+        add_str(".cdata1", h.sec[1].name_off, h.sec[1].name_len);
+        h.sec[1].is_write = 1; h.sec[1].align = 16;
+        add_str(".cbss", h.sec[2].name_off, h.sec[2].name_len);
+        h.sec[2].is_write = 1; h.sec[2].is_nobits = 1; h.sec[2].align = 8;
+
+        // 256 out-of-order data-backed items (reversed data_off order) + zero-sized and nobits items
+        for (uint32_t i = 0; i < D::kNumCdata; ++i) {
+            uint32_t rev = D::kNumCdata - 1u - i;
+            auto& it = h.items[i];
+            it.sym_id = UINT32_MAX;
+            it.data_off = rev * 16u;
+            it.size = 16u;
+            it.align = (i & 1u) ? 16u : 8u;
+            it.sec_idx = uint8_t(i & 1u);
+        }
+        for (uint32_t i = 0; i < D::kNumExtraCdata; ++i) {
+            auto& it = h.items[D::kNumCdata + i];
+            it.sym_id = UINT32_MAX;
+            it.data_off = (i & 1u) ? UINT32_MAX : (i * 16u);
+            it.size = (i & 1u) ? 8u : 0u;
+            it.align = 8u;
+            it.sec_idx = (i & 1u) ? 2u : 0u;
+        }
+        for (uint32_t i = 0; i < D::kNumRelocs; ++i) {
+            uint32_t rev = D::kNumCdata - 1u - i;
+            auto& rr = h.dr[i];
+            rr.offset = rev * 16u + 8u; // interior offset inside item i
+            rr.target_id = def_base + (i % D::kNumFuncs);
+            rr.target_kind = REL_SYM;
+            rr.type = R_X86_64_64;
+            rr.src_sec = uint8_t(SEC_FIRST_CUSTOM + (i & 1u));
+        }
+
+        gpu::memcpy(d, &h, sizeof(h));
+        gpu::queue().parallel_for<EncodeIndexedFuncs>(sycl::range<1>(D::kNumFuncs), [=](sycl::id<1> id) {
+            uint32_t j = id[0];
+            auto& job = d->jobs[j];
+            job.tu_id = 0;
+            job.sym_id = def_base + j;
+            job.code_off = j * D::kCodeStride;
+            X64Asm a{d->code + job.code_off, 0, D::kCodeStride, nullptr, 0, 0, false};
+            a.mov_ri32(RAX, int32_t(j + 1));
+            a.ret();
+            job.code_len = a.pos;
+        });
+
+        gpu::k_elf_layout_tus(&d->tu, 1, &d->env, d->jobs, D::kNumFuncs, d->src, &d->out, d->sizes);
+        gpu::AlgorithmScratch scratch;
+        gpu::exclusive_scan(gpu::queue(), scratch, d->sizes, d->offs, 2);
+        uint32_t length = 0;
+        gpu::memcpy(&length, d->offs + 1, sizeof(length));
+        check(length > 0, "indexed layout length");
+
+        gpu::DeviceBuffer<uint8_t> obj;
+        auto elf_buf = obj.ensure(length);
+        gpu::memset(elf_buf, 0, length);
+        gpu::k_elf_emit_tus(&d->tu, 1, &d->env, d->jobs, d->code, nullptr, d->src, &d->out, d->offs,
+                            elf_buf, d->map, D::kNumSyms, 1u);
+
+        std::vector<uint8_t> bytes(length);
+        gpu::memcpy(bytes.data(), elf_buf, length);
+        gpu::memcpy(&h, d, sizeof(h));
+
+        // Verify all 64 direct asm aliases and 8 chained aliases resolved to defined targets
+        for (uint32_t i = 0; i < D::kNumAsmAliases; ++i) {
+            const auto& al = h.sym[alias_base + i];
+            const auto& fn = h.sym[def_base + i];
+            check(al.is_defined == 1 && al.section == SEC_TEXT && al.val == fn.val,
+                  "asm_name alias resolution");
+        }
+        for (uint32_t i = 0; i < D::kNumChained; ++i) {
+            const auto& al = h.sym[chain_base + i];
+            check(al.is_defined == 1 && al.section == SEC_TEXT && al.val == h.sym[def_base].val,
+                  "chained asm_name alias resolution");
+        }
+        check(h.sym[chain_base + D::kNumChained].is_defined == 0 &&
+              h.sym[chain_base + D::kNumChained].section == SEC_UNDEF,
+              "unresolved alias must stay undefined");
+
+        // Verify every custom-section data relocation was remapped to item.sec_off + 8
+        for (uint32_t i = 0; i < D::kNumRelocs; ++i) {
+            check(h.dr[i].offset == h.items[i].sec_off + 8u, "custom data reloc remapping");
+        }
+        return bytes;
+    };
+
+    auto with_hash = run_case(true);
+    auto without_hash = run_case(false);
+    check(with_hash == without_hash, "tag_hash and linear fallback ELF output differed");
+}
+
 int main(int argc, char** argv) {
     if (argc > 2) throw std::invalid_argument("usage: test_elf [output.o]");
     const size_t before = gpu::memory_budget().allocated_bytes;
     test_batch(argc == 2 ? argv[1] : nullptr);
     test_sections();
+    test_asm_probe_order();
+    test_indexed_layout();
     check(gpu::memory_budget().allocated_bytes == before, "ELF fixtures leaked device storage");
     std::printf("%s, ELF layout, sections and emission passed\n", gpu::caps().name.c_str());
 }

@@ -20,7 +20,7 @@ static inline int gpucc_is_private_dir(const char *dir) {
     return 1;
 }
 
-static inline int gpucc_ensure_private_dir(const char *dir) {
+static inline int gpucc_ensure_strict_private_dir(const char *dir) {
     if (!dir || !dir[0]) return 0;
     if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
         return 0;
@@ -48,7 +48,7 @@ static inline int gpucc_default_daemon_sock(char *out, size_t out_sz) {
                 int n_sock = snprintf(out, max_len, "%s/gpucc/daemon.sock", xdir);
                 if (n_dir > 0 && (size_t)n_dir < sizeof(subdir) &&
                     n_sock > 0 && (size_t)n_sock < max_len &&
-                    gpucc_ensure_private_dir(subdir)) {
+                    gpucc_ensure_strict_private_dir(subdir)) {
                     return 1;
                 }
             }
@@ -58,7 +58,7 @@ static inline int gpucc_default_daemon_sock(char *out, size_t out_sz) {
     char fallback_dir[128];
     int n_dir = snprintf(fallback_dir, sizeof(fallback_dir), "/tmp/gpucc-%u", (unsigned)geteuid());
     if (n_dir <= 0 || (size_t)n_dir >= sizeof(fallback_dir)) return 0;
-    if (!gpucc_ensure_private_dir(fallback_dir)) return 0;
+    if (!gpucc_ensure_strict_private_dir(fallback_dir)) return 0;
     int n_sock = snprintf(out, max_len, "%s/daemon.sock", fallback_dir);
     if (n_sock <= 0 || (size_t)n_sock >= max_len) return 0;
     return 1;
@@ -134,7 +134,7 @@ static inline int gpucc_daemon_bind(const char *sock_path, char *err_buf, size_t
         memcpy(parent, sock_path, plen);
         parent[plen] = '\0';
     }
-    if (!gpucc_ensure_private_dir(parent)) {
+    if (!gpucc_ensure_strict_private_dir(parent)) {
         int saved_errno = errno ? errno : EACCES;
         if (err_buf && err_sz) {
             snprintf(err_buf, err_sz,

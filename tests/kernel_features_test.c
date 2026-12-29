@@ -12,15 +12,27 @@ int init_fn(int x) { return x * 3 + 1; }
 __attribute__((section(".init.data")))
 int init_var = 42;
 
+__attribute__((section(".init.data")))
+int init_var_2 = 84;
+
+__attribute__((section(".init.data")))
+int *init_var_ptr = &init_var_2;
+
 typedef int (*initcall_t)(int);
 static const initcall_t __used_initcall __attribute__((used, section(".initcall6.init"))) = init_fn;
+static const initcall_t __used_initcall_2 __attribute__((used, section(".initcall6.init"))) = init_fn;
 
-// 2. Weak symbol + alias
+// 2. Weak symbol + alias + __asm__ target + chained aliases
 __attribute__((weak))
 int weak_func(void) { return 111; }
 
 int real_target(int a) { return a + 77; }
 int alias_target(int a) __attribute__((alias("real_target")));
+
+int asm_renamed_impl(int a) __asm__("gpucc_asm_renamed_target");
+int asm_renamed_impl(int a) { return a + 500; }
+int alias_to_asm(int a) __attribute__((alias("gpucc_asm_renamed_target")));
+int alias_chain_2(int a) __attribute__((alias("alias_to_asm")));
 
 // 3. Variadic function (under -mno-sse MUST have ZERO xmm instructions!)
 int sum_var(int n, ...) {
@@ -103,9 +115,13 @@ int main(void) {
     int fails = 0;
     if (init_fn(10) != 31) fails++;
     if (init_var != 42) fails++;
+    if (init_var_2 != 84 || *init_var_ptr != 84) fails++;
     if (__used_initcall(7) != 22) fails++;
+    if (__used_initcall_2(9) != 28) fails++;
     if (weak_func() != 111) fails++;
     if (alias_target(23) != 100) fails++;
+    if (alias_to_asm(15) != 515) fails++;
+    if (alias_chain_2(25) != 525) fails++;
     if (sum_var(4, 10, 20, 30, 40) != 100) fails++;
     if (g_outer.p.a != 10 || g_outer.p.b != 20 || g_outer.arr[0] != 0 || g_outer.arr[1] != 99 || g_outer.arr[3] != 99) fails++;
     // -funsigned-char check

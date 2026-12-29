@@ -9,23 +9,13 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "daemon_security.h"
 
 #include "daemon_sock.h"
 
 #define DAEMON_MAGIC 0x47505543u /* "GPUC" */
 #define DCMD_COMPILE 1u
 #define DCMD_STOP    2u
-
-static const char *const ENV_KEYS[] = {
-    "GPUCC_TRACE",
-    "GPUCC_NO_PCH",
-    "GPUCC_MAX_PCHS",
-    "GPUCC_NO_COMP_PCH",
-    "GPUCC_KEEP_ASM",
-    "GPUCC_NO_INPROC_ASM",
-    "GPUCC_NO_TAIL_SCHED",
-    "GPUCC_DISK_THREADS",
-};
 
 typedef struct {
     uint8_t *data;
@@ -153,7 +143,7 @@ static int resolve_daemon_exe(char *out, size_t out_sz) {
 int main(int argc, char **argv) {
     int stop_cmd = 0;
     const char *sock_path = NULL;
-    char default_sock[128];
+    char default_sock[256];
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--daemon-stop") == 0) {
@@ -230,17 +220,17 @@ int main(int argc, char **argv) {
         const char *cwd = getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
         if (!buf_str(&req, cwd, strlen(cwd))) { close(fd); _exit(1); }
 
-        const size_t nkeys = sizeof(ENV_KEYS) / sizeof(ENV_KEYS[0]);
-        const char *vals[sizeof(ENV_KEYS) / sizeof(ENV_KEYS[0])];
+        const size_t nkeys = GPUCC_DAEMON_ENV_KEY_COUNT;
+        const char *vals[GPUCC_DAEMON_ENV_KEY_COUNT];
         uint32_t nenv = 0;
         for (size_t i = 0; i < nkeys; i++) {
-            vals[i] = getenv(ENV_KEYS[i]);
+            vals[i] = getenv(GPUCC_DAEMON_ENV_KEYS[i]);
             if (vals[i]) nenv++;
         }
         if (!buf_u32(&req, nenv)) { close(fd); _exit(1); }
         for (size_t i = 0; i < nkeys; i++) {
             if (vals[i]) {
-                if (!buf_str(&req, ENV_KEYS[i], strlen(ENV_KEYS[i])) ||
+                if (!buf_str(&req, GPUCC_DAEMON_ENV_KEYS[i], strlen(GPUCC_DAEMON_ENV_KEYS[i])) ||
                     !buf_str(&req, vals[i], strlen(vals[i]))) {
                     close(fd);
                     _exit(1);
