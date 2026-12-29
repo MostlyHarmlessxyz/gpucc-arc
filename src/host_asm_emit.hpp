@@ -808,8 +808,13 @@ static inline bool assemble_gas_to_obj_in_dir(
                 sptr += nw;
                 srem -= (size_t)nw;
             }
-            close(sfd);
-            fprintf(stderr, "gpucc: kept assembly for uid=%u at %s\n", uid, spath);
+            int close_rc = close(sfd);
+            if (srem == 0 && close_rc == 0) {
+                fprintf(stderr, "gpucc: kept assembly for uid=%u at %s\n", uid, spath);
+            } else {
+                unlink(spath);
+                fprintf(stderr, "gpucc: warning: failed to save assembly for uid=%u at %s\n", uid, spath);
+            }
         } else {
             fprintf(stderr, "gpucc: warning: failed to create kept assembly file for uid=%u\n", uid);
         }

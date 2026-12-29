@@ -1,5 +1,6 @@
 #include "host_asm_emit.hpp"
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -121,9 +122,13 @@ static void test_predictable_symlinks_not_followed() {
         char opath[128], spath[128];
         snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
         snprintf(spath, sizeof(spath), "/tmp/gpucc_as_%d_%u_%u.s", (int)pid, uid, seq);
-        unlink(opath);
-        unlink(spath);
-        check(symlink(canary_obj.c_str(), opath) == 0, "symlink opath failed");
+        if (symlink(canary_obj.c_str(), opath) != 0) {
+            // Exercise the same check in the fallback directory when /dev/shm is unavailable.
+            check(errno == ENOENT || errno == ENOTDIR || errno == EROFS || errno == EACCES ||
+                  errno == ENOSPC || errno == EDQUOT, "symlink opath failed");
+            snprintf(opath, sizeof(opath), "/tmp/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
+            check(symlink(canary_obj.c_str(), opath) == 0, "symlink fallback opath failed");
+        }
         symlinks.paths.push_back(opath);
         check(symlink(canary_asm.c_str(), spath) == 0, "symlink spath failed");
         symlinks.paths.push_back(spath);
