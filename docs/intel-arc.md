@@ -92,11 +92,7 @@ as the rest of the pipeline. No second host runtime schedules the work.
 
 Both paths share the declaration and function workers. The JIT build uses
 the explicit stack. The default AOT build uses native recursion for
-declarations. Architecture D also tries native function parsing in waves
-with at most 32 live functions. Larger waves go directly to the SIMD8
-explicit stack for function parsing. A single deep function can force a
-whole wave to run again, so the threshold limits the cost of speculation.
-It is a scheduling heuristic, independent of the stack safety checks.
+declarations and for Architecture D function parsing at all wave sizes.
 Set `GPUCC_XE_PARSER` before starting an AOT process or daemon to override
 the selection.
 
@@ -106,19 +102,32 @@ the selection.
 | `decl` | Native recursion | SYCL, explicit stack |
 | `native` | Native recursion | Native recursion |
 
-The native workers use SIMD8. Each hardware thread has separate 128 KiB
-private and scratch stack allocations. The build reads the final DG2
-assembly and Level Zero metadata with `scripts/check_xe_stack.py`. It
-checks each recursive frame charge against both stacks, accounts for
-helper calls and reserves space for the kernel and the callee that first
-hits the guard. A different compiler or register allocation can change
-these sizes. Review the reported frames before changing the bounds.
+The native declaration pass first identifies common function signatures in
+parallel. Each candidate spans at most 128 tokens, with up to eight
+parameters and two pointer levels per type. An accepted header contains
+no internal semicolon or brace, so different workers can record the
+results in disjoint portions of a one-word-per-token buffer. Typedef
+lookup, type allocation and symbol registration still follow source order.
+The general parser handles unsupported syntax, unresolved types and waves
+without room for that buffer.
 
-If a native worker exceeds its budget, the driver discards the affected
-state and replays the work with the explicit stack. Function parsing can
-add symbols, data and assembly, so the driver rebuilds declarations before
-replaying a function wave. Use `GPUCC_TRACE=1` to inspect native launches
-and retries. Both paths compile on the GPU.
+The native workers use SIMD8. Each hardware thread has separate 128 KiB
+scratch and private stacks. The guards track them independently, with
+limits of 116 KiB and 96 KiB respectively. The build checks each charge
+against the final DG2 assembly and Level Zero metadata with
+`scripts/check_xe_stack.py`. It accounts for helper calls and reserves
+space for the kernel and the callee that first hits the guard. A different
+compiler or register allocation can change these sizes. Review the
+reported frames before changing the bounds.
+
+When a function hits a guard, the driver checks whether its body only
+uses scalar parameters, literals and supported expressions or branches.
+If every failed job qualifies, the explicit-stack worker retries just
+those functions in their original IR slots. Declarations, strings, calls
+and assembly can modify shared state. When a failed job might have done
+so, the driver rebuilds declarations and replays the wave. A declaration
+stack miss also starts from clean tables. Use `GPUCC_TRACE=1` to see the
+number of local retries or a full replay. Both paths run on the GPU.
 
 ## Execution and limits
 
@@ -176,6 +185,8 @@ uv run --no-project python -B scripts/check_preprocess.py
 uv run --no-project python -B scripts/check_backend.py --experimental --budget-mb 48
 uv run --no-project python -B tests/test_switches.py
 uv run --no-project python -B tests/test_parser_recursion.py
+uv run --no-project python -B tests/test_parser_jobs.py
+uv run --no-project python -B tests/test_xe_stack.py
 ```
 
 The parser test compares objects from both paths, checks nested expressions
@@ -268,7 +279,39 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
 
-## Architecture D parser comparison
+## Parallel signature planning and independent stack limits
+
+These A750 AOT measurements compare `4b43746` with `8581209` on the same
+machine. The earlier version switched waves above 32 live functions to
+explicit stacks. The new version used native recursion at both stages.
+Times are compiler wall times in milliseconds. Pairs show median / P95.
+The ratio compares warm medians. Every run linked and passed the GCC
+output and exit-status comparison.
+
+| Workload | Earlier warm | New warm | Speedup | New process |
+|---|---:|---:|---:|---:|
+| C99 | 71.61 / 72.23 | 66.65 / 76.88 | 1.07× | 258.90 / 284.03 |
+| Kernel | 32.01 / 32.43 | 30.86 / 37.47 | 1.04× | 213.38 / 232.68 |
+| Inline asm | 28.35 / 29.25 | 26.53 / 27.72 | 1.07× | 214.89 / 219.81 |
+| Two PCHs | 10.99 / 15.17 | 11.92 / 12.73 | 0.92× | 203.95 / 208.86 |
+| zlib | 138.71 / 139.63 | 111.38 / 114.78 | 1.25× | 312.58 / 320.28 |
+| SQLite | 886.28 / 893.37 | 637.94 / 640.40 | 1.39× | 855.01 / 864.42 |
+
+The earlier guard charged each stack the larger of the two frame sizes.
+When forced to run natively, 3 of 152 zlib jobs and 21 of 3,017 SQLite
+jobs hit that guard. The independent guards completed both workloads
+without replay. SQLite's median function parsing and IR time fell from
+404.00 to 240.21 ms. Its declaration pass took 274.13 ms on the earlier
+build, 216.39 ms with serial signature recognition (`eb0bfe3`) and
+190.04 ms with parallel recognition.
+
+The full suite showed higher P95 times for C99 and Kernel and a higher
+median for Two PCHs. In three more runs alternating the order of the
+two builds (60 warm samples each), C99 P95 went from 81.07 to 69.46 ms
+and Kernel P95 from 34.04 to 32.57 ms. The Two PCHs median was 10.30 ms
+before and 10.32 ms after. Treat that workload as effectively unchanged.
+
+## Earlier Architecture D parser comparison
 
 The reference is a fresh A750 AOT run of `c357c66` with SIMD16 explicit
 stacks. The two intermediate columns isolate SIMD8 and native declaration
@@ -381,7 +424,7 @@ column reports whole-card NVML samples, including driver memory.
 
 ## Limitations
 
-The A750 port uses the full scalar declaration and expression parsers.
+The A750 port retains scalar type resolution and expression parsing.
 CUDA retains additional specialized warp paths and an optional Lean
 parser. The benchmark harness leaves the CUDA Lean parser disabled.
 The Intel scheduler currently splits eligible
