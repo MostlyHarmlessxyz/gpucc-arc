@@ -168,21 +168,33 @@ def ready(server, sock):
         time.sleep(.001)
 
 
-def benchmark(name, tmp, gpucc, client):
+def benchmark(name, tmp, gpucc, client, xe_parser=None):
     workload = setup(name, tmp)
     sock = tmp / "daemon.sock"
     env = {**ENV, "SYCL_CACHE_PERSISTENT": "1", "GPUCC_DAEMON_BIN": str(gpucc),
            "GPUCC_DAEMON_SOCK": str(sock)}
+    if xe_parser:
+        env["GPUCC_XE_PARSER"] = xe_parser
     out, exe = tmp / "objects", tmp / "observed"
     out.mkdir()
     objects = [out / member for member in workload.members]
     args = ["--arch=D", "--profile", "--batch-size", "16" if name == "c99" else "96",
             "--outdir", out, *workload.args]
 
-    def sample(resident):
+    def sample(resident, verify=False):
         for obj in objects:
             obj.unlink(missing_ok=True)
-        result, wall = timed([client if resident else gpucc, *args], env)
+        trace = verify and xe_parser is not None
+        result, wall = timed([client if resident else gpucc, *args],
+                             {**env, "GPUCC_TRACE": "1"} if trace else env)
+        if trace:
+            log = result.stderr
+            selected = (b"[TRACE-D0] native" in log, b"[TRACE-D1] native" in log)
+            require(b"Device=Intel" in result.stdout and
+                    selected == (xe_parser != "stack", xe_parser == "native"),
+                    f"{name} did not select the requested A750 parser {xe_parser}")
+            if b"native stack limit" in log or b"[TRACE-D0]" in log and b"retry=1" in log:
+                print(f"  {name} used an explicit-stack retry during verification", flush=True)
         waves = profile(result, len(objects), pchs=2 if name == "pch" else 0, daemon=resident)
         require(sorted(out.iterdir()) == sorted(objects), f"{name} object list differs")
         _, link = timed(["gcc", *objects, *workload.link, "-o", exe], env)
@@ -196,7 +208,7 @@ def benchmark(name, tmp, gpucc, client):
             stats.update(peak_usm_bytes=int(memory[1]), retries=int(memory[2]))
         return stats
 
-    sample(False)
+    sample(False, verify=True)
     cold = [sample(False) for _ in range(COLD)]
     started = time.perf_counter()
     server = subprocess.Popen([gpucc, "--daemon", "--daemon-sock", sock], cwd=ROOT, env=env)
@@ -255,12 +267,18 @@ def main():
     parser.add_argument("--client", type=Path, default=ROOT / "build/gpucc-client")
     parser.add_argument("--workload", action="append", choices=NAMES, help="repeat to select multiple inputs")
     parser.add_argument("--json", type=Path, help="write all stage timings and individual samples")
+    parser.add_argument("--xe-parser", choices=("stack", "decl", "native"),
+                        help="select the A750 AOT parser for both cold and resident samples")
     parser.add_argument("--nvml", action="store_true", help="sample the UUID-bound CUDA GPU every 5 ms")
     options = parser.parse_args()
+    if options.nvml and options.xe_parser:
+        parser.error("--xe-parser requires the A750 AOT binary")
     gpucc = options.gpucc.resolve(strict=True)
     client = options.client.resolve(strict=True)
     report = {"gpucc": str(gpucc), "client": str(client), "cold_runs": COLD, "warm_runs": WARM,
               "workloads": {}, "errors": {}}
+    if options.xe_parser:
+        report["xe_parser"] = options.xe_parser
     print("Timing pairs are median/P95 in ms. OS and driver caches are warm.", flush=True)
     for name in options.workload or NAMES:
         try:
@@ -270,7 +288,7 @@ def main():
                         result = benchmark(name, Path(tmp), gpucc, client)
                     result.update(cuda_idle_bytes=memory.idle, cuda_peak_bytes=memory.peak)
                 else:
-                    result = benchmark(name, Path(tmp), gpucc, client)
+                    result = benchmark(name, Path(tmp), gpucc, client, options.xe_parser)
             report["workloads"][name] = result
             display(name, result)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:

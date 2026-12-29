@@ -45,7 +45,8 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 ## Quickstart
 
 The default build targets the Intel Arc A750 on x86-64 Linux. Install
-Intel oneAPI DPC++/C++, the Intel compute runtime, Level Zero, Clang,
+Intel oneAPI DPC++/C++ with GPU offload tools, the Intel compute runtime,
+`ocloc`, Level Zero development files, Clang,
 `uv`, GCC and binutils. See [Intel Arc setup and tests](docs/intel-arc.md)
 for the tested versions, build times and memory limits.
 

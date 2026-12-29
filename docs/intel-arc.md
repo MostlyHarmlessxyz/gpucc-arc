@@ -9,7 +9,8 @@ only to link completed objects.
 ## Build and run
 
 Run these commands from the repository root on x86-64 Linux with Intel
-oneAPI DPC++/C++, the Intel compute runtime, Level Zero, Clang, Python,
+oneAPI DPC++/C++ including its OpenMP GPU offload tools, the Intel compute
+runtime, `ocloc`, the Level Zero headers and loader, Clang, Python,
 `uv`, GCC and binutils. The build looks for `icpx` on PATH, then under
 `/opt/intel/oneapi/compiler/latest` and `~/intel/oneapi/compiler/latest`.
 Override it with `ICPX=/path/to/icpx`. The SYCL and Level Zero libraries
@@ -77,6 +78,48 @@ rmdir (dirname $GPUCC_DAEMON_SOCK)
 | Subgroups | 8, 16 and 32 lanes |
 | Arithmetic | 64-bit atomics available, no hardware FP64 |
 
+## Native parser images
+
+The AOT build compiles the recursive workers separately with the oneAPI
+OpenMP device compiler. The only C++ for OpenCL code is the one-pointer
+entry in `src/xe_entry.clcpp`. The build links its LLVM bitcode with the
+worker, translates the result to SPIR-V and runs `ocloc` for DG2. Disabling
+switch lookup-table conversion avoids 19-bit and 40-bit integers in the
+function parser that caused the tested graphics compiler to fail. The
+resulting native images are linked into the executable. They use the same
+Level Zero context, in-order SYCL queue, profiling events and device USM
+as the rest of the pipeline. No second host runtime schedules the work.
+
+Both paths share the declaration and function workers. The JIT build uses
+the explicit stack. The default AOT build uses native recursion for
+declarations. Architecture D also tries native function parsing in waves
+with at most 32 live functions. Larger waves go directly to the SIMD8
+explicit stack for function parsing. A single deep function can force a
+whole wave to run again, so the threshold limits the cost of speculation.
+It is a scheduling heuristic, independent of the stack safety checks.
+Set `GPUCC_XE_PARSER` before starting an AOT process or daemon to override
+the selection.
+
+| Mode | Declaration pass | Function parsing and IR |
+|---|---|---|
+| `stack` | SYCL, explicit stack | SYCL, explicit stack |
+| `decl` | Native recursion | SYCL, explicit stack |
+| `native` | Native recursion | Native recursion |
+
+The native workers use SIMD8. Each hardware thread has separate 128 KiB
+private and scratch stack allocations. The build reads the final DG2
+assembly and Level Zero metadata with `scripts/check_xe_stack.py`. It
+checks each recursive frame charge against both stacks, accounts for
+helper calls and reserves space for the kernel and the callee that first
+hits the guard. A different compiler or register allocation can change
+these sizes. Review the reported frames before changing the bounds.
+
+If a native worker exceeds its budget, the driver discards the affected
+state and replays the work with the explicit stack. Function parsing can
+add symbols, data and assembly, so the driver rebuilds declarations before
+replaying a function wave. Use `GPUCC_TRACE=1` to inspect native launches
+and retries. Both paths compile on the GPU.
+
 ## Execution and limits
 
 * The runtime checks the Level Zero backend, Intel vendor and PCI device ID.
@@ -88,7 +131,7 @@ rmdir (dirname $GPUCC_DAEMON_SOCK)
   iterative expander. The lexer scans nine-state transitions in source
   order. The structural index uses stable radix sorting and sizes the pair
   key for the TU count and brace depth.
-* During the build, `scripts/lower_device_recursion.py` reads Clang's JSON
+* For the explicit stack, `scripts/lower_device_recursion.py` reads Clang's JSON
   AST and rewrites 317 calls in 11 groups of mutually recursive parser
   routines into bounded dispatch loops. A worker has a private view of its
   token streams and a separate stack in device USM. Editing the parser can
@@ -114,6 +157,9 @@ rmdir (dirname $GPUCC_DAEMON_SOCK)
   subgroup, and C schedules functions in descending token-count order.
   Use D for GNU inline assembly and multi-PCH.
 * The runtime reserves the larger of 512 MiB and 15% of total VRAM.
+  AOT budgets another 512 MiB per possible native kernel handle. The
+  default and `native` allow two handles, `decl` one and `stack` none.
+  These private stacks are driver allocations outside the tracked USM total.
   `--batch-size` is an upper bound. The driver discards idle workspaces,
   can abandon cached PCH state, reduces a pending wave and, if needed,
   rebuilds its file closure. A single TU that cannot fit fails with a
@@ -129,7 +175,13 @@ make -j BACKEND=sycl SYCL_MODE=aot all test-sycl-stages
 uv run --no-project python -B scripts/check_preprocess.py
 uv run --no-project python -B scripts/check_backend.py --experimental --budget-mb 48
 uv run --no-project python -B tests/test_switches.py
+uv run --no-project python -B tests/test_parser_recursion.py
 ```
+
+The parser test compares objects from both paths, checks nested expressions
+and declarations against GCC, and requires traces of native execution and
+successful replay. Deep inputs must preserve existing output on failure.
+Pass `--reference` with an earlier AOT binary to compare across revisions.
 
 The backend checks compile real executables and compare stdout, stderr
 and exit status with GCC. They also inspect ELF symbols and relocations,
@@ -191,6 +243,9 @@ for each executable.
 for mode in aot jit
     uv run --no-project python -B scripts/bench_arc.py --gpucc build/sycl/$mode/gpucc --json build/bench-$mode.json
 end
+for parser in stack decl native
+    uv run --no-project python -B scripts/bench_arc.py --gpucc build/sycl/aot/gpucc --xe-parser $parser --json build/bench-$parser.json
+end
 ```
 
 Each workload has a verification run, five independent processes, an explicit
@@ -213,7 +268,36 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
 
-## Architecture D measurements
+## Architecture D parser comparison
+
+The reference is a fresh A750 AOT run of `c357c66` with SIMD16 explicit
+stacks. The two intermediate columns isolate SIMD8 and native declaration
+parsing. The default column uses the automatic selection in `f72e285`.
+Times are compiler wall times in milliseconds, including object writes.
+The first three timing columns are warm medians. Pairs show median / P95.
+Speedup compares the reference and default warm medians.
+
+| Workload | Reference | SIMD8 stack | SIMD8 decl | Default warm | Speedup | Default new process |
+|---|---:|---:|---:|---:|---:|---:|
+| C99 | 117.2 | 92.9 | 77.8 | 71.6 / 72.2 | 1.64× | 262.2 / 277.1 |
+| Kernel | 48.3 | 39.4 | 34.3 | 32.3 / 34.2 | 1.49× | 234.6 / 256.7 |
+| Inline asm | 40.1 | 33.2 | 29.3 | 27.9 / 28.9 | 1.43× | 219.3 / 245.4 |
+| Two PCHs | 11.9 | 12.8 | 10.8 | 10.7 / 12.4 | 1.11× | 209.3 / 215.7 |
+| zlib | 199.6 | 156.2 | 139.1 | 139.2 / 140.6 | 1.43× | 356.6 / 374.9 |
+| SQLite | 1431.4 | 1046.4 | 889.3 | 890.5 / 897.0 | 1.61× | 1125.0 / 1163.1 |
+
+On SQLite the median declaration phase dropped from 641.0 to 274.2 ms.
+Function parsing and IR generation dropped from 582.9 to 404.6 ms using
+SIMD8 explicit stacks. On C99, where the default also used native function
+parsing, those two phases dropped from 47.4 and 26.9 ms to 18.3 and
+11.2 ms respectively.
+
+Forcing `native` for the larger waves triggered an explicit-stack retry
+on both workloads. Warm compiler wall time rose to 195.0 / 200.4 ms for
+zlib and 1334.2 / 1343.2 ms for SQLite. All measured executables passed
+the same GCC comparisons, including requests that required replay.
+
+## Architecture D measurements before the parser refactor
 
 Each pair is median / P95 in milliseconds. The process and client columns
 include object writes. Linking and execution are outside those columns.
@@ -297,9 +381,10 @@ column reports whole-card NVML samples, including driver memory.
 
 ## Limitations
 
-The A750 port uses the full scalar declaration and expression parsers
-with explicit device stacks. CUDA retains additional specialized warp
-paths and the Lean parser. The Intel scheduler currently splits eligible
+The A750 port uses the full scalar declaration and expression parsers.
+CUDA retains additional specialized warp paths and an optional Lean
+parser. The benchmark harness leaves the CUDA Lean parser disabled.
+The Intel scheduler currently splits eligible
 large switches. Functions with object-level side effects use ordinary
 compilation, and oversized unsplittable bodies can hit parser limits.
 The type walker falls back to the ABI memory class when an aggregate
