@@ -251,6 +251,7 @@ void test_small() {
     for (unsigned i = 0; i < 513; ++i) values += std::to_string(i) + ",";
     const auto source = p.write("main.c", R"(
 typedef struct Record { char tag; int code; short delta; } Record;
+struct Grid { char marker; Record cells[2][3]; unsigned short end; } grid;
 enum { SCALE = (3 << 2) + 5 };
 Record record = {7, 0x11223344, -2};
 int result = SCALE * 3 - 5 / 2;
@@ -292,6 +293,16 @@ unsigned char bytes[] = {)" + values + "'\\n','Z',};\n"
     check_pair_prototype(b, 1, TID_F64);
     check_literal_arrays(a, b);
     check_tables(b);
+    const auto& grid = a.types.at(a.find("grid").type_id);
+    check(grid.kind == TY_STRUCT && grid.size == 80 && grid.align == 4 && grid.members_count == 3,
+          "struct containing a multidimensional array");
+    const auto& cells = a.fields.at(grid.members_start + 1);
+    const auto& matrix = a.types.at(cells.type_id);
+    const auto& row = a.types.at(matrix.base);
+    check(cells.offset == 4 && matrix.kind == TY_ARRAY && matrix.size == 72 && matrix.array_len == 2 &&
+          row.kind == TY_ARRAY && row.size == 36 && row.array_len == 3 &&
+          row.base == a.find("record").type_id && a.fields.at(grid.members_start + 2).offset == 76,
+          "nested array field stride and following field offset");
     const auto& rec = a.find("record");
     const auto& type = a.types.at(rec.type_id);
     check(type.kind == TY_STRUCT && type.size == 12 && type.align == 4 && type.members_count == 3 &&

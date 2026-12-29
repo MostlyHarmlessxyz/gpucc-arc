@@ -107,11 +107,29 @@ parallel. Each candidate spans at most 128 tokens, with up to eight
 parameters and three pointer levels per type. The planner recognizes
 sign-first integer spellings such as `unsigned long long int` and
 distinguishes explicit `signed char` from plain `char`. An accepted header
-contains no internal semicolon or brace, so different workers can record the
-results in disjoint portions of a one-word-per-token buffer. Typedef
-lookup, type allocation and symbol registration still follow source order.
-The general parser handles unsupported syntax, unresolved types and waves
-without room for that buffer.
+contains no internal semicolon or brace, so different workers can record
+the results in disjoint portions of a one-word-per-token buffer.
+
+One worker per TU registers consecutive planned functions in source
+order. It publishes each return type and parameter count immediately,
+so later declarations such as `__typeof__(f())` can inspect them. The
+worker reserves a separate parameter range for each declaration, including
+repeated prototypes. Other declarations still use the general parser.
+
+After registration, one work-item per accepted nonempty header resolves
+its parameters. A symbol must precede the recorded end of the symbol
+table at that declaration. If a typedef was rebound in place or an
+identifier could refer to an old-style parameter, D0 restores the
+original TU and PCH state and runs again with planning disabled.
+The general parser also handles waves without enough space for plans.
+
+The parallel pass reads existing pointer types and records any remaining
+pointer depth in the upper two bits of the parameter's type ID. Planning
+requires enough free bits for this temporary representation. One SIMD32
+subgroup per TU scans for unresolved parameters. Its leader creates
+missing types in parameter order and clears the temporary bits before
+PCH tagging or function compilation. This avoids duplicate allocations.
+Internal type numbers can differ from the explicit-stack parser.
 
 The same prepass recognizes file-scope tables with up to 4,096 integer
 or character literals, including optional unary signs. It handles flat
@@ -227,9 +245,11 @@ number of local retries or a full replay. Both paths run on the GPU.
 * D follows reachable functions to a fixed point and sorts jobs by length.
   It can split large switches, braced `if` / `else if` chains and long
   runs of assignments, as well as sequences of complete statements at
-  function scope. The skeleton records the surrounding control flow
-  and visible locals. Once those snapshots are ready, fragments can run
-  alongside ordinary functions. Each stitch group copies IR in source
+  function scope. A large, fully braced `if/else` immediately before
+  an assignment sequence can form an additional fragment containing
+  the condition and both arms. The skeleton records the surrounding
+  control flow and visible locals. Once those snapshots are ready,
+  fragments run alongside ordinary functions. Each stitch group copies IR in source
   order and resolves branches, including named jumps between fragments.
   A sequence fragment ending in dead code before the last fragment
   invalidates the split. This prevents the next fragment from emitting
@@ -400,6 +420,75 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## Parallel parameter construction and field layout
+
+The comparison uses `edd0104` and `5e3c452`. The native D0 entry now
+handles consecutive simple signatures in its own loop. During struct
+layout it reads each pending field, completes array dimensions when
+needed and writes the final record directly. This removes a copy and
+a separate pass over fields looking for arrays.
+
+| Native D0 assembly | Before | After |
+|---|---:|---:|
+| Instructions in the image | 163,140 | 165,114 |
+| Instructions in `parse_struct_or_union` | 8,024 | 7,748 |
+| UGM loads in `parse_struct_or_union` | 536 | 518 |
+| Entry spill / fill bytes across static sites | 2,080 / 4,224 | 1,824 / 3,488 |
+| Root scratch / private frame (B) | 1,280 / 4,368 | 1,216 / 4,048 |
+
+The larger D0 image spent less time in the serial worker. Separate
+diagnostic builds measured the following median device event times
+across 11 warm requests in milliseconds. The completion pass wrote only
+literal arrays in the older build. It also wrote 16,954 parameters for
+8,521 SQLite headers and 11,183 parameters for 5,090 zlib headers in
+the newer build. The final pass scans for missing pointer types.
+
+| Workload | Native worker before | Native worker after | Completion before | Completion after | Pointer types after |
+|---|---:|---:|---:|---:|---:|
+| SQLite | 104.687 | 73.335 | 0.029 | 0.310 | 0.787 |
+| zlib | 9.711 | 7.353 | 0.012 | 0.081 | 0.043 |
+
+The SIMD8 completion and SIMD32 pointer kernels had no annotated frame
+loads or stores in the diagnostic dumps. Both use the existing token
+plan and parameter storage. A test with 257 prototypes sharing three
+pointer levels allocated exactly three pointer types. A separate test
+with 512 distinct prototypes, repeated declarations and nine definitions
+produced the same object bytes on the old native, new native and
+explicit-stack paths.
+
+The D1 native worker image remained byte-identical. The planner moved
+one complete 4,274-token conditional out of the SQLite skeleton, increasing
+the fragment count from 171 to 172. The zlib count remained at 17.
+Neither workload required replay.
+
+The uninstrumented builds ran in both orders on the same A750. The
+table gives median / P95 wall time in milliseconds for 40 warm requests
+and ten fresh processes per version and workload. Timings include object
+writes and exclude linking. Every sample ran in one wave without a
+memory retry and the executables matched the GCC references.
+
+| Workload | Warm before | Warm after | New process before | New process after |
+|---|---:|---:|---:|---:|
+| C99 | 33.54 / 35.04 | 31.15 / 32.24 | 251.48 / 266.00 | 232.68 / 242.53 |
+| Kernel | 16.01 / 17.26 | 15.40 / 16.57 | 220.29 / 227.87 | 206.60 / 219.20 |
+| Inline asm | 14.60 / 15.39 | 14.61 / 16.48 | 212.64 / 227.62 | 210.34 / 227.14 |
+| Two PCHs | 11.17 / 12.16 | 10.89 / 12.58 | 210.80 / 218.13 | 200.40 / 207.14 |
+| zlib | 45.24 / 47.30 | 42.91 / 44.67 | 264.10 / 293.64 | 248.76 / 258.11 |
+| SQLite | 208.94 / 216.53 | 174.65 / 180.63 | 491.95 / 515.63 | 441.71 / 452.13 |
+
+On SQLite the warm median fell 16.41%. D0 fell from 107.38 to 76.40 ms
+and D1 from 43.49 to 37.89 ms. Peak tracked USM rose by 0.43 MiB.
+On zlib the warm median fell 5.17%. D0 fell from 10.78 to 8.64 ms and
+D1 changed by less than 0.05 ms. Peak tracked USM was unchanged. Warm
+P95 increased for inline assembly and the two-PCH project.
+
+With a different SQLite version string on each of 20 requests per
+version, median / P95 wall time fell from 313.04 / 319.70 to
+279.96 / 287.73 ms. Each request missed the directive cache. Every
+generated shell reported the updated version and matched the query
+results. CUDA preprocessing of the four production translation units
+matched the preceding regression build after whitespace normalization.
 
 ## DG2 call frames and long-running tasks
 
