@@ -217,18 +217,21 @@ GPUCC_INLINE int32_t elf_find_asm_hash(
 {
     uint32_t mask = TU_SYM_HASH_CAP - 1u;
     uint32_t slot = (uint32_t)(h & mask);
-    int32_t best = -1;
+    // Atomic insertion order varies across work-items. Match the linear
+    // search's first definition, then its first remaining candidate.
+    int32_t first_def = -1, first = -1;
     for (uint32_t p = 0u; p < ELF_ASM_HASH_PROBE_LIMIT; ++p) {
         int32_t cand = env.tag_hash[(slot + p) & mask];
         if (cand < 0) break;
         const SymRec& cs = env.syms[cand];
         if (cs.asm_name_len == len &&
             dev_streq(tu_str_ptr(env, d_src, cs.asm_name_off), len, name, len)) {
-            if (!cs.is_alias && cs.is_defined) return cand;
-            if (best < 0) best = cand;
+            if (!cs.is_alias && cs.is_defined && (first_def < 0 || cand < first_def))
+                first_def = cand;
+            if (first < 0 || cand < first) first = cand;
         }
     }
-    return best;
+    return first_def >= 0 ? first_def : first;
 }
 
 struct ElfEmitStorage {

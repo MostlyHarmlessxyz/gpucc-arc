@@ -425,6 +425,26 @@ struct IndexedLayoutData {
 
 class EncodeIndexedFuncs;
 
+static void test_asm_probe_order() {
+    // A declaration and an alias can share an asm label. Simulate the
+    // declaration winning the atomic insert despite appearing second.
+    constexpr char label[] = "renamed";
+    constexpr uint32_t len = sizeof(label) - 1;
+    const auto hash = fnv1a_hash(label, len);
+    SymRec syms[2]{};
+    syms[0].is_alias = 1;
+    syms[0].asm_name_len = syms[1].asm_name_len = len;
+    std::vector<int32_t> slots(TU_SYM_HASH_CAP, -1);
+    slots[hash & (TU_SYM_HASH_CAP - 1)] = 1;
+    slots[(hash + 1) & (TU_SYM_HASH_CAP - 1)] = 0;
+    TuEnv env{};
+    env.syms = syms;
+    env.tag_hash = slots.data();
+    check(elf_find_asm_linear(env, label, 2, label, len) == 0 &&
+          elf_find_asm_hash(env, label, hash, label, len) == 0,
+          "asm alias selection must not depend on insertion order");
+}
+
 static void test_indexed_layout() {
     auto run_case = [](bool use_tag_hash) {
         using D = IndexedLayoutData;
@@ -592,13 +612,13 @@ static void test_indexed_layout() {
         check(length > 0, "indexed layout length");
 
         gpu::DeviceBuffer<uint8_t> obj;
-        auto buf = obj.ensure(length);
-        gpu::memset(buf, 0, length);
+        auto elf_buf = obj.ensure(length);
+        gpu::memset(elf_buf, 0, length);
         gpu::k_elf_emit_tus(&d->tu, 1, &d->env, d->jobs, d->code, nullptr, d->src, &d->out, d->offs,
-                            buf, d->map, D::kNumSyms, 1u);
+                            elf_buf, d->map, D::kNumSyms, 1u);
 
         std::vector<uint8_t> bytes(length);
-        gpu::memcpy(bytes.data(), buf, length);
+        gpu::memcpy(bytes.data(), elf_buf, length);
         gpu::memcpy(&h, d, sizeof(h));
 
         // Verify all 64 direct asm aliases and 8 chained aliases resolved to defined targets
@@ -634,6 +654,7 @@ int main(int argc, char** argv) {
     const size_t before = gpu::memory_budget().allocated_bytes;
     test_batch(argc == 2 ? argv[1] : nullptr);
     test_sections();
+    test_asm_probe_order();
     test_indexed_layout();
     check(gpu::memory_budget().allocated_bytes == before, "ELF fixtures leaked device storage");
     std::printf("%s, ELF layout, sections and emission passed\n", gpu::caps().name.c_str());
