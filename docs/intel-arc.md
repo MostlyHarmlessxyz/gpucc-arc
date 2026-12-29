@@ -231,7 +231,10 @@ link across compilers, compare two PCH groups against disabled PCH,
 test archive splitting, and exercise cold and resident error recovery.
 The switch test runs each generated function for every arm, compares
 objects across repeated builds and checks the trace for single-worker
-execution and forced retry.
+execution and forced retry. With a 6 MiB USM budget, one worker handles
+all nine chunks of the 830-arm switch. The mixed scheduling test checks
+67 functions across three TUs with two split switches. A 20 MiB budget
+reduced the worker pool from 67 to nine and preserved the GCC results.
 
 The separate preprocessor check uses GCC to compile both the source and
 the expanded `.i` file to isolate frontend behavior. It supplies GCC's
@@ -314,6 +317,42 @@ and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
 256 GRFs all matched the fixture. SIMD32 increased spills and the larger
 register file gave inconsistent timing improvements, so 128 GRFs remains
 the default.
+
+## Scalar work-group scheduling
+
+The A750 measurements compare AOT builds of `31392eb` and `43bfb71`.
+Two runs in opposite order gave 40 warm requests and ten new processes
+per build and workload. The RTX 3090 reference used CUDA 11.8 and
+`sm_86`, with 20 warm requests and five new processes on an idle GPU.
+All requests completed in one wave. Each executable matched GCC.
+
+Each pair is median / P95 compiler wall time in milliseconds, including
+object writes and excluding linking. Warm requests reuse unchanged
+inputs. The two GPU models ran on different hosts, so the comparison
+includes differences in host processing, system headers and drivers.
+
+| Workload | A750 warm before | A750 warm after | 3090 warm | A750 new process before | A750 new process after | 3090 new process |
+|---|---:|---:|---:|---:|---:|---:|
+| C99 | 35.07 / 39.83 | 34.33 / 36.04 | 13.93 / 14.47 | 241.62 / 263.17 | 241.07 / 265.05 | 334.06 / 387.49 |
+| Kernel | 16.18 / 18.87 | 15.38 / 15.78 | 6.26 / 6.46 | 213.51 / 235.49 | 205.06 / 232.90 | 322.72 / 333.81 |
+| Inline asm | 14.91 / 16.06 | 14.00 / 15.20 | 13.34 / 13.89 | 216.10 / 243.55 | 217.36 / 229.80 | 322.05 / 350.15 |
+| Two PCHs | 10.74 / 11.80 | 10.23 / 12.03 | 4.65 / 5.63 | 211.83 / 224.81 | 189.11 / 219.38 | 356.33 / 392.69 |
+| zlib | 68.75 / 72.01 | 66.42 / 72.91 | 21.03 / 21.34 | 309.30 / 333.50 | 282.99 / 302.35 | 378.13 / 384.94 |
+| SQLite | 490.87 / 502.62 | 344.88 / 356.34 | 73.84 / 76.12 | 822.21 / 841.47 | 628.95 / 642.15 | 444.25 / 445.09 |
+
+SQLite warm median time fell by 29.7%. Median declaration time fell
+from 190.36 to 145.02 ms and function parsing and IR generation from
+240.83 to 143.20 ms. The corresponding 3090 times were 21.76 and
+19.75 ms. The A750's tracked USM peak stayed at 2,791 MiB for SQLite
+and 1,118 MiB for zlib. Warm P95 increased slightly for zlib and Two
+PCHs, as did the new-process median for inline asm and P95 for C99.
+
+In a separate SQLite test, each daemon request changed the version
+string in a temporary copy of `sqlite3.c` and recompiled both TUs.
+Every trace showed a directive plan miss. Each linked shell returned
+the new string from `SELECT sqlite_version();` and reproduced the GCC
+query results. With tracing enabled, 20 requests after the first compile
+took 626.25 / 633.66 ms before and 448.51 / 454.98 ms after.
 
 ## Preprocessor measurements
 
