@@ -2,6 +2,7 @@
 #include "daemon_security.h"
 #include "daemon_ipc.hpp"
 #include "host_vfs.hpp"
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -330,6 +331,8 @@ struct DaemonState {
     bool              cached_pch_valid = false;
 #ifdef GPUCC_SYCL
     WaveStorage wave;
+    gpu::HostBuffer<uint8_t> h_pinned[2];
+    size_t h_pinned_cap = 0;
 #else
     TokenStreamSoA    ts{};
     TuDesc*           d_tus = nullptr;
@@ -353,6 +356,17 @@ struct DaemonState {
     void init_once() {
 #ifdef GPUCC_SYCL
         (void)gpu::queue();
+        bool high_vram = (gpu::caps().vram_bytes >= (20ULL << 30));
+        h_pinned_cap = std::min<size_t>(high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024),
+                                        gpu::caps().max_alloc_bytes);
+        try {
+            h_pinned[0].ensure(h_pinned_cap);
+            h_pinned[1].ensure(h_pinned_cap);
+        } catch (const gpu::MemoryError&) {
+            h_pinned[0].release();
+            h_pinned[1].release();
+            h_pinned_cap = 0;
+        }
 #else
         cudaFree(0);
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
@@ -430,7 +444,6 @@ struct WriteJob {
     std::vector<uint32_t> tu_size;
     OutputSink sink;
     bool append_archive = false;
-    bool precreated = false;
 };
 
 static void write_all_parallel(const WriteJob& j, bool& err) {
@@ -448,7 +461,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
         return;
     }
 
-    const bool fast_notrunc = (j.precreated && j.sink.dir_fd >= 0);
+    const bool fast_notrunc = (j.sink.precreated && j.sink.dir_fd >= 0);
     auto write_one = [&](size_t i) -> bool {
         int fd = -1;
         if (fast_notrunc && i < j.sink.rel_names.size()) {
@@ -640,6 +653,8 @@ struct CompileRequest {
     GpuPchContext local_pch_ctx;
 #ifdef GPUCC_SYCL
     WaveStorage local_wave;
+    gpu::HostBuffer<uint8_t> h_pinned[2];
+    size_t h_pinned_cap = 0;
     WaveStorage& wave() { return daemon ? daemon->wave : local_wave; }
 
     // This never frees the active input slab. Its offsets remain valid on
@@ -689,6 +704,8 @@ struct CompileRequest {
         if (daemon) return;
 #ifdef GPUCC_SYCL
         local_wave.release();
+        h_pinned[0].release();
+        h_pinned[1].release();
 #else
         if (local_ts.d_src) cudaFree(local_ts.d_src);
         if (local_ts.d_kind) {
@@ -982,54 +999,52 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
     }
 
-#ifndef GPUCC_SYCL
     const bool precreate = out_dir_fd >= 0 && total_tus >= 32;
     // Background --outdir 0-byte Pre-Creator:
     // On overlayfs/ext4, O_CREAT+O_TRUNC for 1,891 files takes ~120ms serially on dir inode lock,
     // while O_WRONLY into already-created 0-byte files scales to 16 threads in ~14ms!
     // Pre-create all empty `.o` files on 4 CPU threads CONCURRENTLY with the GPU compile -> 0ms critical path!
     struct OutdirPrecreator {
+        enum : unsigned { nthr = 4 };
+        struct alignas(64) Progress {
+            std::atomic<size_t> next{0};
+        };
         std::vector<std::thread> ths;
-        std::unique_ptr<std::atomic<uint32_t>[]> wave_done;
-        std::vector<uint32_t> wave_counts;
+        std::array<Progress, nthr> progress;
+        std::atomic<bool> failed{false};
+        size_t total_files = 0;
         bool active = false;
 
-        void start(int dir_fd, const std::vector<std::string>& rel_names, uint32_t batch_size, uint32_t nwaves) {
-            if (dir_fd < 0 || rel_names.size() < 32 || nwaves == 0) return;
+        void start(int dir_fd, const std::vector<std::string>& rel_names) {
+            if (dir_fd < 0 || rel_names.size() < 32) return;
             active = true;
-            wave_done.reset(new std::atomic<uint32_t>[nwaves]);
-            wave_counts.resize(nwaves, 0);
-            for (uint32_t w = 0; w < nwaves; w++) {
-                wave_done[w].store(0, std::memory_order_relaxed);
-                uint32_t ws = w * batch_size;
-                uint32_t wc = (ws + batch_size <= rel_names.size()) ? batch_size : ((uint32_t)rel_names.size() - ws);
-                wave_counts[w] = wc;
+            total_files = rel_names.size();
+            for (unsigned t = 0; t < nthr; t++) {
+                progress[t].next.store(t, std::memory_order_relaxed);
             }
-            const unsigned nthr = 4;
             ths.reserve(nthr);
             for (unsigned t = 0; t < nthr; t++) {
-                ths.emplace_back([this, dir_fd, &rel_names, batch_size, nwaves, t, nthr]() {
-                    for (uint32_t w = 0; w < nwaves; w++) {
-                        uint32_t ws = w * batch_size;
-                        uint32_t wc = wave_counts[w];
-                        uint32_t mine = 0;
-                        for (uint32_t i = t; i < wc; i += nthr) {
-                            int fd = ::openat(dir_fd, rel_names[ws + i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                            if (fd >= 0) ::close(fd);
-                            mine++;
-                        }
-                        if (mine > 0) wave_done[w].fetch_add(mine, std::memory_order_release);
+                ths.emplace_back([this, dir_fd, &rel_names, t]() {
+                    for (size_t i = t; i < total_files; i += nthr) {
+                        int fd = ::openat(dir_fd, rel_names[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (fd < 0 || ::close(fd) != 0)
+                            failed.store(true, std::memory_order_relaxed);
+                        progress[t].next.store(i + nthr, std::memory_order_release);
                     }
                 });
             }
         }
-        bool wait_wave(uint32_t w) {
-            if (!active || w >= wave_counts.size()) return false;
-            uint32_t target = wave_counts[w];
-            while (wave_done[w].load(std::memory_order_acquire) < target) {
-                std::this_thread::yield();
+        bool wait_range(uint32_t w_start, uint32_t w_count) {
+            if (!active || w_count == 0) return false;
+            const size_t end = size_t(w_start) + w_count;
+            if (end > total_files) return false;
+            for (unsigned t = 0; t < nthr; t++) {
+                while (progress[t].next.load(std::memory_order_acquire) < end) {
+                    std::this_thread::yield();
+                }
             }
-            return true;
+            // Keep waiting for all creators before falling back to O_TRUNC.
+            return !failed.load(std::memory_order_relaxed);
         }
         void join_all() {
             for (auto& th : ths) if (th.joinable()) th.join();
@@ -1039,8 +1054,22 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         ~OutdirPrecreator() { join_all(); }
     } precreator;
     if (precreate) {
-        precreator.start(out_dir_fd, all_rel_names, opt.batch_size, num_waves);
+        precreator.start(out_dir_fd, all_rel_names);
     }
+
+#ifdef GPUCC_SYCL
+    if (daemon) {
+        h_pinned_cap = daemon->h_pinned_cap;
+    } else if (total_tus > 1) {
+        bool high_vram = (gpu::caps().vram_bytes >= (20ULL << 30));
+        size_t cap_hi = std::min<size_t>(high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024),
+                                         gpu::caps().max_alloc_bytes);
+        size_t est = (total_tus >= 32)
+                         ? std::min(cap_hi, std::max<size_t>(16ULL * 1024 * 1024, (size_t)opt.batch_size * 240ULL * 1024ULL))
+                         : (8ULL * 1024 * 1024);
+        h_pinned_cap = std::min((est + 4095u) & ~size_t(4095u), gpu::caps().max_alloc_bytes);
+    }
+#else
 
     // Fast D2H host buffers:
     // - In daemon mode: persistent cudaMallocHost buffers stay hot -> 0ms alloc, 24.9 GB/s PCIe Gen4 D2H!
@@ -1189,6 +1218,13 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         try {
             std::vector<int32_t> fids;
             if (local_vfs) {
+                // Avoid concurrent global_vfs_pool() use between build_host() and writer_thr.
+                if (writer_thr.joinable()) {
+                    auto twj0 = std::chrono::high_resolution_clock::now();
+                    writer_thr.join();
+                    async_wait_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::high_resolution_clock::now() - twj0).count();
+                }
                 std::vector<std::string> sources;
                 for (uint32_t i = 0; i < w_count; ++i)
                     sources.push_back(opt.inputs[wave_order[w_start + i]]);
@@ -1220,6 +1256,25 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
                 return reused_ir;
             });
             tw_s2 = std::chrono::high_resolution_clock::now();
+            const int slot = int(w & 1);
+            if (daemon) {
+                obj_out.pinned_buf = daemon->h_pinned[slot].data();
+                obj_out.pinned_cap = daemon->h_pinned[slot].capacity();
+            } else if (h_pinned_cap > 0 && (w_count < total_tus || total_tus >= 16)) {
+                obj_out.ensure_pinned_ready = [this, slot](uint8_t*& pbuf, size_t& pcap) {
+                    if (!h_pinned[slot].data()) {
+                        try {
+                            h_pinned[slot].ensure(h_pinned_cap);
+                        } catch (const gpu::MemoryError&) {
+                            pbuf = nullptr;
+                            pcap = 0;
+                            return;
+                        }
+                    }
+                    pbuf = h_pinned[slot].data();
+                    pcap = h_pinned[slot].capacity();
+                };
+            }
             switch (opt.arch) {
                 case ARCH_A_TU_THREAD:  gpu_run_backend_arch_a(ts, tus, w_count, wp, obj_out); break;
                 case ARCH_B_TU_WARP:    gpu_run_backend_arch_b(ts, tus, w_count, wp, obj_out); break;
@@ -1320,16 +1375,12 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
 
         auto tw0 = std::chrono::high_resolution_clock::now();
-#ifdef GPUCC_SYCL
-        const bool wave_precreated = false;
-        const bool async_output = false;
-#else
-        bool wave_precreated = precreator.wait_wave(w);
-        bool async_output = num_waves > 1;
-#endif
+        const bool wave_precreated = precreator.wait_range(w_start, w_count);
+        const bool async_output = (num_waves > 1) || (w_start + w_count < total_tus);
         OutputSink sink;
         sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
         if (!pack_once) sink.archive_path = archive_path;
+        sink.precreated = wave_precreated;
         sink.paths.resize(w_count);
         sink.rel_names.resize(w_count);
         for (uint32_t i = 0; i < w_count; i++) {
@@ -1337,8 +1388,18 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             sink.rel_names[i] = all_rel_names[w_start + i];
         }
         bool append_ar = (w > 0);
+        const bool has_finalizer = static_cast<bool>(obj_out.async_finalize_and_write);
+        const bool used_pinned = (obj_out.pinned_buf && obj_out.total_bytes > 0 &&
+                                  obj_out.total_bytes <= obj_out.pinned_cap && obj_out.elf_buf.empty());
+        if (do_trace) {
+            const bool fast_notrunc = (sink.precreated &&
+                                       sink.dir_fd >= 0 && sink.archive_path.empty());
+            fprintf(stderr, "[TRACE-OUT %u] tus=%u async=%d precreated=%d fast_notrunc=%d pinned=%d\n",
+                    w, w_count, int(async_output), int(wave_precreated), int(fast_notrunc), int(used_pinned));
+            fflush(stderr);
+        }
 
-        if (obj_out.async_finalize_and_write) {
+        if (has_finalizer) {
             auto fn = std::move(obj_out.async_finalize_and_write);
             if (async_output) {
                 start_writer([this, fn = std::move(fn), sink = std::move(sink), append_ar]() {
@@ -1349,7 +1410,6 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             }
         } else {
             WriteJob job;
-            bool used_pinned = (obj_out.pinned_buf && obj_out.total_bytes > 0 && obj_out.total_bytes <= obj_out.pinned_cap && obj_out.elf_buf.empty());
             if (used_pinned) {
                 job.base_ptr = obj_out.pinned_buf;
             } else {
@@ -1367,7 +1427,6 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             job.tu_size = std::move(obj_out.tu_size);
             job.sink    = std::move(sink);
             job.append_archive = append_ar;
-            job.precreated = wave_precreated;
 
             if (async_output) {
                 start_writer([this, j = std::move(job)]() {
@@ -1409,9 +1468,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         auto tw1 = std::chrono::high_resolution_clock::now();
         async_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     }
-#ifndef GPUCC_SYCL
     precreator.join_all();
-#endif
     if (writer_err) return 1;
     auto publish_start = std::chrono::high_resolution_clock::now();
     if (pack_once) {

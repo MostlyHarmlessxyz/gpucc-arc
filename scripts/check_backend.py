@@ -246,6 +246,21 @@ def pch(tmp, gpucc):
             f"expected two groups of 16 TUs\n{result.stderr.decode()}")
     require(sorted(p.name for p in out.iterdir()) == sorted(project.members), "incorrect --outdir names")
     project.link([out / name for name in project.members])
+    # Multi-wave --outdir must overlap writes on writer_thr, precreate staged files, and stage via pinned host buffers.
+    multi_out = tmp / "objects_multi"
+    multi = run([gpucc, "--profile", "--outdir", multi_out, "--batch-size", "8", *project.args], env)
+    multi_waves = profile(multi, 32, pchs=2, batch=8)
+    require(multi_waves == 4, f"expected 4 waves for multi-wave --outdir, got {multi_waves}")
+    trace_out = re.findall(
+        rb"\[TRACE-OUT (\d+)\] tus=(\d+) async=(\d+) precreated=(\d+) fast_notrunc=(\d+) pinned=(\d+)",
+        multi.stderr,
+    )
+    require(len(trace_out) == multi_waves and all(
+        int(a) == 1 and int(pr) == 1 and int(fn) == 1 and int(pin) == 1
+        for _, _, a, pr, fn, pin in trace_out
+    ), f"expected async+precreated+fast_notrunc+pinned on all waves:\n{multi.stderr.decode()}")
+    require(sorted(p.name for p in multi_out.iterdir()) == sorted(project.members), "incorrect multi-wave --outdir names")
+    project.link([multi_out / name for name in project.members])
     exe = tmp / "uncached"
     result = run([gpucc, "--profile", *project.args, project.driver, "-o", exe],
                  {**env, "GPUCC_NO_PCH": "1"})

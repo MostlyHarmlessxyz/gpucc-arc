@@ -180,6 +180,9 @@ $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
 test-vfs: $(OBJDIR)/test_vfs
 	$<
 
+test-finalizer: $(OBJDIR)/test_finalizer
+	$<
+
 INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach ir post_ir host_asm_emit)
 test-infra: $(INFRA_TESTS)
 	@set -e; for t in $^; do echo "==> $$t"; "$$t"; done
@@ -187,9 +190,9 @@ test-infra: $(INFRA_TESTS)
 test-softfloat: $(OBJDIR)/test_softfloat
 	$<
 
-test-sycl-stages: test-infra test-softfloat test-vfs test-preprocess test-lexer test-index test-frontend test-decl test-codegen test-elf
-test: test-infra test-softfloat test-vfs test-preprocess test-lexer test-index
-.PHONY: test-infra test-softfloat test-vfs test-sycl-stages
+test-sycl-stages: test-infra test-softfloat test-vfs test-finalizer test-preprocess test-lexer test-index test-frontend test-decl test-codegen test-elf
+test: test-infra test-softfloat test-vfs test-finalizer test-preprocess test-lexer test-index
+.PHONY: test-infra test-softfloat test-vfs test-finalizer test-sycl-stages
 endif
 
 .SECONDARY:
