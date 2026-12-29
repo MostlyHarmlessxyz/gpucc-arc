@@ -180,6 +180,49 @@ inline void plan_assignments(const TokenStreamSoA& ts, const FuncJob& job, Split
     plan.count = count;
 }
 
+// Cut a suffix at complete outer statements. Leave all leading
+// declarations in the skeleton. The parser also rejects a declaration at
+// fragment scope, where its binding would be invisible in later fragments.
+inline void plan_statements(const TokenStreamSoA& ts, const FuncJob& job, SplitPlan& plan) {
+    const auto* k = ts.d_kind;
+    const auto* match = ts.d_match;
+    const uint32_t rb = job.body_end;
+    const uint32_t target = std::max(PAR_TARGET_CHUNK_TOKS,
+        (job.tok_len + PAR_MAX_CHUNKS_PER_FUNC - 1) / PAR_MAX_CHUNKS_PER_FUNC);
+    uint32_t count = 0;
+    bool boundary = true;
+    for (uint32_t i = job.body_start + 1; i < rb; ++i) {
+        const uint8_t kind = k[i];
+        if (kind == TK_DO) return;
+        if (boundary && kind != TK_ELSE) {
+            if (kind == TK_IF || kind == TK_FOR || kind == TK_WHILE ||
+                (kind == TK_IDENT && k[i + 1] == TK_ASSIGN)) {
+                if (!count || i - plan.starts[count - 1] >= target) {
+                    if (count == PAR_MAX_CHUNKS_PER_FUNC) return;
+                    plan.starts[count++] = i;
+                }
+            } else if (kind == TK_IDENT && k[i + 1] == TK_IDENT) {
+                count = 0;
+            } else if (kind != TK_IDENT && kind != TK_LPAREN && kind != TK_LBRACE &&
+                       kind != TK_RETURN && kind != TK_GOTO && kind != TK_SEMI &&
+                       kind != TK_STAR && kind != TK_INC && kind != TK_DEC) {
+                count = 0;
+            }
+        }
+        if (kind == TK_LPAREN || kind == TK_LBRACK || kind == TK_LBRACE) {
+            if (match[i] <= i || match[i] >= rb) return;
+            i = match[i];
+        }
+        boundary = kind == TK_SEMI || kind == TK_LBRACE;
+    }
+    if (!boundary || count < 2 || rb - plan.starts[0] < job.tok_len / 2) return;
+    plan.left = job.body_start;
+    plan.right = rb;
+    plan.mode = PAR_SEQ;
+    plan.shared_effects = true;
+    plan.count = count;
+}
+
 // A split that might publish static storage, strings or symbols needs a
 // clean declaration environment on failure. Reserve this path for long
 // bodies. Ordinary switches retain inexpensive local retry.
@@ -190,7 +233,7 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
     const uint32_t end = job.body_end;
     // Kernel-mode constant tracking only scans a bounded lookahead.
     const bool large = expanded && !(env.compile_flags & CF_KERNEL_MODEL) &&
-                       job.tok_len >= 6 * PAR_TARGET_CHUNK_TOKS;
+                       job.tok_len >= 4 * PAR_TARGET_CHUNK_TOKS;
     // Scan adjacent tokens together. Only the final selection of boundaries
     // and the order-sensitive checks for named local tags need a serial walk.
     constexpr uint32_t reject = 1, effects = 2, statics = 4;
@@ -200,7 +243,9 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
     for (size_t i = size_t(job.body_start) + 1 + it.get_local_linear_id();
          i < end; i += it.get_local_range(0)) {
         const uint8_t kind = k[i];
-        if (kind == TK_HASH || kind == TK_ASM || kind == TK_EXTERN || kind == TK_ATTRIBUTE ||
+        // A fragment cannot see a constant established in a previous one.
+        if (kind == TK_BUILTIN_CONSTANT_P || kind == TK_HASH || kind == TK_ASM ||
+            kind == TK_EXTERN || kind == TK_ATTRIBUTE ||
             kind == TK_TYPEDEF || kind == TK_ELLIPSIS || kind == TK_ENUM) flags |= reject;
         if (kind == TK_GOTO && (k[i + 1] != TK_IDENT || i + 2 >= end || k[i + 2] != TK_SEMI))
             flags |= reject;
@@ -294,6 +339,7 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
         if (large) {
             plan_chain(tokens, job, plan);
             if (!plan.count && !switches) plan_assignments(tokens, job, plan);
+            if (!plan.count && !switches) plan_statements(tokens, job, plan);
             check_tag();
         }
         return;
@@ -366,7 +412,10 @@ inline bool stitch(const ParFuncDesc& pd, const ParChunkResult* chunks,
     uint32_t def = none;
     for (uint32_t c = 0; c < pd.num_chunks; ++c) {
         const auto& part = chunks[pd.chunk_base + c];
+        // A following sequence fragment starts with live control flow.
+        // Reparse if it should instead skip dead code up to a label.
         if (part.abort_flag || part.err_code || (is_switch && part.num_exits) ||
+            (pd.mode == PAR_SEQ && c + 1 < pd.num_chunks && part.ended_dead) ||
             (!is_switch && part.num_breaks && !pd.has_outer_loop) ||
             (part.num_conts && !pd.has_outer_loop) || pos > limit || part.ir_len > limit - pos)
             return false;

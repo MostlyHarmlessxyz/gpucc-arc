@@ -122,19 +122,21 @@ int main(void) {
     print(f"PASS extended switch control flow and static storage (replay={replay})")
 
 
-def check_split(gpucc, source, counts):
+def check_split(gpucc, source, counts, *, split=True):
     exe, ref = source.with_suffix(""), source.with_suffix(".gcc")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GPUCC_")}
     env["GPUCC_TRACE"] = "1"
     log = run([gpucc, "-nostdinc", source, "-o", exe], env).stderr.decode()
     trace = re.search(r"\[TRACE-D1\] functions=2 workers=\d+ IR capacity=\d+ "
                       rf"switches=0 chunks=(\d+) retries=0 {counts}$", log, re.M)
-    if not trace or int(trace[1]) < 2 or "replaying wave" in log or "native stack limit" in log:
-        raise RuntimeError(f"expected successful {source.stem} split ({counts})\n{log}")
+    chunks = int(trace[1]) if trace else -1
+    scheduled = chunks >= 2 if split else chunks == 0
+    if not scheduled or "replaying wave" in log or "native stack limit" in log:
+        raise RuntimeError(f"unexpected {source.stem} scheduling (expected {counts})\n{log}")
     run(["gcc", source, "-o", ref])
     if run([exe], timeout=10).stdout != run([ref], timeout=10).stdout:
         raise RuntimeError(f"{source.stem} output differs from GCC")
-    return int(trace[1])
+    return chunks
 
 
 def if_chain(gpucc, root):
@@ -181,6 +183,50 @@ int main(void) {
 """)
     chunks = check_split(gpucc, source, "chains=0 sequences=1")
     print(f"PASS 360 dependent assignments and stores, {chunks} chunks")
+
+
+def statements(gpucc, root):
+    # Both unbraced else clauses must stay with their respective if.
+    branches = [f"if (x & {1 << (i % 5)}) if (x & {1 << ((i + 1) % 5)}) "
+                f"total += {i}; else total ^= {i}; else total += {i + 1};" for i in range(140)]
+    for name, split, statement in [
+        ("statements", True, "while (j < 3) { total += j++; }"),
+        ("do_while", False, "do { total += j++; } while (j < 3);"),
+        ("constant_p", False, "if (__builtin_constant_p(x)) total += 12;"),
+    ]:
+        source = root / f"{name}.c"
+        source.write_text("\n".join([
+            "extern int printf(const char *, ...);",
+            "int pick(int x) {",
+            "    int total = x + 7, j = x % 4;",
+            "    if (x < 0) goto done;",
+            "    for (int i = 0; i < 3; ++i) { int term = x + i; total += term; }",
+            *branches[:70],
+            "    if (x == 9) return total * 3;",
+            statement,
+            *branches[70:],
+            "done: return total + 17;",
+            "}",
+            "int main(void) {",
+            '    for (int x = -1; x < 32; ++x) printf("%d\\n", pick(x));',
+            "    return 0;",
+            "}", ""]))
+        chunks = check_split(gpucc, source, f"chains=0 sequences={int(split)}", split=split)
+        print(f"PASS {source.stem} control flow, {chunks} chunks")
+
+
+def dead_after_return(gpucc, root):
+    source, obj, exe = root / "dead.c", root / "dead.o", root / "dead"
+    # A new fragment starting at x = 2 must not resurrect the dead call.
+    source.write_text("extern int missing(void);\nint main(void) { int x; x = 0; {" +
+                      ";" * 4096 + "} return x; x = 2; return missing(); }\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GPUCC_")}
+    run([gpucc, "-nostdinc", "-c", source, "-o", obj], env)
+    if re.search(rb"\bmissing\b", run(["readelf", "-rW", obj]).stdout):
+        raise RuntimeError("unreachable call emitted a relocation")
+    run(["gcc", obj, "-o", exe])
+    run([exe], timeout=10)
+    print("PASS no call to an undefined function after a return")
 
 
 def case_scope(gpucc, root):
@@ -239,5 +285,7 @@ if __name__ == "__main__":
         extended(compiler, Path(directory), replay=True)
         if_chain(compiler, Path(directory))
         assignments(compiler, Path(directory))
+        statements(compiler, Path(directory))
+        dead_after_return(compiler, Path(directory))
         case_scope(compiler, Path(directory))
         nested_labels(compiler, Path(directory))
