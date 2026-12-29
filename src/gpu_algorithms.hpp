@@ -67,7 +67,7 @@ sycl::event scan(sycl::queue& q, T* sums, const T* in, T* out, size_t n, Op op, 
     if (!n) return gpu::mark();
     const size_t groups = blocks(n);
     const sycl::nd_range<1> range(checked_mul(groups, tile), tile);
-    auto event = q.submit([&](sycl::handler& h) {
+    auto event = gpu::KernelTimer::record(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<T, 1> rows(width, h);
         h.parallel_for<ScanBlocks<T, Op, Inclusive>>(range,
                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -100,14 +100,14 @@ sycl::event scan(sycl::queue& q, T* sums, const T* in, T* out, size_t n, Op op, 
             if (groups > 1 && local == tile - 1)
                 sums[block] = Inclusive ? prefix : op(prefix, x);
         });
-    });
+    }));
     if (groups == 1) return event;
     // Host-side recursion. Each group scans only its own array segment, so
     // the next level can replace block totals with their exclusive prefixes.
     scan<false>(q, sums + groups, sums, sums, groups, op, identity);
-    return q.parallel_for<ApplyPrefixes<T, Op, Inclusive>>(sycl::range<1>(n), [=](sycl::id<1> id) {
+    return gpu::KernelTimer::record(q.parallel_for<ApplyPrefixes<T, Op, Inclusive>>(sycl::range<1>(n), [=](sycl::id<1> id) {
         out[id[0]] = op(sums[id[0] / tile], out[id[0]]);
-    });
+    }));
 }
 
 // The bucket-major histogram is scanned as a single flat array. Its prefix
@@ -119,7 +119,7 @@ sycl::event radix_pass(sycl::queue& q, const K* in, K* out, const uint32_t* valu
                        uint32_t mask, bool descending) {
     const size_t groups = blocks(n);
     const sycl::nd_range<1> range(checked_mul(groups, tile), tile);
-    return q.submit([&](sycl::handler& h) {
+    return gpu::KernelTimer::record(q.submit([&](sycl::handler& h) {
         constexpr unsigned stride = width + 1; // Pad the column-wise SLM accesses.
         sycl::local_accessor<uint32_t, 1> counts(width * stride, h);
         h.parallel_for<RadixPass<K, Scatter>>(range,
@@ -159,7 +159,7 @@ sycl::event radix_pass(sycl::queue& q, const K* in, K* out, const uint32_t* valu
                 if (lane == 0) offsets[slot] = total;
             }
         });
-    });
+    }));
 }
 
 } // namespace algorithms
@@ -190,12 +190,12 @@ sycl::event reduce_sum(sycl::queue& q, AlgorithmScratch& scratch, const T* in, T
         const size_t groups = blocks(n);
         const sycl::nd_range<1> range(checked_mul(groups, tile), tile);
         T* dest = groups == 1 ? out : sums;
-        auto event = q.parallel_for<ReduceBlocks<T>>(range, [=](sycl::nd_item<1> it) {
+        auto event = gpu::KernelTimer::record(q.parallel_for<ReduceBlocks<T>>(range, [=](sycl::nd_item<1> it) {
             const size_t i = it.get_global_linear_id();
             const T x = i < n ? in[i] : T{};
             const T total = sycl::reduce_over_group(it.get_group(), x, sycl::plus<T>());
             if (it.get_local_linear_id() == 0) dest[it.get_group_linear_id()] = total;
-        });
+        }));
         if (groups == 1) return event;
         in = sums;
         sums += groups;

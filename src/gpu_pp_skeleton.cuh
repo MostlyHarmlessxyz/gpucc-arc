@@ -17,10 +17,12 @@ struct PpIncFrame {
     uint32_t act_end;
 };
 
-__device__ __noinline__ void pp_eval_and_record_if_fb(
+// Evaluate cache dependencies on a copy of the scratch cursor. Insufficient
+// room to record the optimization must not invalidate the computed result.
+GPUCC_NOINLINE void pp_eval_and_record_if_fb(
     const PpTuState& st, const PpVfsShared& sh, const GpuVfs& vfs,
     int32_t file_id, uint32_t line_no,
-    const char* expr, uint32_t expr_len, PpScratch& scr,
+    const char* expr, uint32_t expr_len, PpScratch scr,
     PpIfFbCache iffb, uint32_t dir_idx, int64_t res_val)
 {
     if (!iffb.state || !iffb.global_bloom) return;
@@ -30,16 +32,14 @@ __device__ __noinline__ void pp_eval_and_record_if_fb(
         uint32_t s = dir_idx * 2u + w;
         uint32_t stv = ld_acquire_u32(iffb.state + s);
         if (stv == 0u) {
-            if (atomicCAS(iffb.state + s, 0u, 1u) == 0u) { slot = s; break; }
+            if (gpu::atomic_cas(iffb.state + s, 0u, 1u) == 0u) { slot = s; break; }
         }
     }
     if (slot == UINT32_MAX) return;
-    uint32_t smark = scr.mark();
     uint32_t lcap = 0, ecap = 0;
-    char* lptr = scr.alloc((uint32_t)((sizeof(PpDepLog) + 7u) & ~7u), lcap);
-    char* exp_buf = scr.alloc(4096u, ecap);
+    char* lptr = scr.alloc_up_to((uint32_t)((sizeof(PpDepLog) + 7u) & ~7u), lcap);
+    char* exp_buf = scr.alloc_up_to(4096u, ecap);
     if (lcap < sizeof(PpDepLog) || ecap < 64u) {
-        scr.restore(smark);
         st_release_u32(iffb.state + slot, 3u);
         return;
     }
@@ -47,16 +47,18 @@ __device__ __noinline__ void pp_eval_and_record_if_fb(
     dlog->reset();
     PpOutBuf out{exp_buf, ecap - 1u, 0, false};
     PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, dlog, iffb.global_bloom, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
-    pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
-    bool ok = (!out.overflow && !dlog->overflow && !ectx.used_dynamic_builtin && dlog->cnt <= PP_MAX_CACHE_DEPS);
+    pp_expand_directive(ectx, line_no, expr, expr_len, out);
+    bool ok = (!scr.err_code && !out.overflow && !dlog->overflow && !ectx.used_dynamic_builtin && dlog->cnt <= PP_MAX_CACHE_DEPS);
     if (ok) {
-        uint32_t doff = (dlog->cnt > 0) ? atomicAdd(iffb.dep_bump, dlog->cnt) : 0u;
+        uint32_t doff = (dlog->cnt > 0) ? gpu::atomic_add(iffb.dep_bump, dlog->cnt) : 0u;
         if (doff + dlog->cnt <= iffb.deps_cap) {
             for (uint32_t k = 0; k < dlog->cnt; k++) {
                 iffb.deps[doff + k] = {dlog->hash[k], dlog->def_id[k], 0u};
             }
             iffb.meta[slot] = {doff, (uint16_t)dlog->cnt, (uint8_t)(res_val != 0 ? 1 : 0), 0u};
+#ifndef GPUCC_SYCL
             __threadfence();
+#endif
             st_release_u32(iffb.state + slot, 2u);
         } else {
             st_release_u32(iffb.state + slot, 3u);
@@ -64,10 +66,9 @@ __device__ __noinline__ void pp_eval_and_record_if_fb(
     } else {
         st_release_u32(iffb.state + slot, 3u);
     }
-    scr.restore(smark);
 }
 
-__device__ __noinline__ bool pp_verify_dep_list_serial(
+GPUCC_NOINLINE bool pp_verify_dep_list_serial(
     const PpTuState& st, const PpVfsShared& sh,
     const HdrCacheDep* deps, uint32_t d0, uint32_t dc)
 {
@@ -78,7 +79,7 @@ __device__ __noinline__ bool pp_verify_dep_list_serial(
                 uint16_t cur = st.hash_head[(uint32_t)(dep.hash & (st.hash_cap - 1u))];
                 uint16_t tag = (uint16_t)(dep.hash >> 32);
                 while (cur != PP_HASH_EMPTY) {
-                    uint4 raw = *(const uint4*)(st.macros + cur);
+                    gpu::Uint4 raw = *(const gpu::Uint4*)(st.macros + cur);
                     if (raw.z == UINT32_MAX && (uint16_t)(raw.w >> 16) == tag && sh.defs[raw.x].name_hash == dep.hash) {
                         return false;
                     }
@@ -91,7 +92,7 @@ __device__ __noinline__ bool pp_verify_dep_list_serial(
             uint16_t tag = (uint16_t)(dep.hash >> 32);
             bool found = false;
             while (cur != PP_HASH_EMPTY) {
-                uint4 raw = *(const uint4*)(st.macros + cur);
+                gpu::Uint4 raw = *(const gpu::Uint4*)(st.macros + cur);
                 if (raw.z == UINT32_MAX && (uint16_t)(raw.w >> 16) == tag && raw.x == dep.def_id) {
                     found = true; break;
                 }
@@ -103,7 +104,7 @@ __device__ __noinline__ bool pp_verify_dep_list_serial(
     return true;
 }
 
-__device__ __noinline__ void run_pp_skeleton_one(
+GPUCC_NOINLINE void run_pp_skeleton_one(
     uint32_t tu,
     int32_t root_fid,
     bool is_template_build,
@@ -132,7 +133,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
     PpIfFbCache iffb = {})
 {
     uint32_t nchunks = 0;
-    uint64_t t_tu0 = d_p1_prof ? clock64() : 0ULL;
+    uint64_t t_tu0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
     uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0, t_if_fb = 0;
     uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0, n_if_dir = 0, n_if_fb = 0;
     uint32_t max_fb_kclk = 0, max_fb_off = 0, max_fb_len = 0, max_fb_fid = 0;
@@ -178,7 +179,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
 
     auto emit_chunk = [&](int32_t fid, uint32_t global_off, uint32_t len, uint32_t lstart, uint32_t cflags, uint32_t cache_did = UINT32_MAX) {
         if (!(cflags & (CHK_TU_END | CHK_TMPL_BLOB)) && len == 0) return;
-        uint32_t limit = (cflags & CHK_TU_END) ? max_chunks_per_tu : (max_chunks_per_tu > 0 ? max_chunks_per_tu - 1 : 0);
+        uint32_t limit = (is_template_build || (cflags & CHK_TU_END)) ? max_chunks_per_tu
+                         : (max_chunks_per_tu > 0 ? max_chunks_per_tu - 1 : 0);
         if (nchunks < limit) {
             PpChunk& c = my_chunks[nchunks++];
             c.tu_id      = tu;
@@ -189,6 +191,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
             c.epoch      = st.epoch;
             c.flags      = cflags;
             c.dir_id     = cache_did;
+        } else {
+            scr.fail(PP_ERR_CHUNKS);
         }
     };
 
@@ -357,7 +361,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
             int same_cnt = 0;
             for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
-            if (same_cnt >= 2) return;
+            if (same_cnt >= 2) { scr.fail(PP_ERR_INCLUDE_DEPTH); return; }
             total_includes++;
             if (d_tmpl_fids && fid >= 0) d_tmpl_fids[(uint32_t)fid >> 5] |= (1u << ((uint32_t)fid & 31));
             const VfsFileEntry& f = vfs.d_files[fid];
@@ -367,17 +371,17 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 if (st_h == 2u) {
                     PpP1HdrMeta meta = p1h.meta[fid];
                     if (verify_p1_deps(meta)) {
-                        if (p1h.bumps) atomicAdd(p1h.bumps + 2, 1u);
+                        if (p1h.bumps) gpu::atomic_add(p1h.bumps + 2, 1u);
                         if (meta.act_cnt > 0) {
                             inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt};
                         }
                         return;
                     }
-                } else if (st_h == 0u && rec_fid < 0 && (de - ds) >= 8u && atomicCAS(p1h.state + fid, 0u, 1u) == 0u) {
+                } else if (st_h == 0u && rec_fid < 0 && (de - ds) >= 8u && gpu::atomic_cas(p1h.state + fid, 0u, 1u) == 0u) {
                     rec_smark = scr.mark();
                     uint32_t acap = 0, dcap = 0;
-                    rec_acts = (PpP1Act*)scr.alloc(P1_MAX_REC_ACTS * sizeof(PpP1Act), acap);
-                    rec_deps = (HdrCacheDep*)scr.alloc(P1_MAX_REC_DEPS * sizeof(HdrCacheDep), dcap);
+                    rec_acts = (PpP1Act*)scr.alloc_up_to(P1_MAX_REC_ACTS * sizeof(PpP1Act), acap);
+                    rec_deps = (HdrCacheDep*)scr.alloc_up_to(P1_MAX_REC_DEPS * sizeof(HdrCacheDep), dcap);
                     if (acap >= P1_MAX_REC_ACTS * sizeof(PpP1Act) && dcap >= P1_MAX_REC_DEPS * sizeof(HdrCacheDep)) {
                         rec_fid         = fid;
                         rec_sp          = inc_sp;
@@ -395,6 +399,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 }
             }
             inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u};
+        } else {
+            scr.fail(PP_ERR_INCLUDE_DEPTH);
         }
     };
 
@@ -413,7 +419,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         push_file(root_fid);
     }
 
-    while (inc_sp > 0) {
+    while (inc_sp > 0 && !scr.err_code && !st.err_code) {
         PpIncFrame& fr = inc_stk[inc_sp - 1];
 
         // Ultra-fast tight-loop ftlc-style header macro-batch replay (ZERO d_dirs reads, ZERO #if evals!)
@@ -427,9 +433,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 PpP1Act act = acts[aidx++];
                 uint8_t ak = (uint8_t)(act.w2 >> 28);
                 if (ak == P1ACT_DEF) {
-                    uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                    uint64_t td0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
                     pp_install_macro_def(st, sh, act.w1, act.w0);
-                    if (d_p1_prof) t_def += clock64() - td0;
+                    if (d_p1_prof) t_def += pp_profile_ticks() - td0;
                 } else if (ak == P1ACT_CHUNK) {
                     uint32_t src_off = (uint32_t)(act.w0 & 0xFFFFFFFFULL);
                     uint32_t src_len = (uint32_t)(act.w0 >> 32);
@@ -437,7 +443,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint32_t cflags  = (act.w2 >> 24) & 0xFu;
                     emit_chunk(rfid, src_off, src_len, lstart, cflags, act.w1);
                 } else if (ak == P1ACT_INC) {
-                    uint64_t ti0 = d_p1_prof ? clock64() : 0ULL;
+                    uint64_t ti0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
                     if (d_p1_prof) n_inc_vis++;
                     int32_t target = (int32_t)(uint32_t)act.w0;
                     uint32_t word = (uint32_t)target >> 5;
@@ -452,16 +458,16 @@ __device__ __noinline__ void run_pp_skeleton_one(
                             if (d_file_pure_guard[target]) st.pragma_once[word] |= bit;
                             fr.act_idx = aidx;
                             push_file(target);
-                            if (d_p1_prof) t_inc += clock64() - ti0;
+                            if (d_p1_prof) t_inc += pp_profile_ticks() - ti0;
                             pushed_child = true;
                             break;
                         }
                     }
-                    if (d_p1_prof) t_inc += clock64() - ti0;
+                    if (d_p1_prof) t_inc += pp_profile_ticks() - ti0;
                 } else if (ak == P1ACT_UNDEF) {
-                    uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+                    uint64_t td0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
                     pp_undef_macro(st, sh, vfs.d_data + act.w1, act.w2 & 0xFFFFFFu, act.w0);
-                    if (d_p1_prof) t_def += clock64() - td0;
+                    if (d_p1_prof) t_def += pp_profile_ticks() - td0;
                 } else if (ak == P1ACT_PRAGMA_PACK) {
                     uint32_t src_off = (uint32_t)(act.w0 & 0xFFFFFFFFULL);
                     uint32_t src_len = (uint32_t)(act.w0 >> 32);
@@ -480,15 +486,17 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (fr.file_id == cont_fid) { cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0; }
             if (rec_fid >= 0 && inc_sp - 1 == rec_sp) {
                 if (rec_ok && if_sp == rec_entry_if_sp && cont_pbal == 0) {
-                    uint32_t aoff = (rec_nacts > 0) ? atomicAdd(p1h.bumps + 0, rec_nacts) : 0u;
-                    uint32_t doff = (rec_ndeps > 0) ? atomicAdd(p1h.bumps + 1, rec_ndeps) : 0u;
+                    uint32_t aoff = (rec_nacts > 0) ? gpu::atomic_add(p1h.bumps + 0, rec_nacts) : 0u;
+                    uint32_t doff = (rec_ndeps > 0) ? gpu::atomic_add(p1h.bumps + 1, rec_ndeps) : 0u;
                     if (aoff + rec_nacts <= p1h.acts_cap && doff + rec_ndeps <= p1h.deps_cap) {
                         for (uint32_t k = 0; k < rec_nacts; k++) p1h.acts[aoff + k] = rec_acts[k];
                         for (uint32_t k = 0; k < rec_ndeps; k++) p1h.deps[doff + k] = rec_deps[k];
                         p1h.meta[rec_fid] = {aoff, rec_nacts, doff, rec_ndeps};
+#ifndef GPUCC_SYCL
                         __threadfence();
+#endif
                         st_release_u32(p1h.state + rec_fid, 2u);
-                        if (p1h.bumps) atomicAdd(p1h.bumps + 3, 1u);
+                        if (p1h.bumps) gpu::atomic_add(p1h.bumps + 3, 1u);
                     } else {
                         st_release_u32(p1h.state + rec_fid, 3u);
                     }
@@ -514,10 +522,10 @@ __device__ __noinline__ void run_pp_skeleton_one(
         bool is_cond_dir = (dk >= DIR_IFDEF && dk <= DIR_ENDIF) || dk == DIR_ELIF_0 || dk == DIR_ELIF_1;
 
         if (rel_ls > fr.pos) {
-            uint64_t tg0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t tg0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
             if (d_p1_prof) n_gap_bytes += (rel_ls - fr.pos);
             emit_gap_with_cont(fr, fr.pos, rel_ls, fr.line, dir.gap_flags, cur_did, is_cond_dir);
-            if (d_p1_prof) t_gap += clock64() - tg0;
+            if (d_p1_prof) t_gap += pp_profile_ticks() - tg0;
         }
         fr.pos  = rel_end;
         fr.line = end_line_no;
@@ -525,18 +533,18 @@ __device__ __noinline__ void run_pp_skeleton_one(
 
         // O(1) fast path: #define installs pre-parsed shared VfsMacroDef in 1 global load!
         if (dk == DIR_DEFINE) {
-            uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t td0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
             if (dir.macro_def_id != UINT32_MAX) {
                 pp_install_macro_def(st, sh, dir.macro_def_id, dir.arg_hash);
                 if (rec_ok && inc_sp - 1 == rec_sp) {
                     rec_push_act(dir.arg_hash, dir.macro_def_id, ((uint32_t)P1ACT_DEF << 28));
                 }
             }
-            if (d_p1_prof) t_def += clock64() - td0;
+            if (d_p1_prof) t_def += pp_profile_ticks() - td0;
             continue;
         }
         if (dk == DIR_UNDEF) {
-            uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t td0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
             if (dir.arg_len > 0) {
                 pp_undef_macro(st, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
                 if (rec_ok && inc_sp - 1 == rec_sp) {
@@ -546,11 +554,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     } else rec_ok = false;
                 }
             }
-            if (d_p1_prof) t_def += clock64() - td0;
+            if (d_p1_prof) t_def += pp_profile_ticks() - td0;
             continue;
         }
         if (dk == DIR_INCLUDE || dk == DIR_INCLUDE_NEXT) {
-            uint64_t ti0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t ti0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
             if (d_p1_prof) n_inc_vis++;
             int32_t target = dir.resolved_fid;
             if (target == -2) {
@@ -571,7 +579,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 uint32_t k = 0; while (k < cln && is_space_ch((unsigned char)cl[k])) k++;
                 PpOutBuf ob{exp_inc, cap2 > 0 ? (cap2 - 1) : 0, 0, false};
                 PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, fr.file_id, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
-                pp_expand_buffer<false>(ectx, line_start_no, cl + k, cln - k, ob, nullptr, 0, 0);
+                pp_expand_directive(ectx, line_start_no, cl + k, cln - k, ob);
+                if (ob.overflow) scr.fail(PP_ERR_DIRECTIVE);
                 uint32_t inc_l = (ob.len < cap2) ? ob.len : (cap2 > 0 ? cap2 - 1 : 0);
                 uint32_t z = 0; while (z < inc_l && is_space_ch((unsigned char)exp_inc[z])) z++;
                 const char* inc_s = exp_inc + z; inc_l -= z;
@@ -583,14 +592,17 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 }
                 scr.restore(sm);
             }
-            if (target >= 0) {
+            if (target < 0) {
+                scr.fail(PP_ERR_INCLUDE);
+                break;
+            } else {
                 if (rec_ok && inc_sp - 1 == rec_sp) {
                     rec_push_act((uint64_t)(uint32_t)target, 0u, ((uint32_t)P1ACT_INC << 28));
                 }
                 uint32_t word = (uint32_t)target >> 5;
                 uint32_t bit  = 1u << ((uint32_t)target & 31);
                 if (st.pragma_once[word] & bit) {
-                    if (d_p1_prof) t_inc += clock64() - ti0;
+                    if (d_p1_prof) t_inc += pp_profile_ticks() - ti0;
                     continue; // 1-bit O(1) skip!
                 }
                 const VfsFileEntry& tf = vfs.d_files[target];
@@ -598,14 +610,14 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                 pp_bc_lookup_global(st, sh, vfs.d_paths + tf.guard_off, tf.guard_len, tf.guard_hash) >= 0);
                 if (guarded) {
                     if (d_file_pure_guard[target]) st.pragma_once[word] |= bit;
-                    if (d_p1_prof) t_inc += clock64() - ti0;
+                    if (d_p1_prof) t_inc += pp_profile_ticks() - ti0;
                     continue;
                 }
                 if (d_file_pure_guard[target]) st.pragma_once[word] |= bit; // promote pure guard to 1-bit!
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_child_inc = true;
                 push_file(target);
             }
-            if (d_p1_prof) t_inc += clock64() - ti0;
+            if (d_p1_prof) t_inc += pp_profile_ticks() - ti0;
             continue;
         }
         if (dk == DIR_PRAGMA_ONCE) {
@@ -645,12 +657,12 @@ __device__ __noinline__ void run_pp_skeleton_one(
             continue;
         }
         if (dk == DIR_IF || dk == DIR_IF_0 || dk == DIR_IF_1 || dk == DIR_IFDEF || dk == DIR_IFNDEF) {
-            uint64_t tif0 = d_p1_prof ? clock64() : 0ULL;
+            uint64_t tif0 = d_p1_prof ? pp_profile_ticks() : 0ULL;
             // Evaluate branch chain iteratively with O(1) alt_dir_idx jumps when false!
             uint32_t b_idx = cur_did;
             uint32_t end_i = dir.endif_dir_idx;
             bool taken = false;
-            while (b_idx < end_i && b_idx < fr.dir_end) {
+            while (b_idx < end_i && b_idx < fr.dir_end && !scr.err_code) {
                 const VfsDirEntry& bd = d_dirs[b_idx];
                 uint8_t bk = bd.kind;
                 bool cond = false;
@@ -801,6 +813,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     fr.line = (bd.end_global_nl - fr.base_nl) + 1;
                     fr.dir_idx = b_idx + 1;
                     if (if_sp < (int)PP_MAX_IF_DEPTH) if_endif_stk[if_sp++] = end_i;
+                    else scr.fail(PP_ERR_IF_DEPTH);
                     taken = true;
                     break;
                 }
@@ -818,7 +831,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 fr.line = (ed.end_global_nl - fr.base_nl) + 1;
                 fr.dir_idx = end_i + 1;
             }
-            if (d_p1_prof) t_if += clock64() - tif0;
+            if (d_p1_prof) t_if += pp_profile_ticks() - tif0;
             continue;
         }
     }
@@ -829,10 +842,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
     if (!is_template_build) {
         emit_chunk(root_fid, 0, 1, 1, CHK_TU_END);
     }
+    if (!st.err_code) st.err_code = scr.err_code;
     out_nchunks = nchunks;
     if (d_p1_prof) {
-        uint32_t dt_kclk = (uint32_t)((clock64() - t_tu0) >> 10);
-        uint32_t old_mx = atomicMax(d_p1_prof + 0, dt_kclk);
+        uint32_t dt_kclk = (uint32_t)((pp_profile_ticks() - t_tu0) >> 10);
+        uint32_t old_mx = gpu::atomic_max(d_p1_prof + 0, dt_kclk);
         if (dt_kclk > old_mx) {
             d_p1_prof[1] = (uint32_t)root_fid;
             d_p1_prof[2] = (uint32_t)(t_gap >> 10);

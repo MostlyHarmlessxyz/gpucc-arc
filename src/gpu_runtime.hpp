@@ -179,6 +179,32 @@ inline double elapsed_ms(sycl::event first, sycl::event last) {
 
 inline double elapsed_ms(sycl::event event) { return elapsed_ms(event, event); }
 
+// Count execution of the kernels in one compiler stage. Two marker timestamps
+// around the whole stage also include host work and potentially minutes of JIT.
+// Such a span can even outlast the device timestamp counter.
+class KernelTimer {
+    inline static thread_local KernelTimer* current_ = nullptr;
+    KernelTimer* previous_ = current_;
+    std::vector<sycl::event> events_;
+public:
+    KernelTimer() { current_ = this; }
+    KernelTimer(const KernelTimer&) = delete;
+    KernelTimer& operator=(const KernelTimer&) = delete;
+    ~KernelTimer() { current_ = previous_; }
+
+    static sycl::event record(sycl::event event) {
+        if (current_) current_->events_.push_back(event);
+        return event;
+    }
+
+    double finish() const {
+        synchronize();
+        double total = 0;
+        for (const auto& event : events_) total += elapsed_ms(event);
+        return total;
+    }
+};
+
 inline void memcpy(void* dst, const void* src, size_t bytes) {
     if (!bytes) return;
     if (!dst || !src) throw std::invalid_argument("null pointer in GPU copy");
