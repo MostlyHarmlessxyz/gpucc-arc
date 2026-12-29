@@ -184,46 +184,87 @@ inline void plan_assignments(const TokenStreamSoA& ts, const FuncJob& job, Split
 // clean declaration environment on failure. Reserve this path for long
 // bodies. Ordinary switches retain inexpensive local retry.
 inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const TuEnv& env,
-                        bool expanded, SplitPlan& plan) {
+                        bool expanded, SplitPlan& plan, sycl::nd_item<1> it) {
     const auto* k = tokens.d_kind;
     const auto* match = tokens.d_match;
     const uint32_t end = job.body_end;
     // Kernel-mode constant tracking only scans a bounded lookahead.
     const bool large = expanded && !(env.compile_flags & CF_KERNEL_MODEL) &&
                        job.tok_len >= 6 * PAR_TARGET_CHUNK_TOKS;
-    bool shared = false, has_static = false;
-    uint32_t lb = 0, rb = 0, new_tag = none, last_use = none, names = 0;
-    for (uint32_t i = job.body_start + 1; i < end; ++i) {
+    // Scan adjacent tokens together. Only the final selection of boundaries
+    // and the order-sensitive checks for named local tags need a serial walk.
+    constexpr uint32_t reject = 1, effects = 2, statics = 4;
+    const auto group = it.get_group();
+    uint32_t flags = 0, names = 0, switches = 0, first_tag = none, last_tag = 0;
+    uint32_t span = 0, leftmost = none;
+    for (size_t i = size_t(job.body_start) + 1 + it.get_local_linear_id();
+         i < end; i += it.get_local_range(0)) {
         const uint8_t kind = k[i];
         if (kind == TK_HASH || kind == TK_ASM || kind == TK_EXTERN || kind == TK_ATTRIBUTE ||
-            kind == TK_TYPEDEF || kind == TK_ELLIPSIS || kind == TK_ENUM) return;
-        if (kind == TK_GOTO && (k[i + 1] != TK_IDENT || i + 2 >= end || k[i + 2] != TK_SEMI)) return;
-        if (kind == TK_STATIC) has_static = true;
-        // Parenthesized prototypes can also publish a declaration.
-        if (kind == TK_RPAREN && k[i + 1] == TK_LPAREN) shared = true;
-        if (has_static || kind == TK_STR || kind == TK_GOTO ||
-            (kind >= TK_BUILTIN_MEMCPY && kind <= TK_BUILTIN_STRLEN)) shared = true;
+            kind == TK_TYPEDEF || kind == TK_ELLIPSIS || kind == TK_ENUM) flags |= reject;
+        if (kind == TK_GOTO && (k[i + 1] != TK_IDENT || i + 2 >= end || k[i + 2] != TK_SEMI))
+            flags |= reject;
+        if (kind == TK_STATIC) flags |= statics | effects;
+        if ((kind == TK_RPAREN && k[i + 1] == TK_LPAREN) || kind == TK_STR || kind == TK_GOTO ||
+            (kind >= TK_BUILTIN_MEMCPY && kind <= TK_BUILTIN_STRLEN)) flags |= effects;
         if (kind == TK_IDENT) {
             ++names;
             const uint64_t name = tokens.d_val[i];
             if (k[i + 1] == TK_LPAREN || name == decl_fnv1a_cstr("__func__") ||
                 name == decl_fnv1a_cstr("__FUNCTION__") || name == decl_fnv1a_cstr("__PRETTY_FUNCTION__"))
-                shared = true;
+                flags |= effects;
         }
         // Statement expressions can rewind the skeleton IR. A compound
         // literal may outlive a fragment that shares its frame slots.
         if (kind == TK_LBRACE) {
-            if (k[i - 1] == TK_LPAREN) return;
+            if (k[i - 1] == TK_LPAREN) flags |= reject;
             if (k[i - 1] == TK_RPAREN) {
                 const uint32_t open = match[i - 1];
-                if (open <= job.body_start || open >= i - 1) return;
-                const auto before = k[open - 1];
-                if (before != TK_IF && before != TK_WHILE && before != TK_FOR && before != TK_SWITCH)
-                    return;
+                if (open <= job.body_start || open >= i - 1) flags |= reject;
+                else {
+                    const auto before = k[open - 1];
+                    if (before != TK_IF && before != TK_WHILE && before != TK_FOR && before != TK_SWITCH)
+                        flags |= reject;
+                }
             }
         }
         if (kind == TK_STRUCT || kind == TK_UNION) {
-            shared = true;
+            flags |= effects;
+            if (k[i + 1] != TK_LBRACE) {
+                first_tag = std::min(first_tag, uint32_t(i));
+                last_tag = uint32_t(i);
+            }
+        }
+        if (kind == TK_SWITCH) {
+            ++switches;
+            if (k[i + 1] != TK_LPAREN || match[i + 1] <= i + 1 || match[i + 1] >= end - 1) {
+                flags |= reject;
+                continue;
+            }
+            const uint32_t left = match[i + 1] + 1, right = match[left];
+            if (k[left] != TK_LBRACE || right >= end || right <= left) flags |= reject;
+            else if (right - left > span) { span = right - left; leftmost = left; }
+        }
+    }
+    flags = sycl::reduce_over_group(group, flags, sycl::bit_or<uint32_t>());
+    if ((flags & reject) || (!large && (flags & effects))) return;
+    switches = sycl::reduce_over_group(group, switches, sycl::plus<uint32_t>());
+    const bool shared = (flags & effects) || switches > 1;
+    if (shared && !large) return;
+    // compile_par_chunk reserves 10,000 local static names per fragment.
+    if ((flags & statics) && sycl::reduce_over_group(group, names, sycl::plus<uint32_t>()) >= 10000)
+        return;
+    first_tag = sycl::reduce_over_group(group, first_tag, sycl::minimum<uint32_t>());
+    last_tag = sycl::reduce_over_group(group, last_tag, sycl::maximum<uint32_t>());
+    const uint32_t longest = sycl::reduce_over_group(group, span, sycl::maximum<uint32_t>());
+    const uint32_t lb = sycl::reduce_over_group(group, span == longest ? leftmost : none,
+                                                sycl::minimum<uint32_t>());
+    if (it.get_local_linear_id()) return;
+    const uint32_t rb = lb == none ? 0 : lb + longest;
+    uint32_t new_tag = none, last_use = none;
+    for (uint32_t i = first_tag; i <= last_tag; ++i) {
+        const uint8_t kind = k[i];
+        if (kind == TK_STRUCT || kind == TK_UNION) {
             if (k[i + 1] == TK_IDENT && i + 2 < end) {
                 const uint32_t p = i + 1;
                 uint32_t id;
@@ -242,27 +283,17 @@ inline void plan_region(const TokenStreamSoA& tokens, const FuncJob& job, const 
                 } else if (id >= env.num_types || !env.types[id].is_complete) return;
             } else if (k[i + 1] != TK_LBRACE) return;
         }
-        if (kind == TK_SWITCH) {
-            if (k[i + 1] != TK_LPAREN || match[i + 1] <= i + 1 || match[i + 1] >= end - 1) return;
-            const uint32_t left = match[i + 1] + 1, right = match[left];
-            if (k[left] != TK_LBRACE || right >= end || right <= left) return;
-            if (lb) shared = true;
-            if (right - left > rb - lb) { lb = left; rb = right; }
-        }
-        if (shared && !large) return;
     }
-    // compile_par_chunk reserves 10,000 local static names per fragment.
-    if (has_static && names >= 10000) return;
     auto check_tag = [&] {
         if (new_tag == last_use || !plan.count) return;
         for (uint32_t c = 0; c < plan.count; ++c)
             if (new_tag < plan.starts[c] && plan.starts[c] <= last_use) plan.count = 0;
         if (new_tag < plan.right && plan.right <= last_use) plan.count = 0;
     };
-    if (!lb || rb - lb < PAR_MIN_REGION_TOKS || rb - lb < job.tok_len / 2) {
+    if (longest < PAR_MIN_REGION_TOKS || longest < job.tok_len / 2) {
         if (large) {
             plan_chain(tokens, job, plan);
-            if (!plan.count && !lb) plan_assignments(tokens, job, plan);
+            if (!plan.count && !switches) plan_assignments(tokens, job, plan);
             check_tag();
         }
         return;
@@ -495,32 +526,44 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     auto* lengths = sorter.ensure(checked_mul(functions, 3));
     auto* ordinals = lengths + functions;
     auto* sorted_lengths = ordinals + functions;
-    KernelTimer::record(queue().parallel_for<Plan>(sycl::range<1>(functions), [=](sycl::id<1> id) {
-        const uint32_t j = id[0];
+    constexpr size_t width = 128;
+    const sycl::nd_range<1> by_function(size_t(functions) * width, width);
+    KernelTimer::record(queue().parallel_for<Plan>(by_function, [=](sycl::nd_item<1> it) {
+        const uint32_t j = it.get_group_linear_id();
+        const auto lane = it.get_local_linear_id();
         const auto& job = jobs[j];
         const auto& stream = job.func_flags & 256u ? pch_ts : ts;
         const auto& env = envs[job.tu_id];
-        status[j] = {};
-        ordinals[j] = j;
-        lengths[j] = job.tok_len;
-        plan[j] = {};
+        if (!lane) {
+            status[j] = {};
+            ordinals[j] = j;
+            lengths[j] = job.tok_len;
+            plan[j] = {};
+        }
         if (job.sym_id >= env.num_syms || job.type_id >= env.num_types ||
             env.types[job.type_id].kind != TY_FUNC ||
             stream.d_kind[job.body_start] != TK_LBRACE || stream.d_kind[job.body_end] != TK_RBRACE) {
-            status[j] = {bad_job, job.body_start, 0};
+            if (!lane) status[j] = {bad_job, job.body_start, 0};
             return;
         }
-        for (uint32_t i = job.body_start; i <= job.body_end; ++i) {
+        uint32_t bad = none;
+        for (size_t i = size_t(job.body_start) + lane; i <= job.body_end; i += width) {
             const uint8_t kind = stream.d_kind[i];
             if (kind != TK_LPAREN && kind != TK_LBRACK && kind != TK_RPAREN &&
                 kind != TK_RBRACK && kind != TK_LBRACE && kind != TK_RBRACE) continue;
             const uint32_t partner = stream.d_match[i];
             if (partner < job.body_start || partner > job.body_end || stream.d_match[partner] != i) {
-                status[j] = {bad_delimiter, i, 0};
-                return;
+                bad = uint32_t(i);
+                break;
             }
         }
-        if (job.tok_len >= PAR_MIN_FUNC_TOKS) plan_region(stream, job, env, expand_splits, plan[j]);
+        bad = sycl::reduce_over_group(it.get_group(), bad, sycl::minimum<uint32_t>());
+        if (bad != none) {
+            if (!lane) status[j] = {bad_delimiter, bad, 0};
+            return;
+        }
+        if (job.tok_len >= PAR_MIN_FUNC_TOKS)
+            plan_region(stream, job, env, expand_splits, plan[j], it);
     }));
     std::vector<uint32_t> ids(functions);
     {
@@ -643,7 +686,6 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     submit(primary, false, native);
     if (!chunks.empty()) {
         submit(chunks, true, native);
-        constexpr size_t width = 128;
         KernelTimer::record(queue().parallel_for<Stitch>(sycl::nd_range<1>(split.size() * width, width),
                 [=](sycl::nd_item<1> it) {
             const auto si = it.get_group_linear_id();
@@ -669,21 +711,32 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         submit(retry, false, native);
     }
     auto validate = [&](bool speculative) {
-        KernelTimer::record(queue().parallel_for<Validate>(sycl::range<1>(functions), [=](sycl::id<1> id) {
-            const uint32_t j = id[0];
+        KernelTimer::record(queue().parallel_for<Validate>(by_function, [=](sycl::nd_item<1> it) {
+            const uint32_t j = it.get_group_linear_id();
+            const auto lane = it.get_local_linear_id();
             auto& job = jobs[j];
             const auto& e = envs[job.tu_id];
+            const auto code = sycl::group_broadcast(it.get_group(), lane ? 0 : status[j].code);
+            if (code) {
 #ifdef GPUCC_XE_MODULES
-            if (speculative && status[j].code == bad_stack) {
-                const auto& stream = job.func_flags & 256u ? pch_ts : ts;
-                if (local_retry_safe(stream, job, e)) {
-                    job.error_code = 0;
-                    status[j].code = retry_local;
+                if (!lane && speculative && code == bad_stack) {
+                    const auto& stream = job.func_flags & 256u ? pch_ts : ts;
+                    if (local_retry_safe(stream, job, e)) {
+                        job.error_code = 0;
+                        status[j].code = retry_local;
+                    }
                 }
-            }
 #endif
-            if (status[j].code) return;
-            auto& fm = metadata[j];
+                return;
+            }
+            const auto& fm = metadata[j];
+            bool invalid = false;
+            for (size_t i = lane; i < fm.ir_len; i += width) {
+                const auto& op = ir[fm.ir_off + i];
+                if (is_branch(op) && op.imm >= fm.ir_len) { invalid = true; break; }
+            }
+            const bool bad = sycl::any_of_group(it.get_group(), invalid);
+            if (lane) return;
             if (e.num_types > e.max_types || e.num_fields > e.max_fields ||
                 e.num_params > e.max_params || e.num_syms > e.max_syms ||
                 e.rodata_size > e.rodata_cap || e.data_size > e.data_cap || e.bss_size > INT32_MAX ||
@@ -691,10 +744,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
                 e.asm_text_used > e.asm_text_cap || e.num_custom_secs > e.max_custom_secs ||
                 e.num_cdata_items > e.max_cdata_items) job.error_code = bad_capacity;
             if (!fm.ir_len) job.error_code = bad_ir;
-            for (uint32_t i = 0; i < fm.ir_len && !job.error_code; ++i) {
-                auto op = ir[fm.ir_off + i];
-                if (is_branch(op) && op.imm >= fm.ir_len) job.error_code = bad_target;
-            }
+            if (bad && !job.error_code) job.error_code = bad_target;
             if (job.error_code) status[j] = {job.error_code, job.body_start, 0};
         }));
         gpu::memcpy(failed.data(), status, status_bytes);

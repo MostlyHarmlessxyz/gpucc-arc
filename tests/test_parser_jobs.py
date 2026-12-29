@@ -187,6 +187,22 @@ int main(void) { return read_args(7, square, 1.75); }
     print("PASS block-scope typedefs for variadic callbacks and floating arguments")
 
 
+def delimiter_order(tmp, gpucc):
+    # Two unmatched closers straddle a 128-item scan boundary. Lane zero
+    # sees the later error, so the diagnostic must use the minimum position.
+    source = tmp / "malformed.c"
+    obj = tmp / "existing.o"
+    for padding in (126, 254):
+        source.write_text("int f(void){" + ";" * padding + ")]" + ";" * 1000 + "return 3;}\n")
+        obj.write_bytes(b"existing")
+        result = run([gpucc, "--arch=D", "-nostdinc", "-c", source, "-o", obj], check=False)
+        require(result.returncode == 1 and
+                f"at token {6 + padding} unmatched delimiter".encode() in result.stderr,
+                f"expected the first delimiter error: {result.stderr!r}")
+        require(obj.read_bytes() == b"existing", "invalid delimiters replaced existing object")
+    print("PASS first delimiter error across scan boundaries")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpucc", type=Path, default=ROOT / "build/gpucc")
@@ -205,3 +221,5 @@ if __name__ == "__main__":
         check_scheduling(Path(directory), compiler)
     with tempfile.TemporaryDirectory(prefix="gpucc-variadic-") as directory:
         variadic_typedefs(Path(directory), compiler)
+    with tempfile.TemporaryDirectory(prefix="gpucc-delimiters-") as directory:
+        delimiter_order(Path(directory), compiler)
