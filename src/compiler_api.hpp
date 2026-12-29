@@ -153,6 +153,10 @@ void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
 // frontend.cu
+void gpu_preprocess_batch(
+    const GpuVfs& vfs, const int32_t* fids, uint32_t num_tus,
+    std::vector<char>& bytes, double& device_ms);
+
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,

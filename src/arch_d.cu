@@ -5011,6 +5011,7 @@ void gpu_build_multi_pch(
     }
     TuDesc* d_ptus = nullptr;
     CUDA_CHECK(cudaMalloc(&d_ptus, sizeof(TuDesc) * K));
+    std::unique_ptr<TuDesc, decltype(&cudaFree)> pch_tus(d_ptus, cudaFree);
     CUDA_CHECK(cudaMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, cudaMemcpyHostToDevice));
 
     double fe_ms = 0.0;
@@ -5178,7 +5179,7 @@ void gpu_build_multi_pch(
     }
     // Defer copying 40-50MB pch_ts.d_src to host until rare Full-GAS fallback actually needs it (0ms on 100% of builds!)
     out_pch.h_pch_src.clear();
-    cudaFree(d_ptus);
+    pch_tus.reset();
 
     out_pch.num_pchs     = K;
     out_pch.pch_max_jobs = P_JOBS;

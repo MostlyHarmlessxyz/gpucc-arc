@@ -34,7 +34,10 @@ else
 $(error BACKEND must be sycl or cuda)
 endif
 
-OBJS := $(addprefix $(OBJDIR)/,frontend.o arch_abc.o arch_d.o main.o)
+OBJS := $(addprefix $(OBJDIR)/,frontend.o main.o)
+ifeq ($(BACKEND),cuda)
+OBJS += $(addprefix $(OBJDIR)/,arch_abc.o arch_d.o)
+endif
 
 all: build/gpucc build/gpucc-client
 
@@ -54,7 +57,7 @@ $(OBJDIR)/gpucc: $(OBJS)
 build/gpucc: $(OBJDIR)/gpucc FORCE
 	ln -f $< $@
 
-$(OBJDIR)/test_preprocess.o: tests/test_preprocess.cu Makefile | $(OBJDIR)
+$(OBJDIR)/test_%.o: tests/test_%.cu Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -Isrc -MMD -MP -c $< -o $@
 
 $(OBJDIR)/test_%: $(OBJDIR)/test_%.o
@@ -62,8 +65,15 @@ $(OBJDIR)/test_%: $(OBJDIR)/test_%.o
 
 test-preprocess: $(OBJDIR)/test_preprocess
 	$<
+	$< --check-overflow --check-boundary --check-recovery
 
 .PHONY: test-preprocess
+
+ifeq ($(BACKEND),cuda)
+test-lexer: $(OBJDIR)/test_lexer
+	$<
+.PHONY: test-lexer
+endif
 
 ifeq ($(BACKEND),sycl)
 $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
@@ -72,15 +82,16 @@ $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
 test-vfs: $(OBJDIR)/test_vfs
 	$<
 
-INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms)
+INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack)
 test-infra: $(INFRA_TESTS)
 	@set -e; for t in $^; do echo "==> $$t"; "$$t"; done
 
 test-softfloat: $(OBJDIR)/test_softfloat
 	$<
 
-test: test-infra test-softfloat
-.PHONY: test-infra test-softfloat test-vfs
+test-sycl-stages: test-infra test-softfloat test-vfs test-preprocess
+test: test-sycl-stages
+.PHONY: test-infra test-softfloat test-vfs test-sycl-stages
 endif
 
 .SECONDARY:

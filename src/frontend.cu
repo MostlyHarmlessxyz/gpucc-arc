@@ -1,5 +1,51 @@
 #include "compiler_api.hpp"
 #include "gpu_preprocess.cuh"
+#include <memory>
+
+// The preprocessing entry point keeps the same NUL-terminated TU ranges as
+// the lexer. Download once per batch, after all expansion retries succeed.
+void gpu_preprocess_batch(const GpuVfs& vfs, const int32_t* fids, uint32_t n,
+                          std::vector<char>& bytes, double& device_ms) {
+    std::vector<TuDesc> host(n);
+    for (uint32_t t = 0; t < n; ++t) {
+        host[t].tu_id = t;
+        host[t].vfs_file_id = fids[t];
+    }
+    TokenStreamSoA stream{};
+#ifdef GPUCC_SYCL
+    gpu::DeviceBuffer<TuDesc> storage;
+    auto tus = storage.ensure(n);
+    gpu::memcpy(tus, host.data(), gpu::checked_bytes<TuDesc>(n));
+#else
+    TuDesc* tus = nullptr;
+    CUDA_CHECK(cudaMalloc(&tus, gpu::checked_bytes<TuDesc>(n)));
+    std::unique_ptr<TuDesc, decltype(&cudaFree)> storage(tus, cudaFree);
+    CUDA_CHECK(cudaMemcpy(tus, host.data(), gpu::checked_bytes<TuDesc>(n), cudaMemcpyHostToDevice));
+#endif
+    try {
+        run_gpu_preprocessor(vfs, tus, n, stream, device_ms);
+        bytes.resize(stream.src_size);
+#ifdef GPUCC_SYCL
+        gpu::memcpy(bytes.data(), stream.d_src, stream.src_size);
+#else
+        CUDA_CHECK(cudaMemcpy(bytes.data(), stream.d_src, stream.src_size, cudaMemcpyDeviceToHost));
+#endif
+    } catch (...) {
+#ifdef GPUCC_SYCL
+        gpu::free(stream.d_src);
+#else
+        cudaFree(stream.d_src);
+#endif
+        throw;
+    }
+#ifdef GPUCC_SYCL
+    gpu::free(stream.d_src);
+#else
+    CUDA_CHECK(cudaFree(stream.d_src));
+#endif
+}
+
+#ifndef GPUCC_SYCL
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
 
@@ -34,6 +80,7 @@ void gpu_run_frontend_pchs(
     run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
     out_ms = m_pp + m_dfa + m_tok + m_idx;
 }
+#endif
 
 void gpu_pp_refresh_pch_states(
     const GpuVfs& vfs,
@@ -49,11 +96,17 @@ void gpu_pp_refresh_pch_states(
         h_ptus[k].tu_id = k;
         h_ptus[k].vfs_file_id = synth_pch_fids[k];
     }
+#ifdef GPUCC_SYCL
+    gpu::DeviceBuffer<TuDesc> storage;
+    auto d_ptus = storage.ensure(K);
+    gpu::memcpy(d_ptus, h_ptus.data(), gpu::checked_bytes<TuDesc>(K));
+#else
     TuDesc* d_ptus = nullptr;
     CUDA_CHECK(cudaMalloc(&d_ptus, sizeof(TuDesc) * K));
+    std::unique_ptr<TuDesc, decltype(&cudaFree)> storage(d_ptus, cudaFree);
     CUDA_CHECK(cudaMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, cudaMemcpyHostToDevice));
+#endif
     run_gpu_pp_refresh_pch_states(vfs, d_ptus, K, out_ms);
-    cudaFree(d_ptus);
 }
 
 void gpu_frontend_invalidate_pp_cache() {
@@ -62,6 +115,8 @@ void gpu_frontend_invalidate_pp_cache() {
 
 void gpu_frontend_release_cache() {
     pp_release_cache();
+#ifndef GPUCC_SYCL
     lex_release_cache();
     idx_release_cache();
+#endif
 }
