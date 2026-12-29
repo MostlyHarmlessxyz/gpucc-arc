@@ -20,17 +20,30 @@ constexpr int32_t retry_parameters = -35;
 constexpr uint32_t parameter_type_limit = 1u << 30;
 static_assert(max_stars <= 3); // Two spare bits hold unmaterialized pointer levels.
 constexpr uint32_t variadic_bit = 1u << 12;
+// A plain function header and its delimiter occupy at least five tokens.
+// Each run of independent headers uses one five-word reservation at the
+// same offset in the second plane. The third plane holds per-header ranks.
+constexpr uint32_t run_bit = 1u << 29;
+constexpr uint32_t committed_bit = 1u << 28;
+constexpr uint32_t callback_bit = 1u << 27;
+constexpr uint32_t struct_alias = TID_FIRST_CUSTOM + 1;
+constexpr uint32_t callback_arg = TID_FIRST_CUSTOM + 2;
+// Bits 24..27 on function headers hold one plus the nested arity, or
+// zero when there is no callback parameter.
+inline uint32_t nested_arity(uint32_t head) { return (head >> 24) & 15; }
+enum RunWord { next_decl, type_base, symbol_base, param_base, job_base };
 
 #ifndef GPUCC_XE_NATIVE
 // A successful match never crosses a semicolon, a brace or the end of a
 // file. Two work-items therefore cannot publish overlapping records.
 inline bool plan_signature(const TokenStreamSoA& ts, uint32_t start, uint32_t compile_flags,
                            uint32_t* plans) {
-    if (start) {
+    const bool callback = ts.d_depth[start] == 1 && ts.d_kind[start] == TK_LPAREN;
+    if (!callback && start) {
         const auto prev = ts.d_kind[start - 1];
         if (prev != TK_SEMI && prev != TK_RBRACE && prev != TK_EOF) return false;
     }
-    if (ts.d_depth && ts.d_depth[start]) return false;
+    if (!callback && ts.d_depth[start]) return false;
     TokCursor cur(&ts, start, start + std::min(signature_span, ts.total_tokens - start));
     struct Part {
         uint8_t base, stars, name, type_pos;
@@ -87,6 +100,7 @@ inline bool plan_signature(const TokenStreamSoA& ts, uint32_t start, uint32_t co
             default: return false;
         }
         ++cur.pos;
+        cur.match(TK_CONST);
         part.stars = 0;
         while (cur.match(TK_STAR)) {
             if (++part.stars > max_stars) return false;
@@ -102,13 +116,28 @@ inline bool plan_signature(const TokenStreamSoA& ts, uint32_t start, uint32_t co
     };
 
     uint16_t fl = SF_NONE;
-    if (cur.match(TK_STATIC)) fl |= SF_STATIC;
-    else if (cur.match(TK_EXTERN)) fl |= SF_EXTERN;
-    if (cur.match(TK_INLINE)) fl |= SF_INLINE;
-    if (cur.match(TK_CONST)) fl |= SF_CONST;
     Part ret{}, params[max_params]{};
-    if (!parse_part(ret) || !ret.name || !cur.match(TK_LPAREN)) return false;
-    uint32_t count = 0;
+    if (callback) {
+        if (cur.kind(1) != TK_STAR || cur.kind(2) != TK_IDENT || cur.kind(3) != TK_RPAREN ||
+            cur.kind(4) != TK_LPAREN || segment(cur.tok_val(2))) return false;
+        cur.pos += 5;
+    } else if (cur.match(TK_TYPEDEF)) {
+        if (cur.match(TK_STRUCT)) {
+            if (cur.kind() != TK_IDENT || cur.kind(1) != TK_IDENT || segment(cur.tok_val(1))) return false;
+            ret = {struct_alias, 0, 3, 2};
+            cur.pos += 2;
+        } else if (!parse_part(ret) || !ret.name) return false;
+        if (cur.kind() == TK_SEMI) plans[start] = ret.word();
+        return false;
+    } else {
+        if (cur.match(TK_STATIC)) fl |= SF_STATIC;
+        else if (cur.match(TK_EXTERN)) fl |= SF_EXTERN;
+        if (cur.match(TK_INLINE)) fl |= SF_INLINE;
+        if (cur.match(TK_CONST)) fl |= SF_CONST;
+        if (!parse_part(ret) || !ret.name || !cur.match(TK_LPAREN)) return false;
+    }
+    Part nested[max_params]{};
+    uint32_t count = 0, nested_count = 0, nested_result = 0;
     bool variadic = false;
     if (cur.kind() == TK_VOID && cur.kind(1) == TK_RPAREN) {
         ++cur.pos;
@@ -117,27 +146,79 @@ inline bool plan_signature(const TokenStreamSoA& ts, uint32_t start, uint32_t co
             if (count && cur.match(TK_ELLIPSIS)) { variadic = true; break; }
             cur.match(TK_CONST);
             if (count == max_params || !parse_part(params[count])) return false;
+            auto& arg = params[count];
+            if (cur.match(TK_LBRACK)) {
+                // The outermost unsized parameter dimension decays to a pointer.
+                if (!cur.match(TK_RBRACK) || ++arg.stars > max_stars) return false;
+            } else if (cur.match(TK_LPAREN)) {
+                if (callback || nested_count || arg.name || arg.stars ||
+                    arg.base >= TID_FIRST_CUSTOM || !cur.match(TK_STAR)) return false;
+                nested_result = arg.base;
+                arg.base = callback_arg;
+                if (cur.kind() == TK_IDENT) {
+                    if (segment(cur.tok_val())) return false;
+                    arg.name = uint8_t(cur.pos++ - start);
+                }
+                if (!cur.match(TK_RPAREN) || !cur.match(TK_LPAREN)) return false;
+                if (cur.kind() == TK_VOID && cur.kind(1) == TK_RPAREN) ++cur.pos;
+                else if (cur.kind() != TK_RPAREN) {
+                    do {
+                        cur.match(TK_CONST);
+                        if (nested_count == max_params || !parse_part(nested[nested_count])) return false;
+                        ++nested_count;
+                    } while (cur.match(TK_COMMA));
+                }
+                if (!cur.match(TK_RPAREN)) return false;
+                ++nested_count;
+            }
             ++count;
         } while (cur.match(TK_COMMA));
     }
-    if (!cur.match(TK_RPAREN) || (cur.kind() != TK_SEMI && cur.kind() != TK_LBRACE)) return false;
+    if (!cur.match(TK_RPAREN) || (cur.kind() != TK_SEMI && (callback || cur.kind() != TK_LBRACE))) return false;
 
-    plans[start] = signature_bit | (uint32_t(fl) << 16) | (variadic ? variadic_bit : 0u) |
+    if (nested_count) {
+        if (count + 5 + nested_count > cur.pos - start) return false;
+        plans[start + count + 4] = nested_result;
+        for (uint32_t i = 0; i + 1 < nested_count; ++i) plans[start + count + 6 + i] = nested[i].word();
+    }
+    plans[start] = (callback ? callback_bit : signature_bit | (nested_count << 24)) |
+                   (uint32_t(fl) << 16) | (variadic ? variadic_bit : 0u) |
                    (count << 8) | (cur.pos - start);
     plans[start + 1] = ret.word();
     for (uint32_t i = 0; i < count; ++i) plans[start + 2 + i] = params[i].word();
-    return true;
+    return !callback;
 }
 
 // Only committed headers own parameter slots. Names must have been
 // visible when this particular declaration was parsed.
 inline bool fill_parameters(const TokenStreamSoA& ts, uint32_t start, const uint32_t* words,
-                            const TuEnv& env) {
+                            const TuEnv& env, uint32_t first, uint32_t visible, uint32_t nested_id) {
     const uint32_t count = (words[0] >> 8) & 15;
-    const uint32_t first = words[count + 2], visible = words[count + 3];
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t part = words[i + 2];
+    const auto nested = nested_arity(words[0]);
+    if (nested) {
+        // Both slots and the private parameter range belong to this
+        // header. No other header can name this anonymous function type.
+        TypeRec fn{};
+        fn.kind = TY_FUNC;
+        fn.is_complete = 1;
+        fn.size = fn.align = 8;
+        fn.base = words[count + 4];
+        fn.members_count = nested - 1;
+        fn.members_start = fn.members_count ? first + count : 0;
+        fn.ptr_tid = nested_id + 1;
+        env.types[nested_id] = fn;
+        TypeRec ptr{};
+        ptr.kind = TY_PTR;
+        ptr.is_unsigned = ptr.is_complete = 1;
+        ptr.size = ptr.align = 8;
+        ptr.base = nested_id;
+        ptr.ptr_tid = UINT32_MAX;
+        env.types[nested_id + 1] = ptr;
+    }
+    for (uint32_t i = 0; i < count + (nested ? nested - 1 : 0); ++i) {
+        const uint32_t part = words[i + (i < count ? 2 : 6)];
         uint32_t id = part & 255;
+        if (id == callback_arg) id = nested_id + 1;
         if (id == TID_FIRST_CUSTOM) {
             const uint32_t p = start + (part >> 24);
             const auto sid = tu_find_sym_ro(env, ts.d_src, env.sym_hash, ts.d_val[p],
@@ -171,21 +252,24 @@ inline bool fill_parameters(const TokenStreamSoA& ts, uint32_t start, const uint
     return true;
 }
 
-// Scan one TU per subgroup. Lane zero creates only missing pointers,
-// in parameter order. Contending parameters therefore share one slot.
-inline void finish_pointers(TuEnv& env, TuDesc& td, sycl::sub_group group) {
+// A single subgroup owns the TU. Only the leader interns missing
+// pointer types, so repeated returns and parameters share one slot.
+template<bool Returns>
+inline void resolve_pointers(TuEnv& env, uint32_t count, sycl::sub_group group) {
     const auto lane = group.get_local_linear_id();
-    if (sycl::group_broadcast(group, !lane ? td.error_code : 0, 0)) return;
-    if (!lane) env.single_threaded = 1;
-    const auto count = env.num_params;
+    auto field = [&](uint32_t index) -> uint32_t& {
+        if constexpr (Returns) return env.types[index].base;
+        else return env.params[index].type_id;
+    };
     for (uint32_t base = 0; base < count; base += group.get_local_linear_range()) {
         const uint32_t i = base + lane;
-        auto mask = gpu::ballot(group, i < count && (env.params[i].type_id >> 30));
+        auto mask = gpu::ballot(group, i < count && (!Returns || env.types[i].kind == TY_FUNC) &&
+                                      (field(i) >> 30));
         if (!mask) continue;
         gpu::barrier(group); // Finish all reads before lane zero patches the slots.
         if (!lane) {
             while (mask) {
-                auto& type = env.params[base + gpu::first_set(mask) - 1].type_id;
+                auto& type = field(base + gpu::first_set(mask) - 1);
                 uint32_t stars = type >> 30;
                 uint32_t id = type & (parameter_type_limit - 1);
                 while (stars--) id = tu_make_ptr(env, id);
@@ -194,12 +278,83 @@ inline void finish_pointers(TuEnv& env, TuDesc& td, sycl::sub_group group) {
             }
         }
     }
+}
+
+inline void finish_pointers(TuEnv& env, TuDesc& td, sycl::sub_group group, bool grouped) {
+    const auto lane = group.get_local_linear_id();
+    if (sycl::group_broadcast(group, !lane ? td.error_code : 0, 0)) return;
+    if (!lane) env.single_threaded = 1;
+    if (grouped) {
+        const auto types = sycl::group_broadcast(group, !lane ? env.num_types : 0u, 0);
+        resolve_pointers<true>(env, types, group);
+    }
+    resolve_pointers<false>(env, env.num_params, group);
     if (!lane) {
         env.single_threaded = 0;
         if (env.num_types > env.max_types) td.error_code = -32;
     }
 }
 #else
+// The planner has proved this is a single typedef ending in a semicolon.
+// Resolve the binding here, before subsequent declarations can use it.
+inline bool simple_alias(TokCursor& cur, TuEnv& e, uint32_t word, uint32_t& id) {
+    if (!word || cur.kind() != TK_TYPEDEF) return false;
+    id = word & 255;
+    if (id >= TID_FIRST_CUSTOM) {
+        const auto p = cur.pos + (word >> 24);
+        const auto hash = cur.vals[p];
+        const uint32_t off = cur.offs[p], len = cur.lens[p];
+        if (id == struct_alias) {
+            if (!tu_lookup_tag_tid(e, cur.src, hash, cur.src + off, len, id)) {
+                TypeRec tr{};
+                tr.kind = TY_STRUCT;
+                tr.align = 1;
+                id = tu_alloc_type(e, tr);
+                SymRec sym{};
+                sym.name_hash = hash;
+                sym.name_off = off;
+                sym.name_len = len;
+                sym.type_id = id;
+                sym.kind = SYM_TAG;
+                tu_add_sym(e, e.tag_hash, sym);
+            }
+        } else if (!tu_lookup_typedef_tid(e, cur.src, hash, cur.src + off, len, id)) return false;
+    }
+    for (uint32_t s = (word >> 8) & 255; s; --s) id = tu_make_ptr(e, id);
+    cur.pos += (word >> 16) & 255;
+    return true;
+}
+
+inline bool callback_field(const TokCursor& cur, TuEnv& env, uint32_t ret, uint32_t& pos,
+                           uint32_t& type, uint32_t& name) {
+    const auto& stack = *cur.ts->parser_stack;
+    if (!stack.plans) return false;
+    auto* words = stack.plans + pos;
+    const auto head = words[0], count = (head >> 8) & 15;
+    if (!(head & callback_bit) || pos + (head & 255) >= cur.end ||
+        env.num_types > env.max_types || env.max_types - env.num_types < 2 ||
+        env.num_params > env.max_params || env.max_params - env.num_params < count) return false;
+    TypeRec fn{};
+    fn.kind = TY_FUNC;
+    fn.is_complete = 1;
+    fn.size = fn.align = 8;
+    fn.base = ret;
+    fn.is_variadic = (head & variadic_bit) != 0;
+    fn.members_count = count;
+    if (count) {
+        fn.members_start = env.num_params;
+        words[1] = stack.tu;
+        words[count + 2] = env.num_params;
+        words[count + 3] = env.num_syms;
+        words[0] = signature_bit | parameter_bit | (count << 8);
+        env.num_params += count;
+    }
+    type = tu_make_ptr(env, tu_alloc_type(env, fn));
+    name = pos + 2;
+    pos += head & 255;
+    return true;
+}
+
 // The symbol cutoff protects against later insertions, but cannot
 // reconstruct the old binding if a typedef was changed in place.
 inline bool rebinds_typedef(TuDesc& td, const SymRec& sym, uint32_t type) {
@@ -215,10 +370,12 @@ inline bool try_xe_signature(TokCursor cur, TuEnv& env, XeSignature& result, uin
     if (!(head & signature_bit)) return false;
     const uint32_t count = (head >> 8) & 15;
     const uint32_t end = cur.pos + (head & 255);
-    const uint32_t max_types = max_stars + 1;
+    const uint32_t nested = nested_arity(head);
+    const uint32_t total = count + (nested ? nested - 1 : 0);
+    const uint32_t max_types = max_stars + 1 + (nested ? 2 : 0);
     if (count > max_params || end >= cur.end ||
         env.num_types > env.max_types || env.max_types - env.num_types < max_types ||
-        env.num_params > env.max_params || env.max_params - env.num_params < count)
+        env.num_params > env.max_params || env.max_params - env.num_params < total)
         return false;
     // typeof and sizeof can inspect a function during D0. Publish its
     // result type and arity now, and reserve the exact parameter slice.
@@ -245,8 +402,12 @@ inline bool try_xe_signature(TokCursor cur, TuEnv& env, XeSignature& result, uin
         plans[count + 2] = env.num_params;
         plans[count + 3] = env.num_syms;
         plans[0] = head | parameter_bit;
-        env.num_params += count;
-    }
+        env.num_params += total;
+        if (nested) {
+            plans[count + 5] = env.num_types;
+            env.num_types += 2;
+        }
+    } else plans[0] = head | committed_bit;
     result = {cur.pos + ((ret >> 16) & 255), tu_alloc_type(env, fn), end};
     flags = (head >> 16) & 255;
     return true;
@@ -261,6 +422,31 @@ inline void register_signatures(TokCursor& cur, TuEnv& env, TuDesc& td, uint32_t
     const uint32_t tu = td.tu_id;
     const auto* match = cur.ts->d_match;
     while (cur.pos < cur.end) {
+        const auto header = plans[cur.pos];
+        if ((header & (signature_bit | run_bit)) == (signature_bit | run_bit)) {
+            auto* run = plans + cur.ts->total_tokens + cur.pos;
+            const uint32_t next = run[next_decl], types = run[type_base], syms = run[symbol_base];
+            const uint32_t params = run[param_base], defs = run[job_base];
+            if (next <= cur.pos || next > cur.end ||
+                env.num_types > env.max_types || types > env.max_types - env.num_types ||
+                env.num_syms > env.max_syms || syms > env.max_syms - env.num_syms ||
+                env.num_params > env.max_params || params > env.max_params - env.num_params ||
+                count > capacity || defs > capacity - count) {
+                td.error_code = retry_parameters;
+                return;
+            }
+            run[type_base] = env.num_types;
+            run[symbol_base] = env.num_syms;
+            run[param_base] = env.num_params;
+            run[job_base] = count;
+            env.num_types += types;
+            env.num_syms += syms;
+            env.num_params += params;
+            count += defs;
+            plans[cur.pos] = header | committed_bit;
+            cur.pos = next;
+            continue;
+        }
         XeSignature signature;
         uint16_t flags;
         if (!try_xe_signature(cur, env, signature, flags, plans, tu)) break;

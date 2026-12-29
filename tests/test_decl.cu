@@ -1,5 +1,6 @@
 #include "sycl_d.hpp"
 #include "host_vfs.hpp"
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -571,6 +572,90 @@ void test_parameter_publication() {
     }
 }
 
+void test_registration() {
+    Project p;
+    // Consecutive 16-token signatures cross the 4096-token planning threshold.
+    constexpr unsigned count = 257;
+    std::string code;
+    for (unsigned i = 0; i < count; ++i)
+        code += "static Cell *entry" + std::to_string(i) + "(Cell *ptr, unsigned index, int delta);\n";
+    code += R"(
+static int marker = 7;
+static Cell *entry1(Cell *, unsigned, int);
+static Cell *entry17(Cell *actual, unsigned n, int v) { return actual; }
+static int worker188(void) { return 1; }
+static double worker294(void) { return 2; }
+static inline int hook(int x) { return x + marker; }
+typedef int (*Call)(int);
+static Call table[] = {hook};
+extern int dispatch(Cell values[], int (*callback)(Cell *item, unsigned n), int mode);
+)";
+    p.declare({p.write("short.c", "typedef short Cell;\n" + code),
+               p.write("double.c", "typedef double Cell;\n" + code)});
+    for (uint32_t t = 0; t < 2; ++t) {
+        Symbols s(p, t);
+        const auto& env = p.envs[t];
+        const auto params = read_device(env.params, env.num_params);
+        const auto functions = std::count_if(s.symbols.begin(), s.symbols.end(),
+                                            [](const SymRec& sym) { return sym.kind == SYM_FUNC; });
+        check(functions == count + 4 && p.counts[t] == 4, "duplicate or missing registered function");
+        for (unsigned i = 0; i < count; ++i) {
+            const auto name = "entry" + std::to_string(i);
+            const auto& sym = s.find(name, SYM_FUNC);
+            const auto& fn = s.types.at(sym.type_id);
+            const auto& ptr = s.types.at(fn.base);
+            const auto& arg = params.at(fn.members_start);
+            check(sym.linkage == LINK_STATIC && bool(sym.is_defined) == (i == 17) &&
+                  fn.kind == TY_FUNC && fn.members_count == 3 && ptr.kind == TY_PTR &&
+                  ptr.base == (t ? TID_F64 : TID_I16) && arg.type_id == fn.base &&
+                  p.name(arg.name_off, arg.name_len) == (i == 17 ? "actual" : "ptr") &&
+                  params.at(fn.members_start + 1).type_id == TID_U32 &&
+                  params.at(fn.members_start + 2).type_id == TID_I32, "registered signature " + name);
+        }
+        const auto& a = s.find("worker188", SYM_FUNC);
+        const auto& b = s.find("worker294", SYM_FUNC);
+        check(uint16_t(a.name_hash) == uint16_t(b.name_hash) &&
+              s.types.at(a.type_id).base == TID_I32 && s.types.at(b.type_id).base == TID_F64,
+              "distinct functions in one registration bucket");
+        const auto& dispatch = s.types.at(s.find("dispatch", SYM_FUNC).type_id);
+        const auto args = dispatch.members_start;
+        const auto& cb = s.types.at(params.at(args + 1).type_id);
+        const auto& fn = s.types.at(cb.base);
+        check(dispatch.members_count == 3 && cb.kind == TY_PTR && fn.kind == TY_FUNC &&
+              fn.members_count == 2 && fn.base == TID_I32 &&
+              params.at(fn.members_start).type_id == params.at(args).type_id &&
+              s.types.at(params.at(args).type_id).base == (t ? TID_F64 : TID_I16) &&
+              params.at(fn.members_start + 1).type_id == TID_U32 &&
+              params.at(args + 2).type_id == TID_I32, "nested callback and array parameter types");
+        const auto jobs = read_device(p.batch.raw.data() + size_t(t) * p.batch.job_cap, 4);
+        s.job(jobs[0], t, "entry17");
+        s.job(jobs[1], t, "worker188");
+        s.job(jobs[2], t, "worker294");
+        s.job(jobs[3], t, "hook");
+        const auto relocs = read_device(env.data_relocs, env.num_data_relocs);
+        check(relocs.size() == 1 && relocs[0].target_kind == REL_SYM &&
+              relocs[0].offset == s.find("table").val && relocs[0].target_id == jobs[3].sym_id &&
+              s.symbols.at(jobs[3].sym_id).is_referenced, "initializer lost its function reference");
+    }
+}
+
+void test_full_type_pool() {
+    Project p;
+    // Leave room for exactly one T* and the three U pointer types.
+    // Reserving a T* per parallel return would overflow the type pool.
+    std::string code;
+    for (unsigned i = 0; i < 339; ++i)
+        code += "struct S" + std::to_string(i) + " ***********x" + std::to_string(i) + ";\n";
+    code += "int *spare; int p0,p1; typedef struct T T; typedef struct U U;\n"
+            "T *f0(); T *f1(); void g0(U ***);\n";
+    p.declare({p.write("capacity.c", code)});
+    Symbols s(p, 0);
+    const auto first = s.types.at(s.find("f0", SYM_FUNC).type_id).base;
+    check(s.types.size() == p.envs[0].max_types && s.types.at(first).kind == TY_PTR &&
+          s.types.at(s.find("f1", SYM_FUNC).type_id).base == first &&
+          s.types.at(first).base == s.find("T", SYM_TYPEDEF).type_id, "shared return pointer capacity");
+}
+
 void test_pch() {
     Project p;
     for (int group = 0; group < 2; ++group) {
@@ -620,6 +705,8 @@ int main(int argc, char** argv) try {
     test_signatures(CF_UNSIGNED_CHAR);
     test_signature_spans();
     test_parameter_publication();
+    test_registration();
+    test_full_type_pool();
     test_declaration_limits();
     if (argc == 1) test_pch();
     puts("D0 declaration tests passed");

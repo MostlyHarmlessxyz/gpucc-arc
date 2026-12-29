@@ -4,7 +4,7 @@
 #include "gpu_pch_sycl.hpp"
 #ifdef GPUCC_XE_MODULES
 #include "gpu_native_kernel.hpp"
-#include "gpu_xe_signature.hpp"
+#include "gpu_xe_registration.hpp"
 #include "gpu_xe_init.hpp"
 extern "C" const unsigned char _binary_d0_bin_start[], _binary_d0_bin_end[];
 #endif
@@ -131,18 +131,40 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
                         (!i || desc[i - 1].tok_start + desc[i - 1].tok_count <= desc[i].tok_start);
         // The full parser remains available without the extra word per token.
         DeviceBuffer<uint32_t> indices;
+        DeviceBuffer<registration::Name> names;
+        registration::Runs runs{};
         const auto plan_bytes = checked_bytes<uint32_t>(ts.total_tokens);
         if (exclusive && capacity <= parameter_type_limit && plan_bytes <= caps().max_alloc_bytes &&
             checked_add(plan_bytes, sizeof(DeclWork)) <= memory_budget().available_bytes) {
-            auto* words = indices.ensure(ts.total_tokens);
-            KernelTimer::record(queue().fill(words, 0u, ts.total_tokens));
+            const uint32_t buckets = tokens < 65536 ? 8192 : 65536;
+            const auto slots = size_t(n) * (buckets + 1);
+            const auto table_bytes = checked_bytes<registration::Name>(slots);
+            const bool grouped = !pch && tokens >= 4096 && !desc.front().tok_start &&
+                desc.back().tok_start + desc.back().tok_count == ts.total_tokens &&
+                table_bytes <= caps().max_alloc_bytes && plan_bytes * 3 <= caps().max_alloc_bytes &&
+                table_bytes + plan_bytes * 3 + sizeof(DeclWork) <= memory_budget().available_bytes;
+            const size_t count = size_t(ts.total_tokens) * (grouped ? 3 : 1);
+            auto* words = indices.ensure(count);
+            KernelTimer::record(queue().fill(words, 0u, count));
+            const auto range = sycl::range<1>(ts.total_tokens);
+            if (grouped) {
+                runs = {ts, tus, n, buckets, words, words + ts.total_tokens, words + 2 * size_t(ts.total_tokens),
+                        names.ensure(slots)};
+                KernelTimer::record(queue().memset(runs.names, 0, table_bytes));
+            }
             KernelTimer::record(queue().parallel_for<PlanDeclarations>(sycl::range<1>(ts.total_tokens),
                     [=](sycl::id<1> id) {
                 if (ts.d_kind[id[0]] == TK_LBRACE)
                     plan_literal_array(ts, id[0], words);
-                else
-                    plan_signature(ts, id[0], flags, words);
+                else if (plan_signature(ts, id[0], flags, words) && grouped)
+                    runs.mark(id[0]);
             }));
+            if (grouped) {
+                KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) { runs.dependencies(i[0]); }));
+                KernelTimer::record(queue().fill(runs.spans, 0u, ts.total_tokens));
+                KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) { runs.link(i[0]); }));
+                KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) { runs.prefix(i[0]); }));
+            }
             batch_work.plans = words;
         }
         kernel.run(batch_work, scalar_groups(workers));
@@ -152,13 +174,35 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         if (indices.data() &&
             std::none_of(desc.begin(), desc.end(), [](const auto& td) { return td.error_code; })) {
             const auto* words = indices.data();
+            if (runs.names) {
+                const auto range = sycl::range<1>(ts.total_tokens);
+                KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) { runs.validate(i[0]); }));
+                KernelTimer::record(queue().parallel_for(range, [=](sycl::id<1> i) {
+                    const uint32_t p = i[0], mask = signature_bit | run_bit;
+                    if ((words[p] & mask) != mask) return;
+                    const auto t = runs.owner(p);
+                    auto error = device_atomic(tus[t].error_code);
+                    if (!error.load() && !runs.publish(t, p, env[t], list + size_t(t)*stride, stride))
+                        error.store(retry_parameters);
+                }));
+            }
             KernelTimer::record(queue().parallel_for<FinishDeclarations>(
                     sycl::range<1>(ts.total_tokens), [=](sycl::id<1> id) {
                 const uint32_t p = id[0];
                 constexpr uint32_t ready = signature_bit | parameter_bit;
-                if ((words[p] & ready) == ready) {
+                if ((words[p] & (signature_bit | run_bit)) == (signature_bit | run_bit)) {
+                    const auto t = runs.owner(p);
+                    auto error = device_atomic(tus[t].error_code);
+                    if (!error.load() && (env[t].num_types > env[t].max_types ||
+                        !fill_parameters(ts, p, words + p, env[t], runs.index(p, param_base),
+                                         runs.index(p, symbol_base), runs.index(p, type_base) + 1)))
+                        error.store(retry_parameters);
+                } else if ((words[p] & ready) == ready) {
                     const auto t = words[p + 1];
-                    if (!fill_parameters(ts, p, words + p, env[t]))
+                    const auto a = p + ((words[p] >> 8) & 15) + 2;
+                    if (env[t].num_types > env[t].max_types ||
+                        !fill_parameters(ts, p, words + p, env[t], words[a], words[a + 1],
+                                         nested_arity(words[p]) ? words[a + 3] : 0))
                         gpu::device_atomic(tus[t].error_code).store(retry_parameters);
                 } else write_literal(ts, p, words, env);
             }));
@@ -166,7 +210,7 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
                     sycl::nd_range<1>(size_t(n) * 32, 32),
                     [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
                 const auto t = it.get_group_linear_id();
-                finish_pointers(env[t], tus[t], it.get_sub_group());
+                finish_pointers(env[t], tus[t], it.get_sub_group(), runs.names != nullptr);
             }));
             gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
         }

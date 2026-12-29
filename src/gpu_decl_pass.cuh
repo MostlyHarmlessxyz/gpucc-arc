@@ -2821,6 +2821,10 @@ GPUCC_INLINE bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_
     return false;
 }
 
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+#include "gpu_xe_signature.hpp"
+#endif
+
 static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env, bool is_union, uint16_t outer_flags, int depth) {
     cur.pos++; // consume 'struct' or 'union'
     uint16_t sflags = outer_flags, salign = 0;
@@ -2925,6 +2929,32 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
 
     while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
         uint32_t f_before = cur.pos;
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+        // Common integer and typedef fields have no trailing attributes.
+        // Confirm the complete declarator before interning a pointer.
+        const uint8_t first = cur.kind();
+        if (first == TK_INT_KW || first == TK_IDENT) {
+            const bool ptr = cur.kind(1) == TK_STAR;
+            const uint32_t name = cur.pos + 1 + ptr;
+            if (cur.kind(1 + ptr) == TK_IDENT && cur.kind(2 + ptr) == TK_SEMI) {
+                uint32_t id = TID_I32;
+                const auto hash = cur.vals[name];
+                if (hash != decl_fnv1a_cstr("__seg_gs") && hash != decl_fnv1a_cstr("__seg_fs") &&
+                    (first == TK_INT_KW ||
+                     (cur.tok_val() != decl_fnv1a_cstr("__seg_gs") && cur.tok_val() != decl_fnv1a_cstr("__seg_fs") &&
+                      tu_lookup_typedef_tid(env, cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len(), id)))) {
+                    FieldRec f{};
+                    f.type_id = ptr ? tu_make_ptr(env, id) : id;
+                    f.name_hash = hash;
+                    f.name_off = cur.offs[name];
+                    f.name_len = cur.lens[name];
+                    if (reserve_field(ds, lfields, fmark, nf, max_lf)) lfields[nf++] = f;
+                    cur.pos = name + 2;
+                    continue;
+                }
+            }
+        }
+#endif
         if (cur.match(TK_SEMI)) continue;
         if (try_parse_pragma_pack(cur, env)) continue;
         if (cur.kind() == TK_STATIC_ASSERT) {
@@ -3045,7 +3075,11 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
                 } else if (p < end_p && gpu::load(kinds + p) == TK_LPAREN) {
                     uint32_t fp_p = p;
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
-                    if (try_parse_fast_fnptr_field_dev(*cur.ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
+                    if ((
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+                        (depth == 1 && gpu::d::callback_field(cur, env, qtid, fp_p, fntid, fnnt)) ||
+#endif
+                        try_parse_fast_fnptr_field_dev(*cur.ts, env, qtid, fp_p, end_p, false, fntid, fnnt)) &&
                         fp_p < end_p && gpu::load(kinds + fp_p) == TK_SEMI) {
                         if (reserve_field(ds, lfields, fmark, nf, max_lf)) {
                             FieldRec f{};
@@ -4670,7 +4704,6 @@ static GPUCC_NOINLINE bool try_emit_initcall_dev(
 }
 
 #if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
-#include "gpu_xe_signature.hpp"
 #include "gpu_xe_init.hpp"
 #endif
 
@@ -4689,6 +4722,10 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
     uint32_t init_num_jobs = 0)
 {
     if (env.num_types < TID_FIRST_CUSTOM) tu_init_builtin_types(env);
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+    ts.parser_stack->plans = plans;
+    ts.parser_stack->tu = td.tu_id;
+#endif
     if (dscr) { dscr->init(dscr->deferred_arr); }
     TokCursor cur{&ts, td.tok_start, td.tok_start + td.tok_count, dscr};
     uint32_t n_jobs = init_num_jobs;
@@ -4766,7 +4803,12 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
         uint16_t flags = 0, align_ov = 0;
         DeclAttrInfo base_attr{};
         uint32_t base_tid = 0;
-        base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+        const bool alias = plans && gpu::d::simple_alias(cur, env, plans[cur.pos], base_tid);
+        if (alias) flags = SF_TYPEDEF;
+        else
+#endif
+            base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);
 
         // Standalone struct/union/enum definition (`struct Foo { ... };`)
         if (cur.match(TK_SEMI)) {
@@ -4780,6 +4822,12 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
             uint16_t dflags = flags;
             uint16_t dalign = align_ov;
             uint32_t decl_tid;
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+            if (alias) {
+                name_tok = cur.pos++;
+                decl_tid = base_tid;
+            } else
+#endif
             {
                 decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
                 skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);

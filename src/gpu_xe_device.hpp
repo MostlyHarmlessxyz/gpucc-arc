@@ -43,6 +43,10 @@ template<class T> inline int popcount(T x) {
 struct NativeStack {
     unsigned scratch = 0, private_bytes = 0;
     bool exhausted = false;
+#ifndef GPUCC_ARCH_D_ONLY
+    uint32_t* plans = nullptr;
+    uint32_t tu = 0;
+#endif
 
     bool failed() const { return exhausted || scratch || private_bytes; }
 };
