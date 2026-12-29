@@ -62,7 +62,7 @@ void gpu_run_backend_arch_d(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
     gpu::KernelTimer assembly_timer;
     auto assembly = capture_assembly(batch, program, ts, headers, tus, n);
     const double assembly_ms = assembly_timer.finish();
-    emit(batch, ts, headers, tus, n, functions, code.text.data(), code.relocs.data(), out, prof);
+    emit(batch, ts, headers, tus, n, functions, code.text.data(), code.relocs.data(), out, prof, code.scratch);
     prof.gpu_elf_build_ms += assembly_ms;
     finish_assembly(std::move(assembly), out);
 }

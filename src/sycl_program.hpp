@@ -23,8 +23,12 @@ struct Program {
 };
 
 struct MachineCode {
+    EmitScratch scratch;
     DeviceBuffer<uint8_t> text;
     DeviceBuffer<RelocRec> relocs;
+    DeviceBuffer<uint32_t> positions, starts, candidates, canonical;
+    DeviceBuffer<struct CodeTile> tiles;
+    DeviceBuffer<struct CodeSizes> counters;
     void lower(Batch& batch, Program& program, uint32_t n, uint32_t functions, CompileProfile& prof);
 };
 

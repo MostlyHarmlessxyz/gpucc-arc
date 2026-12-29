@@ -10,8 +10,8 @@ class CheckElfInputs;
 // before any TU's jobs, symbols or custom data offsets have been modified.
 static void check_inputs(const TuDesc* tus, uint32_t n, const TuEnv* envs, uint32_t sym_cap,
                          const FuncJob* jobs, uint32_t functions, const uint8_t* code,
-                         const RelocRec* relocs, const char* src, const char* pch_src) {
-    DeviceBuffer<uint32_t> errors;
+                         const RelocRec* relocs, const char* src, const char* pch_src,
+                         DeviceBuffer<uint32_t>& errors) {
     auto* bad = errors.ensure(3);
     queue().fill(bad, UINT32_MAX, 3);
     KernelTimer::record(queue().parallel_for<CheckElfInputs>(sycl::range<1>(size_t(n) + functions),
@@ -67,6 +67,13 @@ static void check_inputs(const TuDesc* tus, uint32_t n, const TuEnv* envs, uint3
 void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
           TuDesc* tus, uint32_t n, uint32_t functions, const uint8_t* code,
           const RelocRec* relocs, CompiledObjResult& out, CompileProfile& prof) {
+    EmitScratch scratch;
+    emit(batch, ts, pch_ts, tus, n, functions, code, relocs, out, prof, scratch);
+}
+
+void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
+          TuDesc* tus, uint32_t n, uint32_t functions, const uint8_t* code,
+          const RelocRec* relocs, CompiledObjResult& out, CompileProfile& prof, EmitScratch& scratch) {
     if (!n || !tus || !ts.d_src || !batch.sym_cap || batch.envs.capacity() < n ||
         batch.jobs.capacity() < functions)
         throw std::invalid_argument("invalid ELF batch");
@@ -74,13 +81,10 @@ void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
     auto* envs = batch.envs.data();
     auto* jobs = batch.jobs.data();
     KernelTimer timer;
-    check_inputs(tus, n, envs, batch.sym_cap, jobs, functions, code, relocs, ts.d_src, pch_ts.d_src);
-    DeviceBuffer<ElfOutputDesc> descriptors;
-    DeviceBuffer<uint32_t> positions, symbols;
-    DeviceBuffer<uint8_t> buffer;
-    AlgorithmScratch scratch;
-    auto* desc = descriptors.ensure(n);
-    auto* offsets = positions.ensure(n);
+    check_inputs(tus, n, envs, batch.sym_cap, jobs, functions, code, relocs, ts.d_src, pch_ts.d_src,
+                 scratch.elf_errors);
+    auto* desc = scratch.elf_layout.ensure(n);
+    auto* offsets = scratch.elf_offsets.ensure(n);
     k_elf_layout_tus(tus, n, envs, jobs, functions, ts.d_src, desc, offsets);
 
     // Read the layout once. Check the sum in 64 bits before scanning into
@@ -103,9 +107,9 @@ void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
     }
 
     if (total) {
-        auto* bytes = buffer.ensure(total);
-        auto* map = symbols.ensure(checked_mul(n, batch.sym_cap));
-        exclusive_scan(queue(), scratch, offsets, offsets, n);
+        auto* bytes = scratch.elf_output.ensure(total);
+        auto* map = scratch.symbol_map.ensure(checked_mul(n, batch.sym_cap));
+        exclusive_scan(queue(), scratch.elf_scan, offsets, offsets, n);
         if (out.start_bg_pin) out.start_bg_pin();
         KernelTimer::record(queue().memset(bytes, 0, total));
         k_elf_emit_tus(tus, n, envs, jobs, code, relocs, ts.d_src, desc, offsets,
@@ -123,7 +127,7 @@ void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
     if (total) {
         if (out.ensure_pinned_ready) out.ensure_pinned_ready(pinned, capacity);
         if (!pinned || capacity < total) owned.resize(total);
-        d2h += elapsed_ms(queue().memcpy(owned.empty() ? pinned : owned.data(), buffer.data(), total));
+        d2h += elapsed_ms(queue().memcpy(owned.empty() ? pinned : owned.data(), scratch.elf_output.data(), total));
     }
     out.tu_off = std::move(starts);
     out.tu_size = std::move(sizes);

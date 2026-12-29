@@ -42,7 +42,7 @@ namespace gpu::d {
 
 // D1b follows symbolic edges left in the emitted IR after inlining. Keep
 // job indices and TU ranges stable for register allocation and ELF layout.
-inline void post_ir(Batch& batch, Program& prog, uint32_t tus, uint32_t jobs) {
+inline void post_ir(Batch& batch, Program& prog, uint32_t tus, uint32_t jobs, EmitScratch& scratch) {
     if (batch.envs.capacity() < tus || batch.jobs.capacity() < jobs ||
         prog.meta.capacity() < jobs || prog.ops.capacity() < prog.capacity || (!tus && jobs))
         throw std::invalid_argument("missing post-IR storage");
@@ -55,11 +55,9 @@ inline void post_ir(Batch& batch, Program& prog, uint32_t tus, uint32_t jobs) {
     auto* meta = prog.meta.data();
     const auto* ops = prog.ops.data();
     const uint32_t limit = prog.capacity;
-    DeviceBuffer<uint32_t> symbols, work;
-    DeviceBuffer<post::Progress> progress;
-    auto* map = symbols.ensure(cells);
-    auto* frontier = work.ensure(jobs);
-    auto* status = progress.ensure(1);
+    auto* map = scratch.symbol_map.ensure(cells);
+    auto* frontier = scratch.frontier.ensure(jobs);
+    auto* status = scratch.progress.ensure(1);
     auto& q = queue();
     q.memset(status, 0, sizeof(*status));
     if (cells) q.fill(map, 0u, cells);
@@ -183,6 +181,11 @@ inline void post_ir(Batch& batch, Program& prog, uint32_t tus, uint32_t jobs) {
         // Mode 2 explicitly routes the entire TU to the host assembler.
         if (!lane && env.has_real_asm != 2u) env.has_real_asm = env.num_top_asms || any_asm;
     })));
+}
+
+inline void post_ir(Batch& batch, Program& prog, uint32_t tus, uint32_t jobs) {
+    EmitScratch scratch;
+    post_ir(batch, prog, tus, jobs, scratch);
 }
 
 } // namespace gpu::d

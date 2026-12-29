@@ -3,6 +3,8 @@
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 
+struct ElfOutputDesc;
+
 namespace gpu::d {
 
 // The backing tables stay resident from declaration through ELF emission.
@@ -27,6 +29,24 @@ struct Batch {
                  const GpuPchContext* pch = nullptr, const int8_t* ids = nullptr);
     uint32_t select(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, const GpuPchContext* pch = nullptr);
 };
+
+namespace post { struct Progress; }
+
+// A resident D pipeline keeps this workspace separate from declaration
+// tables. Direct encoders need it only while writing the current wave.
+struct EmitScratch {
+    // Reachability and ELF layout use this map at different times.
+    DeviceBuffer<uint32_t> symbol_map;
+    DeviceBuffer<ElfOutputDesc> elf_layout;
+    DeviceBuffer<uint32_t> elf_offsets, elf_errors;
+    DeviceBuffer<uint8_t> elf_output, elf_scan;
+    DeviceBuffer<uint32_t> frontier;
+    DeviceBuffer<post::Progress> progress;
+};
+
+void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, TuDesc* tus,
+          uint32_t n, uint32_t functions, const uint8_t* code, const RelocRec* relocs,
+          CompiledObjResult& out, CompileProfile& prof, EmitScratch& scratch);
 
 void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts, TuDesc* tus,
           uint32_t n, uint32_t functions, const uint8_t* code, const RelocRec* relocs,
