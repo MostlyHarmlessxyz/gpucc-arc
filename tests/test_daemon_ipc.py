@@ -77,17 +77,22 @@ def exercise(tmp: Path, client: Path, sock: Path, env: dict) -> None:
         send_malformed(sock, frame, f"rargc={bad_rargc}")
         verify_compile(tmp, client, env, src, expected, f"rargc_{bad_rargc}")
 
-    # 3. Request exceeding total 64 MiB byte budget
-    chunk = b"a" * (16 << 20)
+    # 3. The cwd and four arguments exceed the aggregate 64 MiB budget.
+    # Stop at the first over-budget length. Sending its body would leave
+    # unread bytes on close, turning the expected EOF into ECONNRESET.
+    chunk = b"a" * (MAX_DAEMON_REQ_BYTES // 4)
     frame = (
         pack_u32(DAEMON_MAGIC)
         + pack_u32(DCMD_COMPILE)
         + pack_str(str(tmp).encode())
         + pack_u32(0)
-        + pack_u32(5)
-        + (pack_str(chunk) * 5)
+        + pack_u32(4)
+        + (pack_str(chunk) * 3)
+        + pack_u32(len(chunk))
     )
+    start = time.monotonic()
     send_malformed(sock, frame, "oversized-bytes")
+    require(time.monotonic() - start < 3.0, "daemon waited for the over-budget body")
     verify_compile(tmp, client, env, src, expected, "after_bytes")
 
     # 4. Stalled half-open socket (must time out after ~5s and close cleanly)
