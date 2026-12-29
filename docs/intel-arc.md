@@ -134,6 +134,12 @@ number of local retries or a full replay. Both paths run on the GPU.
 * The runtime checks the Level Zero backend, Intel vendor and PCI device ID.
   An unavailable A750 is an error even if an integrated GPU or CPU is
   visible. The queue is in order and profiling is enabled.
+* The directive pass and both D parsers use one-item groups. On the A750,
+  adjacent long-running groups slow each other down. For `W` active
+  workers, the scheduler launches `2W - 1` groups. Group `2i` runs worker
+  `i` and odd groups exit before touching scratch storage. Allocation,
+  task strides and trace counts all use `W`. This also applies to switch
+  fragments and retries. The mapping is independent of residency order.
 * The host packs the file closure into one transfer. Both preprocessors
   check allocation and output limits before gathering expanded chunks.
   The lexer scans nine-state transitions in source order. The structural
@@ -268,6 +274,11 @@ results were incorrect. These include a forced header expanding to 9 MiB
 of payload, a builtin macro crossing a 256-byte boundary and a TU nested
 65,537 braces deep. The standalone CUDA frontend uses the driver's
 48 KiB stack setting.
+
+The CUDA 11.8 regression after the directive changes passed the three
+compiler suites, the overflow, boundary and recovery tests, and all ten
+groups in `scripts/check_backend.py --experimental`. Its preprocessor
+dump matched the original dump and the A750 AOT fixture byte for byte.
 
 ## Timing methodology
 

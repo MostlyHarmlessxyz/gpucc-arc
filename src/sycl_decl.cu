@@ -1,5 +1,6 @@
 #include "sycl_d.hpp"
 #include "gpu_decl_worker.hpp"
+#include "gpu_xe_dispatch.hpp"
 #include "gpu_pch_sycl.hpp"
 #ifdef GPUCC_XE_MODULES
 #include "gpu_native_kernel.hpp"
@@ -109,7 +110,7 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
             }));
             batch_work.signatures = words;
         }
-        kernel.run(batch_work, workers);
+        kernel.run(batch_work, scalar_groups(workers));
         batch_work.signatures = nullptr;
         auto original = desc;
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
@@ -123,9 +124,9 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
     }
 #endif
     if (run_stack) {
-        KernelTimer::record(queue().parallel_for<Declarations>(sycl::nd_range<1>(workers, 1),
+        KernelTimer::record(queue().parallel_for<Declarations>(sycl::nd_range<1>(scalar_groups(workers), 1),
                 [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
-            batch_work.run(item.get_global_linear_id());
+            run_scalar_group(item.get_group_linear_id(), batch_work);
         }));
         gpu::memcpy(desc.data(), tus, checked_bytes<TuDesc>(n));
     }

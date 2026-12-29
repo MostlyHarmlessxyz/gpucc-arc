@@ -1,8 +1,11 @@
 #include "../src/gpu_runtime.hpp"
+#include "../src/gpu_collectives.hpp"
+#include "../src/gpu_xe_dispatch.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 // Constructed before the first runtime use. Its destructor must still have
 // the queue and allocation bookkeeping needed to release outstanding work.
@@ -156,6 +159,39 @@ static void test_workers() {
                                    "worker");
 }
 
+class ScalarDispatch;
+
+static void test_scalar_dispatch() {
+    check(gpu::scalar_groups(0) == 0, "empty scalar dispatch");
+    const size_t workers = gpu::worker_count(SIZE_MAX, 1, 8, 0, 0);
+    // Exercise a full pool with a partially occupied final iteration.
+    const size_t tasks = workers + 17;
+    gpu::DeviceBuffer<unsigned> counts;
+    auto* visits = counts.ensure(tasks + 1);
+    gpu::queue().fill(visits, 0u, tasks + 1);
+    struct Work {
+        unsigned* visits;
+        size_t workers, tasks;
+        void run(size_t index) const {
+            if (index >= workers) {
+                gpu::device_atomic(visits[tasks]).fetch_add(1u);
+                return;
+            }
+            for (size_t i = index; i < tasks; i += workers)
+                gpu::device_atomic(visits[i]).fetch_add(1u);
+        }
+    };
+    const Work work{visits, workers, tasks};
+    gpu::queue().parallel_for<ScalarDispatch>(sycl::nd_range<1>(gpu::scalar_groups(workers), 1),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(8)]] {
+        gpu::run_scalar_group(it.get_group_linear_id(), work);
+    });
+    std::vector<unsigned> host(tasks + 1);
+    gpu::memcpy(host.data(), visits, host.size() * sizeof(unsigned));
+    check(host.back() == 0, "scalar dispatch exceeded its worker pool");
+    for (size_t i = 0; i < tasks; ++i) check(host[i] == 1, "missing or duplicate scalar task");
+}
+
 static void test_async_errors() {
     auto fail = [] {
         return gpu::queue().submit([](sycl::handler& h) {
@@ -180,6 +216,7 @@ int main() {
         test_device();
         test_budget();
         test_workers();
+        test_scalar_dispatch();
         test_transfers();
         test_async_errors();
         gpu::queue().memset(global_cache.ensure(32), 0x2a, 32 * sizeof(int));

@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_pp_index.hpp"
 #include "gpu_pp_skeleton.cuh"
+#include "gpu_xe_dispatch.hpp"
 #include <memory>
 
 namespace gpu::pp {
@@ -132,10 +133,12 @@ struct Cache {
             } else {
                 clone(states, ids, n, words);
             }
-            auto event = KernelTimer::record(queue().parallel_for<Skeleton>(sycl::nd_range<1>(workers, 1),
+            auto event = KernelTimer::record(queue().parallel_for<Skeleton>(sycl::nd_range<1>(scalar_groups(workers), 1),
                     [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
-                auto& stack = stacks[item.get_global_linear_id()];
-                for (size_t t = item.get_global_linear_id(); t < n; t += workers) {
+                const auto index = scalar_worker(item.get_group_linear_id());
+                if (index >= workers) return;
+                auto& stack = stacks[index];
+                for (size_t t = index; t < n; t += workers) {
                     PpScratch tmp{stack.bytes, 0, sizeof(stack.bytes)};
                     auto state = states[t];
                     if (tmpl) state.num_macros = state.epoch = state.err_code = 0;

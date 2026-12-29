@@ -3,6 +3,7 @@
 
 import argparse
 from pathlib import Path
+import re
 import sys
 import tempfile
 
@@ -110,6 +111,53 @@ def check_wave(tmp, gpucc, inputs, local_count=0):
                         f"{mode} {obj.name} differs from explicit-stack output")
 
 
+def scheduling_inputs(tmp):
+    # 64 ordinary functions, two split switches and main give a prime job
+    # count, so every smaller pool with at least two workers has a partial row.
+    inputs = []
+    declarations = ["extern int printf(const char *, ...);"]
+    calls = []
+    for unit, arms in enumerate((761, 367)):
+        source = tmp / f"unit{unit}.c"
+        inputs.append(source)
+        lines = [f"int pick{unit}(int x) {{ switch (x) {{"]
+        lines.extend(f"case {i}: return {5 * i + unit};" for i in range(arms))
+        lines.append(f"default: return -{unit + 1}; }} }}")
+        declarations.append(f"extern int pick{unit}(int);")
+        calls.append(f'for (int x = -1; x <= {arms}; ++x) printf("%d\\n", pick{unit}(x));')
+        for i in range(unit, 64, 2):
+            body = "x += 1; " * (i % 7)
+            lines.append(f"int f{i}(int x) {{ {body}return x + {10 * i}; }}")
+            declarations.append(f"extern int f{i}(int);")
+            calls.append(f'printf("%d\\n", f{i}({i}));')
+        source.write_text("\n".join(lines) + "\n")
+    driver = tmp / "main.c"
+    driver.write_text("\n".join([*declarations, "int main(void) {", *calls, "return 0; }", ""]))
+    return [*inputs, driver]
+
+
+def check_scheduling(tmp, gpucc):
+    inputs = scheduling_inputs(tmp)
+    expected = reference(tmp, inputs)
+    for budget in (None, "20"):
+        env = {**ENV, "GPUCC_TRACE": "1"}
+        if budget:
+            env["GPUCC_VRAM_BUDGET_MB"] = budget
+        exe = tmp / ("bounded" if budget else "normal")
+        log = run([gpucc, "--arch=D", *inputs, "-o", exe], env).stderr
+        trace = re.search(rb"\[TRACE-D1\] functions=67 workers=(\d+) .*"
+                          rb"switches=2 chunks=(\d+) retries=0\b", log)
+        require(trace, f"expected one wave with two successful splits: {log!r}")
+        workers, chunks = map(int, trace.groups())
+        require(chunks >= 4, f"missing switch chunks: {log!r}")
+        if budget:
+            require(1 < workers < 67 and 67 % workers != 0, f"expected partial final row: {log!r}")
+        else:
+            require(workers == 67, f"expected one worker per function: {log!r}")
+        compare(exe, expected)
+        print(f"PASS 67 functions across three TUs, {workers} workers, {chunks} switch chunks")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpucc", type=Path, default=ROOT / "build/gpucc")
@@ -124,3 +172,5 @@ if __name__ == "__main__":
         tmp = Path(directory)
         check_wave(tmp, compiler, local_prototype(tmp))
         print("PASS parenthesized local function declaration before a deep expression")
+    with tempfile.TemporaryDirectory(prefix="gpucc-schedule-") as directory:
+        check_scheduling(Path(directory), compiler)

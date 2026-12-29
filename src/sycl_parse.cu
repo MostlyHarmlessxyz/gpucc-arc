@@ -3,6 +3,7 @@
 #endif
 #include "sycl_program.hpp"
 #include "gpu_parse_worker.hpp"
+#include "gpu_xe_dispatch.hpp"
 #include "gpu_algorithms.hpp"
 #ifdef GPUCC_XE_MODULES
 #include "gpu_native_kernel.hpp"
@@ -376,15 +377,15 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
         if (use_native) {
             static const NativeKernel kernel(_binary_d1_bin_start, _binary_d1_bin_end - _binary_d1_bin_start,
                                              "gpucc_d1");
-            kernel.run(batch_work, active);
+            kernel.run(batch_work, scalar_groups(active));
             if (std::getenv("GPUCC_TRACE"))
                 std::fprintf(stderr, "[TRACE-D1] native workers=%zu tasks=%zu\n", active, count);
             return;
         }
 #endif
-        KernelTimer::record(queue().parallel_for<Parse>(sycl::nd_range<1>(active, 1),
+        KernelTimer::record(queue().parallel_for<Parse>(sycl::nd_range<1>(scalar_groups(active), 1),
                 [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
-            batch_work.run(item.get_global_linear_id());
+            run_scalar_group(item.get_group_linear_id(), batch_work);
         }));
     };
     submit(primary, false, native);

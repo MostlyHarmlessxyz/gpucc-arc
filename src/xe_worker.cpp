@@ -6,8 +6,10 @@ using Work = gpu::d::ParseWork;
 using Work = gpu::d::DeclWork;
 #endif
 
+#include "gpu_xe_dispatch.hpp"
+
 #pragma omp declare target
 extern "C" void gpucc_worker(void* args, unsigned index) {
-    static_cast<const Work*>(args)->run(index);
+    gpu::run_scalar_group(index, *static_cast<const Work*>(args));
 }
 #pragma omp end declare target
