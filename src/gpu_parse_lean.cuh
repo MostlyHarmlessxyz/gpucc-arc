@@ -122,34 +122,34 @@ struct LeanCompiler {
     uint32_t        nsw_cases;
     int32_t         sw_def_pos;
 
-    __device__ __forceinline__ void fail(uint8_t r = 1u) {
+    GPUCC_INLINE void fail(uint8_t r = 1u) {
         if (!bail) bail_reason = r;
         bail = true;
     }
 
-    __device__ __forceinline__ uint8_t kind(uint32_t off = 0u) const {
+    GPUCC_INLINE uint8_t kind(uint32_t off = 0u) const {
         uint32_t p = pos + off;
-        return (p < end) ? __ldg(kinds + p) : TK_EOF;
+        return (p < end) ? gpu::load(kinds + p) : TK_EOF;
     }
 
-    __device__ __forceinline__ bool match_tk(uint8_t k) {
+    GPUCC_INLINE bool match_tk(uint8_t k) {
         if (kind() == k) { pos++; return true; }
         return false;
     }
 
-    __device__ __forceinline__ void expect(uint8_t k) {
+    GPUCC_INLINE void expect(uint8_t k) {
         if (kind() == k) pos++;
         else fail(2u);
     }
 
-    __device__ __forceinline__ int32_t alloc_stack(uint32_t sz, uint32_t al = 8u) {
+    GPUCC_INLINE int32_t alloc_stack(uint32_t sz, uint32_t al = 8u) {
         if (al < 8u) al = 8u;
         if (sz == 0u) sz = 8u;
         frame_used = (int32_t)(((uint32_t)frame_used + sz + al - 1u) & ~(al - 1u));
         return -frame_used;
     }
 
-    __device__ __forceinline__ LeanType norm_tid(uint32_t tid) {
+    GPUCC_INLINE LeanType norm_tid(uint32_t tid) {
         uint8_t p = 0u;
         while (tid < env->max_types && env->types[tid].kind == TY_PTR && p < 4u) {
             if (env->types[tid].addr_space != 0) { fail(3u); return {TID_I32, 0}; }
@@ -160,27 +160,27 @@ struct LeanCompiler {
         return {tid, p};
     }
 
-    __device__ __forceinline__ bool is_scalar(LeanType t) const {
+    GPUCC_INLINE bool is_scalar(LeanType t) const {
         if (t.ptr > 0u) return true;
         uint8_t k = env->types[t.tid].kind;
         return (k >= TY_BOOL && k <= TY_U64) || k == TY_ENUM;
     }
 
-    __device__ __forceinline__ bool is_int(LeanType t) const {
+    GPUCC_INLINE bool is_int(LeanType t) const {
         if (t.ptr > 0u) return false;
         uint8_t k = env->types[t.tid].kind;
         return (k >= TY_BOOL && k <= TY_U64) || k == TY_ENUM;
     }
 
-    __device__ __forceinline__ uint32_t type_size(LeanType t) const {
+    GPUCC_INLINE uint32_t type_size(LeanType t) const {
         return (t.ptr > 0u) ? 8u : env->types[t.tid].size;
     }
 
-    __device__ __forceinline__ bool is_unsigned(LeanType t) const {
+    GPUCC_INLINE bool is_unsigned(LeanType t) const {
         return (t.ptr > 0u) ? true : (env->types[t.tid].is_unsigned != 0);
     }
 
-    __device__ __forceinline__ uint32_t elem_size(LeanType t) {
+    GPUCC_INLINE uint32_t elem_size(LeanType t) {
         if (t.ptr > 1u) return 8u;
         if (t.ptr == 1u) {
             uint32_t sz = env->types[t.tid].size;
@@ -191,13 +191,13 @@ struct LeanCompiler {
         return 1u;
     }
 
-    __device__ __forceinline__ LeanType int_promote(LeanType t) const {
+    GPUCC_INLINE LeanType int_promote(LeanType t) const {
         if (t.ptr > 0u) return t;
         const TypeRec& tr = env->types[t.tid];
         return (tr.kind == TY_ENUM || tr.size < 4u) ? LeanType{TID_I32, 0} : t;
     }
 
-    __device__ __forceinline__ LeanType usual_arith(LeanType a_t, LeanType b_t) const {
+    GPUCC_INLINE LeanType usual_arith(LeanType a_t, LeanType b_t) const {
         a_t = int_promote(a_t);
         b_t = int_promote(b_t);
         uint32_t sa = env->types[a_t.tid].size;
@@ -208,7 +208,7 @@ struct LeanCompiler {
         return (ua || ub) ? LeanType{TID_U32, 0} : LeanType{TID_I32, 0};
     }
 
-    __device__ __forceinline__ int32_t find_local_nh(uint64_t nh) const {
+    GPUCC_INLINE int32_t find_local_nh(uint64_t nh) const {
         int32_t idx = (int32_t)wb->local_hash[nh & 63u];
         while (idx >= 0) {
             if (wb->locs[idx].nh == nh) return idx;
@@ -217,7 +217,7 @@ struct LeanCompiler {
         return -1;
     }
 
-    __device__ __forceinline__ void add_local_lean(uint64_t nh, LeanType ty, int32_t slot, uint32_t alloc_sz, uint8_t is_arr) {
+    GPUCC_INLINE void add_local_lean(uint64_t nh, LeanType ty, int32_t slot, uint32_t alloc_sz, uint8_t is_arr) {
         uint32_t idx = nloc++;
         wb->locs[idx] = {nh, ty, slot, alloc_sz, is_arr};
         uint32_t b = (uint32_t)(nh & 63u);
@@ -225,14 +225,14 @@ struct LeanCompiler {
         wb->local_hash[b] = (int8_t)idx;
     }
 
-    __device__ __forceinline__ void pop_locals_lean(uint32_t target_nloc) {
+    GPUCC_INLINE void pop_locals_lean(uint32_t target_nloc) {
         for (int32_t i = (int32_t)nloc - 1; i >= (int32_t)target_nloc; i--) {
             wb->local_hash[wb->locs[i].nh & 63u] = wb->loc_next[i];
         }
         nloc = target_nloc;
     }
 
-    __device__ __forceinline__ int32_t find_sym_cached(uint64_t nh, const char* nm, uint32_t nl) const {
+    GPUCC_INLINE int32_t find_sym_cached(uint64_t nh, const char* nm, uint32_t nl) const {
         uint32_t ep = wb->cache_epoch;
         LeanSymCache& sc = wb->sym_cache[nh & 31u];
         if (sc.epoch == ep && sc.nh == nh) return sc.sid;
@@ -241,7 +241,7 @@ struct LeanCompiler {
         return sid;
     }
 
-    __device__ __forceinline__ bool find_field_cached(
+    GPUCC_INLINE bool find_field_cached(
         uint32_t stid, uint64_t nh, const char* nm, uint32_t nl, uint32_t& out_tid, uint32_t& out_off) const
     {
         uint32_t ep = wb->cache_epoch;
@@ -261,7 +261,7 @@ struct LeanCompiler {
         return true;
     }
 
-    __device__ __forceinline__ void skip_attrs() {
+    GPUCC_INLINE void skip_attrs() {
         while (kind() == TK_ATTRIBUTE) {
             pos++;
             if (kind() == TK_LPAREN) {
@@ -276,7 +276,7 @@ struct LeanCompiler {
         }
     }
 
-    __device__ __forceinline__ void emit_sym_addr(uint8_t reg, uint32_t sid) {
+    GPUCC_INLINE void emit_sym_addr(uint8_t reg, uint32_t sid) {
         const SymRec& s = env->syms[sid];
         if (is_kern) {
             a.mov_sym_32s(reg, sid);
@@ -287,7 +287,7 @@ struct LeanCompiler {
         }
     }
 
-    __device__ __forceinline__ void emit_load(LeanType t, uint8_t base, int32_t disp) {
+    GPUCC_INLINE void emit_load(LeanType t, uint8_t base, int32_t disp) {
         if (t.ptr > 0u) { a.mov_rm64(RAX, base, disp); return; }
         const TypeRec& tr = env->types[t.tid];
         if (tr.size == 8u) a.mov_rm64(RAX, base, disp);
@@ -297,7 +297,7 @@ struct LeanCompiler {
         else fail(5u);
     }
 
-    __device__ __forceinline__ void emit_store(LeanType t, uint8_t base, int32_t disp) {
+    GPUCC_INLINE void emit_store(LeanType t, uint8_t base, int32_t disp) {
         if (t.ptr > 0u) { a.mov_mr64(base, disp, RAX); return; }
         const TypeRec& tr = env->types[t.tid];
         if (tr.size == 8u) a.mov_mr64(base, disp, RAX);
@@ -307,7 +307,7 @@ struct LeanCompiler {
         else fail(5u);
     }
 
-    __device__ __forceinline__ void emit_cast(LeanType from, LeanType to) {
+    GPUCC_INLINE void emit_cast(LeanType from, LeanType to) {
         if (from.ptr == to.ptr && from.tid == to.tid) return;
         if (to.ptr > 0u) {
             if (from.ptr == 0u && !env->types[from.tid].is_unsigned && env->types[from.tid].size == 4u) a.movsxd_rr(RAX, RAX);
@@ -322,29 +322,29 @@ struct LeanCompiler {
         else if (dt.size == 8u && from.ptr == 0u && !env->types[from.tid].is_unsigned && env->types[from.tid].size == 4u) a.movsxd_rr(RAX, RAX);
     }
 
-    __device__ __forceinline__ uint32_t emit_branch_cond(LeanType t, bool jump_if_zero) {
+    GPUCC_INLINE uint32_t emit_branch_cond(LeanType t, bool jump_if_zero) {
         if (t.ptr == 0u && env->types[t.tid].size <= 4u) a.test_rr32(RAX, RAX);
         else a.test_rr64(RAX, RAX);
         return a.jcc_rel32(jump_if_zero ? CC_E : CC_NE);
     }
 
-    __device__ __forceinline__ bool is_type_start() const {
+    GPUCC_INLINE bool is_type_start() const {
         uint8_t k = kind();
         if (k == TK_CONST || k == TK_VOLATILE || k == TK_RESTRICT || k == TK_REGISTER ||
             k == TK_VOID || k == TK_BOOL || k == TK_CHAR_KW || k == TK_SHORT ||
             k == TK_INT_KW || k == TK_LONG || k == TK_SIGNED || k == TK_UNSIGNED ||
             k == TK_STRUCT || k == TK_UNION || k == TK_ENUM || k == TK_ATTRIBUTE) return true;
         if (k == TK_IDENT) {
-            uint64_t h = __ldg(vals + pos);
+            uint64_t h = gpu::load(vals + pos);
             if (find_local_nh(h) >= 0) return false;
-            int32_t sid = find_sym_cached(h, src + __ldg(offs + pos), __ldg(lens + pos));
+            int32_t sid = find_sym_cached(h, src + gpu::load(offs + pos), gpu::load(lens + pos));
             return (sid >= 0 && env->syms[sid].kind == SYM_TYPEDEF);
         }
         return false;
     }
 
     // Parse base type specifiers (WITHOUT consuming trailing `*` when consume_stars == false!)
-    __device__ __noinline__ LeanType parse_base_type(bool consume_stars) {
+    GPUCC_NOINLINE LeanType parse_base_type(bool consume_stars) {
         bool has_s = false, has_u = false, has_c = false, has_sh = false, has_i = false, has_v = false, has_b = false;
         int nlong = 0;
         LeanType ty{TID_I32, 0};
@@ -356,8 +356,8 @@ struct LeanCompiler {
             if (k == TK_ENUM && !got_explicit) {
                 pos++;
                 if (kind() != TK_IDENT) { fail(6u); return ty; }
-                uint64_t th = __ldg(vals + pos);
-                int32_t tsid = tu_find_sym_ro(*env, wave_src, env->tag_hash, th, src + __ldg(offs + pos), __ldg(lens + pos));
+                uint64_t th = gpu::load(vals + pos);
+                int32_t tsid = tu_find_sym_ro(*env, wave_src, env->tag_hash, th, src + gpu::load(offs + pos), gpu::load(lens + pos));
                 pos++;
                 if (kind() == TK_LBRACE) { fail(6u); return ty; }
                 ty = (tsid >= 0 && env->syms[tsid].type_id < env->max_types) ? norm_tid(env->syms[tsid].type_id) : LeanType{TID_I32, 0};
@@ -375,8 +375,8 @@ struct LeanCompiler {
             if ((k == TK_STRUCT || k == TK_UNION) && !got_explicit) {
                 pos++;
                 if (kind() != TK_IDENT) { fail(6u); return ty; }
-                uint64_t th = __ldg(vals + pos);
-                int32_t tsid = tu_find_sym_ro(*env, wave_src, env->tag_hash, th, src + __ldg(offs + pos), __ldg(lens + pos));
+                uint64_t th = gpu::load(vals + pos);
+                int32_t tsid = tu_find_sym_ro(*env, wave_src, env->tag_hash, th, src + gpu::load(offs + pos), gpu::load(lens + pos));
                 if (tsid < 0 || env->syms[tsid].type_id >= env->max_types) { fail(6u); return ty; }
                 uint32_t tid = env->syms[tsid].type_id;
                 pos++;
@@ -386,9 +386,9 @@ struct LeanCompiler {
                 continue;
             }
             if (k == TK_IDENT && !got_explicit && !has_s && !has_u && !has_c && !has_sh && !has_i && !has_v && !has_b && nlong == 0) {
-                uint64_t h = __ldg(vals + pos);
+                uint64_t h = gpu::load(vals + pos);
                 if (find_local_nh(h) >= 0) break;
-                int32_t sid = find_sym_cached(h, src + __ldg(offs + pos), __ldg(lens + pos));
+                int32_t sid = find_sym_cached(h, src + gpu::load(offs + pos), gpu::load(lens + pos));
                 if (sid >= 0 && env->syms[sid].kind == SYM_TYPEDEF) {
                     ty = norm_tid(env->syms[sid].type_id);
                     got_explicit = true;
@@ -420,7 +420,7 @@ struct LeanCompiler {
         return ty;
     }
 
-    __device__ __forceinline__ int binop_prec(uint8_t op) const {
+    GPUCC_INLINE int binop_prec(uint8_t op) const {
         switch (op) {
             case TK_LOR:  return 1;
             case TK_LAND: return 2;
@@ -436,7 +436,7 @@ struct LeanCompiler {
         }
     }
 
-    __device__ __forceinline__ uint32_t lit_tid(uint64_t val, uint16_t fl) const {
+    GPUCC_INLINE uint32_t lit_tid(uint64_t val, uint16_t fl) const {
         bool is_u = (fl & 1u) != 0;
         bool is_l = (fl & 6u) != 0;
         if (is_l) return is_u ? TID_U64 : TID_I64;
@@ -446,7 +446,7 @@ struct LeanCompiler {
         return (val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64;
     }
 
-    __device__ __forceinline__ void lval_to_addr(const LeanVal& v, uint32_t ir_before) {
+    GPUCC_INLINE void lval_to_addr(const LeanVal& v, uint32_t ir_before) {
         if (!is_scalar(v.ty)) return;
         if (v.local_slot != 0) {
             a.pos = ir_before;
@@ -456,7 +456,7 @@ struct LeanCompiler {
         }
     }
 
-    __device__ LeanVal gen_addr(int depth) {
+    GPUCC_INLINE LeanVal gen_addr(int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return {{TID_I32, 0}, false, 0}; }
         uint32_t ir0 = a.pos;
         LeanVal v = gen_unary(depth + 1);
@@ -465,7 +465,7 @@ struct LeanCompiler {
         return v;
     }
 
-    __device__ __noinline__ LeanVal gen_call_common(uint32_t fn_tid, uint32_t direct_sid, int depth) {
+    GPUCC_NOINLINE LeanVal gen_call_common(uint32_t fn_tid, uint32_t direct_sid, int depth) {
         if (fn_tid >= env->max_types) { fail(11u); return {{TID_I32, 0}, false, 0}; }
         const TypeRec& ft = env->types[fn_tid];
         if (ft.kind != TY_FUNC || ft.members_count > LEAN_MAX_ARGS) { fail(11u); return {{TID_I32, 0}, false, 0}; }
@@ -538,13 +538,13 @@ struct LeanCompiler {
         return {rty, false, 0};
     }
 
-    __device__ __noinline__ uint32_t emit_str_rodata() {
+    GPUCC_NOINLINE uint32_t emit_str_rodata() {
         uint32_t p0 = pos;
         uint32_t total = 0u;
         while (pos < end && kind() == TK_STR) {
-            if (__ldg(flags + pos) & TF_WIDE) { fail(9u); return 0u; }
-            const char* s = src + __ldg(offs + pos);
-            uint32_t l = __ldg(lens + pos);
+            if (gpu::load(flags + pos) & TF_WIDE) { fail(9u); return 0u; }
+            const char* s = src + gpu::load(offs + pos);
+            uint32_t l = gpu::load(lens + pos);
             uint32_t i = 1u, e = (l > 0u) ? (l - 1u) : 0u;
             while (i < e) {
                 if (s[i] == '\\') { i++; (void)decode_escape_char(s, i, e); }
@@ -558,8 +558,8 @@ struct LeanCompiler {
         uint32_t w = 0u;
         uint32_t p = p0;
         while (p < pos) {
-            const char* s = src + __ldg(offs + p);
-            uint32_t l = __ldg(lens + p);
+            const char* s = src + gpu::load(offs + p);
+            uint32_t l = gpu::load(lens + p);
             uint32_t i = 1u, e = (l > 0u) ? (l - 1u) : 0u;
             while (i < e) {
                 int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
@@ -571,35 +571,35 @@ struct LeanCompiler {
         return roff;
     }
 
-    __device__ __forceinline__ bool try_skip_pure_call_args() {
+    GPUCC_INLINE bool try_skip_pure_call_args() {
         if (kind() != TK_LPAREN) return false;
         uint32_t q = pos + 1u;
         int pd = 1;
         while (q < end && pd > 0) {
-            uint8_t tk = __ldg(kinds + q);
+            uint8_t tk = gpu::load(kinds + q);
             if (tk == TK_LPAREN) pd++;
             else if (tk == TK_RPAREN) { pd--; if (pd == 0) { pos = q + 1u; return true; } }
             else if (tk == TK_INC || tk == TK_DEC || tk == TK_LBRACE ||
                      (tk >= TK_ASSIGN && tk <= TK_OR_ASSIGN)) return false;
-            else if (tk == TK_IDENT && q + 1u < end && __ldg(kinds + q + 1u) == TK_LPAREN) return false;
+            else if (tk == TK_IDENT && q + 1u < end && gpu::load(kinds + q + 1u) == TK_LPAREN) return false;
             q++;
         }
         return false;
     }
 
-    __device__ LeanVal gen_primary(int depth) {
+    GPUCC_INLINE LeanVal gen_primary(int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return {{TID_I32, 0}, false, 0}; }
         while (kind() == TK_EXTENSION) pos++;
         uint8_t k = kind();
         if (k == TK_INT) {
-            uint64_t v = __ldg(vals + pos);
-            uint32_t tid = lit_tid(v, __ldg(flags + pos));
+            uint64_t v = gpu::load(vals + pos);
+            uint32_t tid = lit_tid(v, gpu::load(flags + pos));
             pos++;
             a.mov_ri64(RAX, v);
             return {{tid, 0}, false, 0};
         }
         if (k == TK_CHAR) {
-            uint64_t v = __ldg(vals + pos);
+            uint64_t v = gpu::load(vals + pos);
             pos++;
             a.mov_ri64(RAX, v);
             return {{TID_I32, 0}, false, 0};
@@ -630,7 +630,7 @@ struct LeanCompiler {
                 pos = sp + 1u;
                 bool is_deref = match_tk(TK_STAR);
                 if (kind() == TK_IDENT && kind(1) == TK_RPAREN) {
-                    uint64_t nh = __ldg(vals + pos);
+                    uint64_t nh = gpu::load(vals + pos);
                     uint32_t sz = 0u;
                     int32_t li = find_local_nh(nh);
                     if (li >= 0) {
@@ -641,7 +641,7 @@ struct LeanCompiler {
                             sz = wb->locs[li].is_arr ? wb->locs[li].alloc_sz : type_size(wb->locs[li].ty);
                         }
                     } else {
-                        int32_t sid = tu_find_sym_ro(*env, wave_src, env->sym_hash, nh, src + __ldg(offs + pos), __ldg(lens + pos));
+                        int32_t sid = tu_find_sym_ro(*env, wave_src, env->sym_hash, nh, src + gpu::load(offs + pos), gpu::load(lens + pos));
                         if (sid >= 0 && env->syms[sid].kind == SYM_VAR && env->syms[sid].type_id < env->max_types) {
                             const TypeRec& vt = env->types[env->syms[sid].type_id];
                             if (!is_deref) sz = vt.size;
@@ -692,9 +692,9 @@ struct LeanCompiler {
             return v;
         }
         if (k == TK_IDENT) {
-            uint64_t nh = __ldg(vals + pos);
-            uint32_t no = __ldg(offs + pos);
-            uint32_t nl = __ldg(lens + pos);
+            uint64_t nh = gpu::load(vals + pos);
+            uint32_t no = gpu::load(offs + pos);
+            uint32_t nl = gpu::load(lens + pos);
             pos++;
             constexpr uint64_t H_FUNC = decl_fnv1a_cstr("__func__");
             constexpr uint64_t H_FN   = decl_fnv1a_cstr("__FUNCTION__");
@@ -780,7 +780,7 @@ struct LeanCompiler {
         return {{TID_I32, 0}, false, 0};
     }
 
-    __device__ LeanVal gen_postfix(int depth) {
+    GPUCC_INLINE LeanVal gen_postfix(int depth) {
         uint32_t ir0 = a.pos;
         LeanVal v = gen_primary(depth);
         while (!bail && pos < end) {
@@ -829,7 +829,7 @@ struct LeanCompiler {
                 }
                 if (stid >= env->max_types || !ty_is_agg(env->types[stid])) { fail(12u); return v; }
                 uint32_t ftid = 0u, off = 0u;
-                if (!find_field_cached(stid, __ldg(vals + pos), src + __ldg(offs + pos), __ldg(lens + pos), ftid, off)) {
+                if (!find_field_cached(stid, gpu::load(vals + pos), src + gpu::load(offs + pos), gpu::load(lens + pos), ftid, off)) {
                     fail(12u); return v;
                 }
                 pos++;
@@ -889,7 +889,7 @@ struct LeanCompiler {
         return v;
     }
 
-    __device__ LeanVal gen_unary(int depth) {
+    GPUCC_INLINE LeanVal gen_unary(int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return {{TID_I32, 0}, false, 0}; }
         while (kind() == TK_EXTENSION) pos++;
         uint8_t k = kind();
@@ -971,7 +971,7 @@ struct LeanCompiler {
         return gen_postfix(depth);
     }
 
-    __device__ __noinline__ LeanType emit_binop(uint8_t op, LeanType lt, LeanType rt) {
+    GPUCC_NOINLINE LeanType emit_binop(uint8_t op, LeanType lt, LeanType rt) {
         if (lt.ptr > 0u || rt.ptr > 0u) {
             if (op >= TK_LT && op <= TK_NE) {
                 a.cmp_rr64(RCX, RAX);
@@ -1084,7 +1084,7 @@ struct LeanCompiler {
         return {TID_I32, 0};
     }
 
-    __device__ LeanVal gen_binop(int min_prec, int depth) {
+    GPUCC_INLINE LeanVal gen_binop(int min_prec, int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return {{TID_I32, 0}, false, 0}; }
         uint32_t rt0 = rt_ops;
         LeanVal lhs = gen_unary(depth);
@@ -1120,7 +1120,7 @@ struct LeanCompiler {
         return lhs;
     }
 
-    __device__ LeanVal gen_cond(int depth) {
+    GPUCC_INLINE LeanVal gen_cond(int depth) {
         uint32_t rt0 = rt_ops;
         LeanVal c = gen_binop(1, depth);
         if (bail || kind() != TK_QUEST) return c;
@@ -1149,7 +1149,7 @@ struct LeanCompiler {
         return {rty, false, 0};
     }
 
-    __device__ LeanVal gen_assign(int depth) {
+    GPUCC_INLINE LeanVal gen_assign(int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return {{TID_I32, 0}, false, 0}; }
         uint32_t ir0 = a.pos;
         LeanVal lhs = gen_cond(depth);
@@ -1194,13 +1194,13 @@ struct LeanCompiler {
         return {lhs.ty, false, 0};
     }
 
-    __device__ __forceinline__ LeanVal gen_expr(int depth) {
+    GPUCC_INLINE LeanVal gen_expr(int depth) {
         LeanVal v = gen_assign(depth);
         while (!bail && match_tk(TK_COMMA)) v = gen_assign(depth);
         return v;
     }
 
-    __device__ __noinline__ void gen_local_decl(int depth) {
+    GPUCC_NOINLINE void gen_local_decl(int depth) {
         if (bail || depth > 24) { fail(8u); return; }
         LeanType base_ty = parse_base_type(false);
         if (bail) return;
@@ -1211,7 +1211,7 @@ struct LeanCompiler {
                 while (kind() == TK_CONST || kind() == TK_VOLATILE || kind() == TK_RESTRICT) pos++;
             }
             if (dty.ptr > 4u || kind() != TK_IDENT) { fail(6u); return; }
-            uint64_t nh = __ldg(vals + pos);
+            uint64_t nh = gpu::load(vals + pos);
             pos++;
             skip_attrs();
             uint8_t is_arr = 0u;
@@ -1219,7 +1219,7 @@ struct LeanCompiler {
             if (kind() == TK_LBRACK) {
                 pos++;
                 if (kind() != TK_INT || kind(1) != TK_RBRACK) { fail(6u); return; }
-                uint64_t arr_n = __ldg(vals + pos);
+                uint64_t arr_n = gpu::load(vals + pos);
                 pos += 2u;
                 if (arr_n == 0ULL || arr_n > 256ULL || kind() == TK_LBRACK) { fail(6u); return; }
                 uint32_t esz = type_size(dty);
@@ -1244,7 +1244,7 @@ struct LeanCompiler {
                     // Support `{ 0 }` or `{}` zero-initialization up to 256 bytes!
                     if (alloc_sz <= 256u &&
                         ((kind(1) == TK_RBRACE) ||
-                         (kind(1) == TK_INT && __ldg(vals + pos + 1u) == 0ULL &&
+                         (kind(1) == TK_INT && gpu::load(vals + pos + 1u) == 0ULL &&
                           (kind(2) == TK_RBRACE || (kind(2) == TK_COMMA && kind(3) == TK_RBRACE))))) {
                         pos++;
                         if (kind() == TK_INT) pos++;
@@ -1269,7 +1269,7 @@ struct LeanCompiler {
         expect(TK_SEMI);
     }
 
-    __device__ void gen_stmt(int depth) {
+    GPUCC_INLINE void gen_stmt(int depth) {
         if (bail || depth > 24 || a.pos + 64u >= a.cap) { fail(8u); return; }
         while (kind() == TK_EXTENSION) pos++;
         uint8_t k = kind();
@@ -1290,7 +1290,7 @@ struct LeanCompiler {
         }
         if (k == TK_IDENT && kind(1) == TK_COLON) {
             if (nlbl >= LEAN_MAX_LABELS) { fail(8u); return; }
-            wb->lbl_nh[nlbl]  = __ldg(vals + pos);
+            wb->lbl_nh[nlbl]  = gpu::load(vals + pos);
             wb->lbl_pos[nlbl] = a.pos;
             nlbl++;
             pos += 2u;
@@ -1301,7 +1301,7 @@ struct LeanCompiler {
             pos++;
             if (kind() != TK_IDENT) { fail(9u); return; }
             if (ngoto >= LEAN_MAX_GOTOS) { fail(8u); return; }
-            wb->goto_nh[ngoto] = __ldg(vals + pos);
+            wb->goto_nh[ngoto] = gpu::load(vals + pos);
             pos++;
             expect(TK_SEMI);
             wb->goto_ir[ngoto++] = a.jmp_rel32();
@@ -1496,10 +1496,10 @@ struct LeanCompiler {
             int64_t cv = 0;
             bool neg = match_tk(TK_MINUS);
             if (kind() == TK_INT || kind() == TK_CHAR) {
-                cv = (int64_t)__ldg(vals + pos);
+                cv = (int64_t)gpu::load(vals + pos);
                 pos++;
             } else if (kind() == TK_IDENT) {
-                int32_t sid = tu_find_sym_ro(*env, wave_src, env->sym_hash, __ldg(vals + pos), src + __ldg(offs + pos), __ldg(lens + pos));
+                int32_t sid = tu_find_sym_ro(*env, wave_src, env->sym_hash, gpu::load(vals + pos), src + gpu::load(offs + pos), gpu::load(lens + pos));
                 if (sid < 0 || env->syms[sid].kind != SYM_ENUMVAL) { fail(9u); return; }
                 cv = env->syms[sid].val;
                 pos++;
@@ -1544,7 +1544,7 @@ struct LeanCompiler {
         expect(TK_SEMI);
     }
 
-    __device__ bool compile(const FuncJob& fj) {
+    GPUCC_INLINE bool compile(const FuncJob& fj) {
         const TypeRec& ft = env->types[fj.type_id];
         if (ft.kind != TY_FUNC || ft.is_variadic || ft.members_count > LEAN_MAX_ARGS) { fail(1u); return false; }
         if (ft.members_start + ft.members_count > env->max_params) { fail(1u); return false; }
@@ -1617,7 +1617,7 @@ struct LeanCompiler {
     }
 };
 
-__device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
+GPUCC_INLINE bool lean_tok_unsupported(uint8_t k) {
     return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
             k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
             k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 ||
@@ -1630,6 +1630,7 @@ __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
 // 32+ warps/SM Zero-Stack Ultra-Lean L1I-Resident Bulk ParseIR Kernel!
 // Supports BOTH serial pre-pass (`dual_mode == 0`) AND concurrent dual-stream bottom-up work-stealing
 // (`dual_mode == 1`, lock-free atomicCAS on `d_job_par_id` + bail queue `d_lean_bail`)!
+#ifndef GPUCC_SYCL
 __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
     TokenStreamSoA ts,
     TokenStreamSoA pch_ts,
@@ -1860,3 +1861,5 @@ __global__ __launch_bounds__(64, 16) void k_arch_d_parse_lean(
         }
     }
 }
+
+#endif // GPUCC_SYCL

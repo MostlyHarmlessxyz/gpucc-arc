@@ -3,18 +3,13 @@
 
 Run with uv run --no-project python -B scripts/lower_device_recursion.py --out DIR
 using Clang 23 or compatible JSON AST output. DIR must be a separate build
-directory. The four generated headers are a SYCL source overlay. Stage them
-beside the other headers in a build tree, including gpu_parser_stack.hpp.
-Quoted includes in gpu_types.cuh must resolve to the generated common.cuh.
-The original CUDA inputs stay intact. Intrinsics, type traversal, floating
-point and kernel launches are separate ports. No CUDA install or compiled
-host parser is required.
+directory. Include the generated headers ahead of src on the SYCL include
+path. No CUDA install or compiled host parser is required.
 
 For each SYCL worker, set parser_stack on its TokenStreamSoA copies (including
 the PCH view) and LeanCompiler to the same private gpu::ParserStack. Give each
 worker a disjoint, aligned USM arena. Reject the job on any stack error before
-publishing IR or declarations. The generated common.cuh must be used throughout
-the build so all users agree on the stream layout.
+publishing IR or declarations.
 
 The input subset is intentionally narrow. The analysis uses GPUCC_ARCH_D_ONLY
 and instantiates FuncCompilerT<X64IrRec,true,true>. Each recursive group
@@ -74,6 +69,8 @@ GROUPS = {
 # Declarations for Clang's syntax-only analysis of the original CUDA inputs.
 # No implementation or replacement for any intrinsic reaches the output.
 CUDA_DECLARATIONS = """
+#define GPUCC_LOWERED_PARSER
+#include "gpu_parser_stack.hpp"
 #include <cstddef>
 #include <cstdint>
 #define __device__
@@ -214,6 +211,8 @@ def parse(module, clang, work):
     # Keep SDK headers out of the JSON. Each input has its own byte offsets
     # and is parsed in a fresh namespace using the real prerequisite types.
     includes = '#include "gpu_x86_enc.cuh"\n#include "gpu_types.cuh"\n#include "gpu_ir.cuh"\n'
+    includes += '#include "gpu_softfloat.hpp"\n'
+    includes += '#include "gpu_typed_const.hpp"\n'
     if module != DECL:
         includes += '#include "gpu_decl_pass.cuh"\n'
     unit = includes + f'namespace ParserInput {{\n#include "{module}"\n'
@@ -401,9 +400,13 @@ static void push_{self.name}(gpu::ParserStack& rs{args}) {{
                         edits.replace(node, self.names[target["id"]])
             if self.member and node["kind"] in ("CallExpr", "CXXMemberCallExpr"):
                 if callee(node) in ("ce_int_lit_ct", "ce_enum_ct", "ce_apply_unary",
-                                    "ce_apply_binary", "skip_ternary_tokens"):
+                                    "ce_apply_binary", "skip_ternary_tokens", "truth_value",
+                                    "integer_value", "result_is_float"):
                     fn = node["inner"][0]
-                    edits.replace(fn, "resume_frame.self->" + edits.original(fn))
+                    # An explicit receiver (for example a local ConstEval)
+                    # already names its object. Only qualify implicit this.
+                    if edits.original(fn) == callee(node):
+                        edits.replace(fn, "resume_frame.self->" + edits.original(fn))
 
     def initializer(self, var):
         if "init" not in var or var["id"] not in self.names:
@@ -625,10 +628,6 @@ def generate(src, work, compiler):
         source = (work / module).read_bytes().decode("latin1")
         generated[module] = lower(module, source, parse(module, clang, work))
 
-    common = (work / "common.cuh").read_bytes().decode("latin1")
-    end = common.index("\n};", common.index("struct TokenStreamSoA {"))
-    generated["common.cuh"] = ('#include "gpu_parser_stack.hpp"\n' + common[:end] +
-                               "\n    gpu::ParserStack* parser_stack = nullptr;" + common[end:])
     for name, text in generated.items():
         (work / name).write_bytes((BANNER + text).encode("latin1"))
 
@@ -651,7 +650,7 @@ def main():
     src, out = args.src.resolve(), args.out.resolve()
     try:
         require(out != src and out != ROOT / "src", "refusing to overwrite parser sources")
-        for name in ["common.cuh", *GROUPS]:
+        for name in GROUPS:
             path = out / name
             require(not path.is_symlink() and (not path.exists() or path.read_bytes().startswith(BANNER.encode())),
                     f"{path}: refusing to replace an existing source file")

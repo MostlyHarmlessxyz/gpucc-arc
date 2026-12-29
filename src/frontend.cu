@@ -111,6 +111,14 @@ void gpu_frontend_invalidate_pp_cache() {
     pp_invalidate_cache();
 }
 
+#ifdef GPUCC_SYCL
+void gpu_release_stream(TokenStreamSoA& ts) {
+    gpu::lexer::release_tokens(ts);
+    gpu::free(std::exchange(ts.d_src, nullptr));
+    ts = {};
+}
+#endif
+
 void gpu_frontend_release_cache() {
     pp_release_cache();
     lex_release_cache();

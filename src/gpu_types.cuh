@@ -189,6 +189,8 @@ struct DeclHotCache {
     uint8_t  ce_vct[64];
 };
 
+struct RelocRec;
+
 struct TuEnv {
     TypeRec*      types;
     uint32_t      num_types;
@@ -260,7 +262,7 @@ struct TuEnv {
 // ============================================================
 // Type Pool & C99 Type Rule Helpers (__device__)
 // ============================================================
-__device__ inline void tu_init_builtin_types(TuEnv& env) {
+GPUCC_INLINE void tu_init_builtin_types(TuEnv& env) {
     auto set = [&](uint32_t id, uint8_t k, uint8_t u, uint32_t sz, uint16_t al, uint32_t base = 0) {
         TypeRec& t = env.types[id];
         t.kind = k; t.is_unsigned = u; t.is_variadic = 0; t.is_complete = (k != TY_VOID);
@@ -290,9 +292,9 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     env.num_types = TID_FIRST_CUSTOM;
 }
 
-__device__ __forceinline__ uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {
+GPUCC_INLINE uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {
     tr.ptr_tid = UINT32_MAX;
-    uint32_t id = env.single_threaded ? (env.num_types++) : atomicAdd(&env.num_types, 1u);
+    uint32_t id = env.single_threaded ? (env.num_types++) : gpu::atomic_add(&env.num_types, 1u);
     if (id < env.max_types) {
         env.types[id] = tr;
         return id;
@@ -300,7 +302,7 @@ __device__ __forceinline__ uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {
     return TID_I32;
 }
 
-__device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
+GPUCC_INLINE uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     if (base == TID_VOID) return TID_VOIDPTR;
     if (base == TID_I8)   return TID_CHARPTR;
     if (base < env.max_types) {
@@ -315,15 +317,19 @@ __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
         if (env.single_threaded) {
             env.types[base].ptr_tid = id;
         } else {
+#ifdef GPUCC_SYCL
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+#else
             __threadfence();
-            uint32_t prev = atomicCAS(&env.types[base].ptr_tid, UINT32_MAX, id);
+#endif
+            uint32_t prev = gpu::atomic_cas(&env.types[base].ptr_tid, UINT32_MAX, id);
             if (prev != UINT32_MAX && prev < env.max_types) return prev;
         }
     }
     return id;
 }
 
-__device__ __forceinline__ uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid, uint8_t as) {
+GPUCC_INLINE uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid, uint8_t as) {
     if (as == 0 || tid >= env.max_types) return tid;
     if (env.types[tid].addr_space == as) return tid;
     TypeRec tr = env.types[tid];
@@ -332,7 +338,7 @@ __device__ __forceinline__ uint32_t tu_make_addr_space(TuEnv& env, uint32_t tid,
     return tu_alloc_type(env, tr);
 }
 
-__device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uint32_t len, bool complete) {
+GPUCC_INLINE uint32_t tu_make_array(TuEnv& env, uint32_t elem, uint32_t len, bool complete) {
     const TypeRec& et = env.types[elem];
     TypeRec t{};
     t.kind = TY_ARRAY; t.is_complete = complete ? 1 : 0;
@@ -343,27 +349,27 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
     return tu_alloc_type(env, t);
 }
 
-__device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
+GPUCC_INLINE bool ty_is_int(const TypeRec& t) {
     return (t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM;
 }
-__device__ __forceinline__ bool ty_is_float(const TypeRec& t) {
+GPUCC_INLINE bool ty_is_float(const TypeRec& t) {
     return t.kind == TY_F32 || t.kind == TY_F64 || t.kind == TY_F80;
 }
-__device__ __forceinline__ bool ty_is_arith(const TypeRec& t) {
+GPUCC_INLINE bool ty_is_arith(const TypeRec& t) {
     return ty_is_int(t) || ty_is_float(t);
 }
-__device__ __forceinline__ bool ty_is_ptr(const TypeRec& t) {
+GPUCC_INLINE bool ty_is_ptr(const TypeRec& t) {
     return t.kind == TY_PTR;
 }
-__device__ __forceinline__ bool ty_is_scalar(const TypeRec& t) {
+GPUCC_INLINE bool ty_is_scalar(const TypeRec& t) {
     return ty_is_arith(t) || t.kind == TY_PTR;
 }
-__device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
+GPUCC_INLINE bool ty_is_agg(const TypeRec& t) {
     return t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_I128 || t.kind == TY_U128;
 }
 
 // C99 Integer Promotion
-__device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t tid) {
+GPUCC_INLINE uint32_t ty_int_promote(const TuEnv& env, uint32_t tid) {
     uint8_t k = env.types[tid].kind;
     if (k == TY_BOOL || k == TY_I8 || k == TY_U8 || k == TY_I16 || k == TY_U16) return TID_I32;
     if (k == TY_ENUM) return env.types[tid].is_unsigned ? TID_U32 : TID_I32;
@@ -371,7 +377,7 @@ __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t ti
 }
 
 // C99 Usual Arithmetic Conversions
-__device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
+GPUCC_INLINE uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
     uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
@@ -386,7 +392,7 @@ __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1
 }
 
 // Array/Function decay to pointer
-__device__ __forceinline__ uint32_t ty_decay(TuEnv& env, uint32_t tid) {
+GPUCC_INLINE uint32_t ty_decay(TuEnv& env, uint32_t tid) {
     uint8_t k = env.types[tid].kind;
     if (k == TY_ARRAY) return tu_make_ptr(env, env.types[tid].base);
     if (k == TY_FUNC)  return tu_make_ptr(env, tid);
@@ -410,42 +416,57 @@ struct SysvClass {
     uint8_t n_eightbytes; // 0 if MEM, 1 if <=8B, 2 if 9..16B
 };
 
-__device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t base_off, uint8_t cls[2], int depth = 0) {
-    if (depth > 8 || tid >= env.max_types) return;
-    const TypeRec& t = env.types[tid];
-    if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
-        for (uint32_t i = 0; i < t.members_count && t.members_start + i < env.max_fields; i++) {
-            const FieldRec& f = env.fields[t.members_start + i];
-            sysv_merge_field(env, f.type_id, base_off + f.offset, cls, depth + 1);
+static constexpr int TYPE_WALK_DEPTH = 8;
+
+struct TypeWalkFrame {
+    uint32_t tid, offset, next;
+};
+
+// Keep one cursor per enclosing aggregate, independent of its field count.
+// An incomplete walk cannot be used to infer register classes.
+GPUCC_INLINE bool sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t base_off,
+                                   uint8_t cls[2], int depth = 0) {
+    if (depth < 0 || depth > TYPE_WALK_DEPTH) return false;
+    TypeWalkFrame frames[TYPE_WALK_DEPTH + 1];
+    int top = depth;
+    frames[top] = {tid, base_off, 0};
+    while (top >= depth) {
+        TypeWalkFrame& frame = frames[top];
+        if (frame.tid >= env.max_types) return false;
+        const TypeRec& t = env.types[frame.tid];
+        if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
+            if (frame.next == t.members_count) { --top; continue; }
+            if (top == TYPE_WALK_DEPTH || t.members_start >= env.max_fields ||
+                frame.next >= env.max_fields - t.members_start) return false;
+            const FieldRec& f = env.fields[t.members_start + frame.next++];
+            frames[++top] = {f.type_id, frame.offset + f.offset, 0};
+        } else if (t.kind == TY_ARRAY) {
+            if (frame.next == t.array_len || frame.next == 16) { --top; continue; }
+            if (top == TYPE_WALK_DEPTH || t.base >= env.max_types) return false;
+            uint32_t offset = frame.offset + frame.next++ * env.types[t.base].size;
+            frames[++top] = {t.base, offset, 0};
+        } else {
+            uint32_t eb = frame.offset / 8;
+            if (eb < 2) {
+                uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;
+                if (t.kind == TY_F80 || cls[eb] == SYSV_MEM) cls[eb] = SYSV_MEM;
+                else if (cls[eb] == SYSV_NO_CLASS) cls[eb] = c;
+                else if (cls[eb] != c) cls[eb] = SYSV_INT;
+            }
+            --top;
         }
-        return;
     }
-    if (t.kind == TY_ARRAY) {
-        const TypeRec& et = env.types[t.base];
-        for (uint32_t i = 0; i < t.array_len && i < 16; i++) {
-            sysv_merge_field(env, t.base, base_off + i * et.size, cls, depth + 1);
-        }
-        return;
-    }
-    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;
-    if (t.kind == TY_F80) c = SYSV_MEM;
-    uint32_t eb = base_off / 8;
-    if (eb < 2) {
-        if (cls[eb] == SYSV_NO_CLASS) cls[eb] = c;
-        else if (cls[eb] != c) {
-            if (cls[eb] == SYSV_MEM || c == SYSV_MEM) cls[eb] = SYSV_MEM;
-            else cls[eb] = SYSV_INT;
-        }
-    }
+    return true;
 }
 
-__device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
+GPUCC_INLINE SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
+    if (tid >= env.max_types) return {SYSV_MEM, SYSV_MEM, 0};
     const TypeRec& t = env.types[tid];
     if (t.size == 0) return {SYSV_NO_CLASS, SYSV_NO_CLASS, 0};
     if (t.size > 16) return {SYSV_MEM, SYSV_MEM, 0};
     uint8_t cls[2] = {SYSV_NO_CLASS, SYSV_NO_CLASS};
-    sysv_merge_field(env, tid, 0, cls);
-    if (cls[0] == SYSV_MEM || cls[1] == SYSV_MEM) return {SYSV_MEM, SYSV_MEM, 0};
+    if (!sysv_merge_field(env, tid, 0, cls) || cls[0] == SYSV_MEM || cls[1] == SYSV_MEM)
+        return {SYSV_MEM, SYSV_MEM, 0};
     if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_INT;
     uint8_t n = (t.size > 8) ? 2 : 1;
     if (n == 2 && cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_INT;
@@ -455,36 +476,39 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
 // ============================================================
 // Struct / Union Field Lookup (including recursive anonymous structs/unions!)
 // ============================================================
-__device__ __forceinline__ const char* tu_str_ptr(const TuEnv& env, const char* d_src, uint32_t off) {
+GPUCC_INLINE const char* tu_str_ptr(const TuEnv& env, const char* d_src, uint32_t off) {
     if (off & 0x80000000u) return env.synth_names + (off & 0x3FFFFFFFu);
     if (off & 0x40000000u) return env.pch_src + (off & 0x3FFFFFFFu);
     return (env.wave_src ? env.wave_src : d_src) + off;
 }
 
-__device__ inline bool tu_find_field(
+GPUCC_INLINE bool tu_find_field(
     const TuEnv& env, const char* src, uint32_t agg_tid,
     uint64_t name_hash, const char* name, uint32_t name_len,
     FieldRec& out_field, uint32_t& out_extra_offset, int depth = 0)
 {
-    if (depth > 8 || agg_tid >= env.max_types) return false;
-    const TypeRec& t = env.types[agg_tid];
-    if (t.kind != TY_STRUCT && t.kind != TY_UNION) return false;
-    for (uint32_t i = 0; i < t.members_count && t.members_start + i < env.max_fields; i++) {
-        const FieldRec& f = env.fields[t.members_start + i];
-        if (!f.is_anon && f.name_hash == name_hash && f.name_len == name_len &&
-            dev_streq(tu_str_ptr(env, src, f.name_off), f.name_len, name, name_len)) {
-            out_field = f;
-            out_extra_offset = 0;
-            return true;
+    if (depth < 0 || depth > TYPE_WALK_DEPTH) return false;
+    TypeWalkFrame frames[TYPE_WALK_DEPTH + 1];
+    int top = depth;
+    frames[top] = {agg_tid, 0, 0};
+    while (top >= depth) {
+        TypeWalkFrame& frame = frames[top];
+        if (frame.tid >= env.max_types) { --top; continue; }
+        const TypeRec& t = env.types[frame.tid];
+        if ((t.kind != TY_STRUCT && t.kind != TY_UNION) || frame.next == t.members_count ||
+            t.members_start >= env.max_fields || frame.next >= env.max_fields - t.members_start) {
+            --top;
+            continue;
         }
+        const FieldRec& f = env.fields[t.members_start + frame.next++];
         if (f.is_anon) {
-            FieldRec sub{};
-            uint32_t sub_off = 0;
-            if (tu_find_field(env, src, f.type_id, name_hash, name, name_len, sub, sub_off, depth + 1)) {
-                out_field = sub;
-                out_extra_offset = f.offset + sub_off;
-                return true;
-            }
+            if (top < TYPE_WALK_DEPTH)
+                frames[++top] = {f.type_id, frame.offset + f.offset, 0};
+        } else if (f.name_hash == name_hash && f.name_len == name_len &&
+                   dev_streq(tu_str_ptr(env, src, f.name_off), f.name_len, name, name_len)) {
+            out_field = f;
+            out_extra_offset = frame.offset;
+            return true;
         }
     }
     return false;
@@ -494,7 +518,7 @@ __device__ inline bool tu_find_field(
 // Top-Level Symbol Table Lookup & Insert
 // ============================================================
 // Read-only / single-threaded fast lookup (full L1D caching, zero volatile!)
-__device__ __forceinline__ int32_t tu_find_sym_ro(
+GPUCC_INLINE int32_t tu_find_sym_ro(
     const TuEnv& env, const char* src, const int32_t* htab,
     uint64_t h, const char* name, uint32_t len)
 {
@@ -511,7 +535,7 @@ __device__ __forceinline__ int32_t tu_find_sym_ro(
     return -1;
 }
 
-__device__ __forceinline__ void tu_hot_update_sym(
+GPUCC_INLINE void tu_hot_update_sym(
     TuEnv& env, uint64_t h, uint32_t len, int32_t sid, uint8_t kind, uint32_t tid)
 {
     DeclHotCache* hc = env.hot_cache;
@@ -524,7 +548,7 @@ __device__ __forceinline__ void tu_hot_update_sym(
     }
 }
 
-__device__ inline int32_t tu_find_sym(
+GPUCC_INLINE int32_t tu_find_sym(
     const TuEnv& env, const char* src, const int32_t* htab,
     uint64_t h, const char* name, uint32_t len)
 {
@@ -575,7 +599,7 @@ __device__ inline int32_t tu_find_sym(
 }
 
 // Zero-GDDR6-load typedef lookup on SMEM hot-cache hit!
-__device__ __forceinline__ bool tu_lookup_typedef_tid(
+GPUCC_INLINE bool tu_lookup_typedef_tid(
     const TuEnv& env, const char* src, uint64_t h, const char* name, uint32_t len, uint32_t& out_tid)
 {
     if (env.single_threaded) {
@@ -610,7 +634,7 @@ __device__ __forceinline__ bool tu_lookup_typedef_tid(
 }
 
 // Zero-GDDR6-load struct/union/enum tag lookup on SMEM hot-cache hit!
-__device__ __forceinline__ bool tu_lookup_tag_tid(
+GPUCC_INLINE bool tu_lookup_tag_tid(
     const TuEnv& env, const char* src, uint64_t h, const char* name, uint32_t len, uint32_t& out_tid)
 {
     if (env.single_threaded) {
@@ -642,7 +666,7 @@ __device__ __forceinline__ bool tu_lookup_tag_tid(
     return false;
 }
 
-__device__ inline int32_t tu_add_sym(
+GPUCC_INLINE int32_t tu_add_sym(
     TuEnv& env, int32_t* htab, const SymRec& rec)
 {
     if (env.single_threaded) {
@@ -670,7 +694,7 @@ __device__ inline int32_t tu_add_sym(
         }
         return (int32_t)idx;
     }
-    uint32_t idx = atomicAdd(&env.num_syms, 1u);
+    uint32_t idx = gpu::atomic_add(&env.num_syms, 1u);
     if (idx >= env.max_syms) return -1;
     env.syms[idx] = rec;
     env.syms[idx].next_hash = -1;
@@ -679,8 +703,12 @@ __device__ inline int32_t tu_add_sym(
     int32_t old = *((volatile int32_t*)&htab[slot]);
     for (int tries = 0; tries < 64; tries++) {
         env.syms[idx].next_hash = old;
+#ifdef GPUCC_SYCL
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+#else
         __threadfence();
-        int32_t prev = atomicCAS(&htab[slot], old, (int32_t)idx);
+#endif
+        int32_t prev = gpu::atomic_cas(&htab[slot], old, (int32_t)idx);
         if (prev == old) break;
         old = prev;
     }
@@ -688,7 +716,7 @@ __device__ inline int32_t tu_add_sym(
 }
 
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
-__device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
+GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
     if (align == 0) align = 1u;
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
@@ -699,7 +727,7 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
         return off;
     }
     if (align <= 1u) {
-        uint32_t off = atomicAdd(size_ptr, padded);
+        uint32_t off = gpu::atomic_add(size_ptr, padded);
         return (off + padded <= cap) ? off : 0;
     }
     uint32_t old = *size_ptr;
@@ -707,42 +735,42 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
         uint32_t off = (old + align - 1u) & ~(align - 1u);
         uint32_t nxt = off + padded;
         if (nxt > cap) return 0;
-        uint32_t prev = atomicCAS(size_ptr, old, nxt);
+        uint32_t prev = gpu::atomic_cas(size_ptr, old, nxt);
         if (prev == old) return off;
         old = prev;
     }
 }
 
-__device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+GPUCC_INLINE uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
 }
 
-__device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+GPUCC_INLINE uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
 }
 
-__device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
+GPUCC_INLINE uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
 }
 
-__device__ inline uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {
+GPUCC_INLINE uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {
     if (!env.asm_text || bytes == 0) return UINT32_MAX;
     uint32_t off = env.single_threaded ? (env.asm_text_used += bytes, env.asm_text_used - bytes)
-                                       : atomicAdd(&env.asm_text_used, bytes);
+                                       : gpu::atomic_add(&env.asm_text_used, bytes);
     if (off + bytes > env.asm_text_cap) return UINT32_MAX;
     return off;
 }
 
-__device__ inline uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {
+GPUCC_INLINE uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {
     if (!env.synth_names || bytes == 0) return UINT32_MAX;
     uint32_t off = env.single_threaded ? (env.synth_used += bytes, env.synth_used - bytes)
-                                       : atomicAdd(&env.synth_used, bytes);
+                                       : gpu::atomic_add(&env.synth_used, bytes);
     if (off + bytes > env.synth_cap) return UINT32_MAX;
     return off;
 }
 
 // Register or find custom ELF section (__attribute__((section("...")))) -> returns SymSection (1..4 or >=5)
-__device__ inline uint8_t tu_get_or_add_custom_sec(
+GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
     TuEnv& env, const char* src, uint32_t name_off, uint32_t name_len,
     bool is_exec, bool is_const, bool is_nobits, uint32_t align)
 {
@@ -776,7 +804,7 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
             return (uint8_t)(SEC_FIRST_CUSTOM + i);
         }
     }
-    uint32_t idx = env.single_threaded ? (env.num_custom_secs++) : atomicAdd(&env.num_custom_secs, 1u);
+    uint32_t idx = env.single_threaded ? (env.num_custom_secs++) : gpu::atomic_add(&env.num_custom_secs, 1u);
     if (idx >= env.max_custom_secs) return is_exec ? SEC_TEXT : SEC_DATA;
     CustomSecRec& cs = env.custom_secs[idx];
     cs.name_hash = h;
@@ -793,20 +821,25 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
 }
 
 // Structural type compatibility check (for C11 _Generic and __builtin_types_compatible_p)
-__device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t t2, int depth = 0) {
-    if (t1 == t2) return true;
-    if (depth > 8 || t1 >= env.max_types || t2 >= env.max_types) return false;
-    const TypeRec& a = env.types[t1];
-    const TypeRec& b = env.types[t2];
-    if (a.kind == TY_ENUM && b.kind == (a.is_unsigned ? TY_U32 : TY_I32)) return true;
-    if (b.kind == TY_ENUM && a.kind == (b.is_unsigned ? TY_U32 : TY_I32)) return true;
-    if (a.kind != b.kind) return false;
-    if (a.kind == TY_PTR) return ty_are_compatible(env, a.base, b.base, depth + 1);
-    if (a.kind == TY_ARRAY) {
-        if (a.is_complete && b.is_complete && a.array_len != b.array_len) return false;
-        return ty_are_compatible(env, a.base, b.base, depth + 1);
+GPUCC_INLINE bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t t2, int depth = 0) {
+    while (t1 != t2) {
+        if (depth < 0 || depth > TYPE_WALK_DEPTH || t1 >= env.max_types || t2 >= env.max_types)
+            return false;
+        const TypeRec& a = env.types[t1];
+        const TypeRec& b = env.types[t2];
+        if (a.kind == TY_ENUM && b.kind == (a.is_unsigned ? TY_U32 : TY_I32)) return true;
+        if (b.kind == TY_ENUM && a.kind == (b.is_unsigned ? TY_U32 : TY_I32)) return true;
+        if (a.kind != b.kind || a.kind == TY_STRUCT || a.kind == TY_UNION) return false;
+        if (a.kind == TY_ARRAY) {
+            if (a.is_complete && b.is_complete && a.array_len != b.array_len) return false;
+        } else if (a.kind == TY_FUNC) {
+            if (a.members_count != b.members_count) return false;
+        } else if (a.kind != TY_PTR) {
+            return a.size == b.size && a.is_unsigned == b.is_unsigned;
+        }
+        t1 = a.base;
+        t2 = b.base;
+        ++depth;
     }
-    if (a.kind == TY_STRUCT || a.kind == TY_UNION) return t1 == t2;
-    if (a.kind == TY_FUNC) return ty_are_compatible(env, a.base, b.base, depth + 1) && a.members_count == b.members_count;
-    return a.size == b.size && a.is_unsigned == b.is_unsigned;
+    return true;
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "gpu_softfloat.hpp"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
@@ -60,6 +61,15 @@ struct GotoPatch {
     uint32_t jmp_disp_at;
     uint32_t inline_id;
 };
+
+GPUCC_INLINE uint64_t func_profile_ticks() {
+#ifdef GPUCC_SYCL
+    // Per-function CUDA counters are disabled on SYCL. Use kernel events.
+    return 0;
+#else
+    return clock64();
+#endif
+}
 
 struct FuncProf {
     uint64_t clk_const;
@@ -329,18 +339,18 @@ struct FuncCompilerT {
     bool                     par_ifchain_has_more;
 #endif
 
-    __device__ __forceinline__ bool is_kernel_model() const {
+    GPUCC_INLINE bool is_kernel_model() const {
         if constexpr (!KERNEL_MODEL) return false;
         return (env->compile_flags & CF_KERNEL_MODEL) != 0;
     }
 
-    __device__ __forceinline__ uint32_t memo_idx(uint32_t s, uint32_t e) const {
+    GPUCC_INLINE uint32_t memo_idx(uint32_t s, uint32_t e) const {
         return ((s * 2654435761u) ^ (e * 40503u)) & 255u;
     }
-    __device__ __forceinline__ void bump_const_memo() {
+    GPUCC_INLINE void bump_const_memo() {
         const_memo_epoch++;
     }
-    __device__ __forceinline__ void register_const_local(uint32_t idx) {
+    GPUCC_INLINE void register_const_local(uint32_t idx) {
         has_any_const_local = true;
         const_local_gen++;
         const_memo_epoch++;
@@ -349,9 +359,9 @@ struct FuncCompilerT {
         else num_const_locals = 65u; // overflow sentinel -> scan locals[]
     }
 
-    __device__ __noinline__ void invalidate_mutated_locals(uint32_t s, uint32_t e) {
+    GPUCC_NOINLINE void invalidate_mutated_locals(uint32_t s, uint32_t e) {
         if (!has_any_const_local || num_locals == 0 || s >= e) return;
-        uint64_t pt0 = prof ? clock64() : 0ULL;
+        uint64_t pt0 = prof ? func_profile_ticks() : 0ULL;
         // Fast O(k) invalidation in non-kernel C99 builds (C99 doesn't rely on cross-loop mutable local const folding!)
         if (!is_kernel_model()) {
             if (num_const_locals <= 64u) {
@@ -368,7 +378,7 @@ struct FuncCompilerT {
             has_any_const_local = false;
             const_local_bloom = 0ULL;
             const_memo_epoch++;
-            if (prof) { prof->clk_inval += (clock64() - pt0); prof->cnt_inval++; }
+            if (prof) { prof->clk_inval += (func_profile_ticks() - pt0); prof->cnt_inval++; }
             return;
         }
         if constexpr (KERNEL_MODEL) {
@@ -396,7 +406,7 @@ struct FuncCompilerT {
         }
         if (!any_k1) {
             has_any_const_local = false;
-            if (prof) { prof->clk_inval += (clock64() - pt0); prof->cnt_inval++; }
+            if (prof) { prof->clk_inval += (func_profile_ticks() - pt0); prof->cnt_inval++; }
             return;
         }
         // Amortized O(N) scan: skip tokens already scanned for this exact const_local_gen!
@@ -404,7 +414,7 @@ struct FuncCompilerT {
         uint32_t scan_s = s;
         if (last_inval_gen == const_local_gen && last_inval_end > s) {
             if (last_inval_end >= lim) {
-                if (prof) { prof->clk_inval += (clock64() - pt0); prof->cnt_inval++; }
+                if (prof) { prof->clk_inval += (func_profile_ticks() - pt0); prof->cnt_inval++; }
                 return;
             }
             scan_s = last_inval_end;
@@ -414,15 +424,15 @@ struct FuncCompilerT {
         if (prof) prof->toks_inval += (lim - scan_s);
         bool any_cleared = false;
         for (uint32_t p = scan_s; p < lim; p++) {
-            if (__ldg(cur.kinds + p) == TK_IDENT) {
-                uint8_t pk = (p > s) ? __ldg(cur.kinds + p - 1) : 0;
-                uint8_t nk = (p + 1 < lim) ? __ldg(cur.kinds + p + 1) : 0;
+            if (gpu::load(cur.kinds + p) == TK_IDENT) {
+                uint8_t pk = (p > s) ? gpu::load(cur.kinds + p - 1) : 0;
+                uint8_t nk = (p + 1 < lim) ? gpu::load(cur.kinds + p + 1) : 0;
                 bool mut = (pk == TK_AMP || pk == TK_INC || pk == TK_DEC) ||
                            (nk == TK_INC || nk == TK_DEC || (nk >= TK_ASSIGN && nk <= TK_OR_ASSIGN));
                 if (mut) {
-                    uint64_t vh = __ldg(cur.vals + p);
+                    uint64_t vh = gpu::load(cur.vals + p);
                     if (((cl_bloom >> (vh & 63u)) & 1ULL) == 0ULL) continue;
-                    int32_t li = find_local(vh, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
+                    int32_t li = find_local(vh, cur.src + gpu::load(cur.offs + p), gpu::load(cur.lens + p));
                     if (li >= 0 && sc->locals[li].known_kind == 1) {
                         sc->locals[li].known_kind = 0;
                         any_cleared = true;
@@ -431,11 +441,11 @@ struct FuncCompilerT {
             }
         }
         if (any_cleared) const_memo_epoch++;
-        if (prof) { prof->clk_inval += (clock64() - pt0); prof->cnt_inval++; }
+        if (prof) { prof->clk_inval += (func_profile_ticks() - pt0); prof->cnt_inval++; }
         }
     }
 
-    __device__ inline int32_t alloc_stack(uint32_t size, uint32_t align) {
+    GPUCC_INLINE int32_t alloc_stack(uint32_t size, uint32_t align) {
         if (align < 8) align = 8;
         if (size == 0) size = 8;
         frame_used = (int32_t)(((uint32_t)frame_used + size + align - 1u) & ~(align - 1u));
@@ -443,12 +453,12 @@ struct FuncCompilerT {
         return -frame_used;
     }
 
-    __device__ inline uint32_t tag_cur_off(uint32_t off) const {
+    GPUCC_INLINE uint32_t tag_cur_off(uint32_t off) const {
         if (pch_ts && cur.ts == pch_ts && !(off & 0xC0000000u)) return off | 0x40000000u;
         return off;
     }
 
-    __device__ inline void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1) {
+    GPUCC_INLINE void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1) {
         if (num_locals < FC_MAX_LOCALS) {
             uint32_t idx = num_locals++;
             uint32_t b = (uint32_t)(nh & 255u);
@@ -469,7 +479,7 @@ struct FuncCompilerT {
         }
     }
 
-    __device__ inline bool has_cleanup_in(uint32_t target) const {
+    GPUCC_INLINE bool has_cleanup_in(uint32_t target) const {
         if (!has_any_cleanup) return false;
         for (int32_t i = (int32_t)num_locals - 1; i >= (int32_t)target; i--) {
             if (sc->locals[i].kind == 0 && sc->locals[i].known_kind == 4 && sc->locals[i].known_sym_id >= 0) return true;
@@ -477,7 +487,7 @@ struct FuncCompilerT {
         return false;
     }
 
-    __device__ __noinline__ void emit_cleanups_down_to(uint32_t target) {
+    GPUCC_NOINLINE void emit_cleanups_down_to(uint32_t target) {
         for (int32_t i = (int32_t)num_locals - 1; i >= (int32_t)target; i--) {
             const LocalVar& lv = sc->locals[i];
             if (lv.kind == 0 && lv.known_kind == 4 && lv.known_sym_id >= 0) {
@@ -496,7 +506,7 @@ struct FuncCompilerT {
         }
     }
 
-    __device__ inline void push_scope() {
+    GPUCC_INLINE void push_scope() {
         if (scope_depth < FC_MAX_SCOPES) {
             sc->scope_base[scope_depth] = num_locals;
             sc->ltypedef_base[scope_depth] = num_ltypedefs;
@@ -505,7 +515,7 @@ struct FuncCompilerT {
             scope_depth++;
         }
     }
-    __device__ inline void pop_scope(bool run_cleanups = true, bool reclaim_frame = true) {
+    GPUCC_INLINE void pop_scope(bool run_cleanups = true, bool reclaim_frame = true) {
         if (scope_depth > 0) {
             scope_depth--;
             uint32_t target = sc->scope_base[scope_depth];
@@ -528,11 +538,11 @@ struct FuncCompilerT {
             }
         }
     }
-    __device__ inline LocalTypedefTable get_ltabs() const {
+    GPUCC_INLINE LocalTypedefTable get_ltabs() const {
         return {sc->ltypedefs, num_ltypedefs, sc->locals, local_hash_ptr, env};
     }
 
-    __device__ inline int32_t find_local(uint64_t h, const char* /*nm*/, uint32_t len) const {
+    GPUCC_INLINE int32_t find_local(uint64_t h, const char* /*nm*/, uint32_t len) const {
         int32_t i = (int32_t)local_hash_ptr[(uint32_t)(h & 255u)];
         while (i >= 0) {
             const LocalVar& lv = sc->locals[i];
@@ -544,7 +554,7 @@ struct FuncCompilerT {
         return -1;
     }
 
-    __device__ __forceinline__ int32_t find_global_sym_cached(uint64_t h, const char* nm, uint32_t nl) const {
+    GPUCC_INLINE int32_t find_global_sym_cached(uint64_t h, const char* nm, uint32_t nl) const {
         SymCacheEntry& ce = sym_cache_ptr[(uint32_t)h & sym_cache_mask];
         if (ce.epoch == cache_epoch && ce.sid >= 0 && ce.name_hash == h && ce.name_len == nl) return ce.sid;
         int32_t sid = tu_find_sym(*env, cur.ts->d_src, env->sym_hash, h, nm, nl);
@@ -552,7 +562,7 @@ struct FuncCompilerT {
         return sid;
     }
 
-    __device__ __forceinline__ bool find_field_cached(uint32_t agg_tid, uint64_t h, const char* nm, uint32_t nl,
+    GPUCC_INLINE bool find_field_cached(uint32_t agg_tid, uint64_t h, const char* nm, uint32_t nl,
                                                       FieldRec& out_f, uint32_t& out_ex) const {
         FieldCacheEntry& fe = field_cache_ptr[(((agg_tid * 2654435761u) ^ (uint32_t)h) & field_cache_mask)];
         if (fe.pad == cache_epoch && fe.agg_tid == agg_tid && fe.name_hash == h && fe.name_len == nl) {
@@ -565,7 +575,7 @@ struct FuncCompilerT {
         return false;
     }
 
-    __device__ inline bool is_local_or_global_type_start() const {
+    GPUCC_INLINE bool is_local_or_global_type_start() const {
         uint8_t k0 = cur.kind();
         // O(1) fast-reject for statements that can NEVER start a local declaration!
         if (k0 == TK_IF || k0 == TK_WHILE || k0 == TK_FOR || k0 == TK_DO || k0 == TK_SWITCH ||
@@ -582,7 +592,7 @@ struct FuncCompilerT {
                     !(k2 == TK_IDENT && cur.kind(3) == TK_RPAREN)) return false;
             }
         }
-        uint64_t pt0 = prof ? clock64() : 0ULL;
+        uint64_t pt0 = prof ? func_profile_ticks() : 0ULL;
         bool res;
         if (k0 == TK_AUTO_TYPE) res = true;
         else if (k0 == TK_IDENT) {
@@ -592,7 +602,7 @@ struct FuncCompilerT {
         } else {
             res = is_type_start(cur, *env);
         }
-        if (prof) { prof->clk_type_probe += (clock64() - pt0); prof->cnt_type_probe++; }
+        if (prof) { prof->clk_type_probe += (func_profile_ticks() - pt0); prof->cnt_type_probe++; }
         return res;
     }
 
@@ -600,19 +610,19 @@ struct FuncCompilerT {
     struct ConstProfGuard {
         FuncProf* p;
         uint64_t  t0;
-        __device__ __forceinline__ ConstProfGuard(FuncProf* pf)
+        GPUCC_INLINE ConstProfGuard(FuncProf* pf)
             : p((pf && pf->in_const_depth == 0) ? pf : nullptr), t0(0) {
-            if (p) { p->in_const_depth++; t0 = clock64(); }
+            if (p) { p->in_const_depth++; t0 = func_profile_ticks(); }
         }
-        __device__ __forceinline__ ~ConstProfGuard() {
-            if (p) { p->in_const_depth--; p->clk_const += (clock64() - t0); p->cnt_const++; }
+        GPUCC_INLINE ~ConstProfGuard() {
+            if (p) { p->in_const_depth--; p->clk_const += (func_profile_ticks() - t0); p->cnt_const++; }
         }
     };
-    __device__ __forceinline__ void peel_outer_parens(uint32_t& s, uint32_t& e) const {
+    GPUCC_INLINE void peel_outer_parens(uint32_t& s, uint32_t& e) const {
         const uint32_t* dm = cur.ts->d_match;
-        while (s + 1 < e && __ldg(cur.kinds + s) == TK_LPAREN && __ldg(cur.kinds + e - 1) == TK_RPAREN) {
+        while (s + 1 < e && gpu::load(cur.kinds + s) == TK_LPAREN && gpu::load(cur.kinds + e - 1) == TK_RPAREN) {
             if (dm) {
-                uint32_t m = __ldg(dm + s);
+                uint32_t m = gpu::load(dm + s);
                 if (m != UINT32_MAX) {
                     if (m == e - 1) { s++; e--; continue; }
                     break;
@@ -620,7 +630,7 @@ struct FuncCompilerT {
             }
             int d = 0; bool encloses = true;
             for (uint32_t p = s; p < e - 1; p++) {
-                uint8_t k = __ldg(cur.kinds + p);
+                uint8_t k = gpu::load(cur.kinds + p);
                 if (k == TK_LPAREN) d++;
                 else if (k == TK_RPAREN) { d--; if (d == 0) { encloses = false; break; } }
             }
@@ -630,7 +640,7 @@ struct FuncCompilerT {
 
     // Zero-ABI-call iterative Shunting-Yard integer constant evaluator for pure arithmetic ranges!
     // Returns: 1 = evaluated cleanly (out_val set), 0 = definitely impure (runtime var/call), -1 = needs ConstEval fallback.
-    __device__ __noinline__ int try_eval_fast_const(uint32_t s, uint32_t e, int64_t& out_val) const {
+    GPUCC_NOINLINE int try_eval_fast_const(uint32_t s, uint32_t e, int64_t& out_val) const {
         int64_t vst[24];
         uint8_t ust[24];
         uint8_t ost[24];
@@ -693,16 +703,16 @@ struct FuncCompilerT {
             return true;
         };
         for (uint32_t p = s; p < e; p++) {
-            uint8_t k = __ldg(cur.kinds + p);
+            uint8_t k = gpu::load(cur.kinds + p);
             if (expect_val) {
                 if (k == TK_INT) {
                     if (vsp >= 24) return -1;
-                    vst[vsp] = (int64_t)__ldg(cur.vals + p);
-                    ust[vsp] = (__ldg(cur.ts->d_flags + p) & TF_UNSIGNED) ? 1u : 0u;
+                    vst[vsp] = (int64_t)gpu::load(cur.vals + p);
+                    ust[vsp] = (gpu::load(cur.ts->d_flags + p) & TF_UNSIGNED) ? 1u : 0u;
                     vsp++; expect_val = false;
                 } else if (k == TK_CHAR) {
                     if (vsp >= 24) return -1;
-                    vst[vsp] = (int64_t)__ldg(cur.vals + p);
+                    vst[vsp] = (int64_t)gpu::load(cur.vals + p);
                     ust[vsp] = 0u;
                     vsp++; expect_val = false;
                 } else if (k == TK_LPAREN) {
@@ -712,9 +722,9 @@ struct FuncCompilerT {
                     if (osp >= 24) return -1;
                     ost[osp++] = (k == TK_PLUS) ? 200u : (k == TK_MINUS) ? 201u : (k == TK_TILDE) ? 202u : 203u;
                 } else if (k == TK_IDENT) {
-                    uint64_t h = __ldg(cur.vals + p);
-                    const char* nm = cur.src + __ldg(cur.offs + p);
-                    uint32_t nl = __ldg(cur.lens + p);
+                    uint64_t h = gpu::load(cur.vals + p);
+                    const char* nm = cur.src + gpu::load(cur.offs + p);
+                    uint32_t nl = gpu::load(cur.lens + p);
                     int32_t li = find_local(h, nm, nl);
                     if (li >= 0) {
                         const LocalVar& lv = sc->locals[li];
@@ -785,7 +795,7 @@ struct FuncCompilerT {
         return 1;
     }
 
-    __device__ __noinline__ bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0) {
+    GPUCC_NOINLINE bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0) {
         ConstProfGuard _pg(prof);
         if (pdep > 48 || s >= e || e - s > 16384) return false;
         uint32_t orig_s = s, orig_e = e;
@@ -798,16 +808,16 @@ struct FuncCompilerT {
         }
         // O(1) fast path for 1-token expressions
         if (e - s == 1) {
-            uint8_t k0 = __ldg(cur.kinds + s);
-            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)__ldg(cur.vals + s); return true; }
+            uint8_t k0 = gpu::load(cur.kinds + s);
+            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)gpu::load(cur.vals + s); return true; }
             if (k0 == TK_IDENT) {
-                int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t li = find_local(gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
-                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
                 return false;
             }
@@ -816,16 +826,16 @@ struct FuncCompilerT {
         // O(1) peel outer wrapping parentheses `(...)` using d_match!
         peel_outer_parens(s, e);
         if (e - s == 1) {
-            uint8_t k0 = __ldg(cur.kinds + s);
-            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)__ldg(cur.vals + s); return true; }
+            uint8_t k0 = gpu::load(cur.kinds + s);
+            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)gpu::load(cur.vals + s); return true; }
             if (k0 == TK_IDENT) {
-                int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t li = find_local(gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
-                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
                 return false;
             }
@@ -844,8 +854,8 @@ struct FuncCompilerT {
         };
         const uint32_t* dm = cur.ts->d_match;
         // O(1) Fast-path for `__builtin_constant_p(arg)` (avoids full ConstEval on Linux `static_cpu_has` / `cpu_feature_enabled`!)
-        if (dm && s + 3 < e && __ldg(cur.kinds + s) == TK_BUILTIN_CONSTANT_P &&
-            __ldg(cur.kinds + s + 1) == TK_LPAREN && __ldg(dm + s + 1) == e - 1) {
+        if (dm && s + 3 < e && gpu::load(cur.kinds + s) == TK_BUILTIN_CONSTANT_P &&
+            gpu::load(cur.kinds + s + 1) == TK_LPAREN && gpu::load(dm + s + 1) == e - 1) {
             int64_t dummy = 0;
             out_val = is_range_pure_const(s + 2, e - 1, dummy, pdep + 1) ? 1 : 0;
             return memo_store(true, out_val, 1);
@@ -853,23 +863,23 @@ struct FuncCompilerT {
         // O(1) Fast-path for Linux `BUILD_BUG_ON_ZERO(e)` = `(int)(sizeof(struct { int : (-!!(e)); }))` -> always 0!
         if (dm && e - s >= 9u) {
             uint32_t ps = s, pe = e;
-            if (__ldg(cur.kinds + ps) == TK_LPAREN && __ldg(cur.kinds + ps + 1) == TK_INT_KW &&
-                __ldg(cur.kinds + ps + 2) == TK_RPAREN) {
+            if (gpu::load(cur.kinds + ps) == TK_LPAREN && gpu::load(cur.kinds + ps + 1) == TK_INT_KW &&
+                gpu::load(cur.kinds + ps + 2) == TK_RPAREN) {
                 ps += 3;
                 peel_outer_parens(ps, pe);
             }
-            if (pe - ps >= 8u && __ldg(cur.kinds + ps) == TK_SIZEOF &&
-                __ldg(cur.kinds + ps + 1) == TK_LPAREN && __ldg(dm + ps + 1) == pe - 1 &&
-                __ldg(cur.kinds + ps + 2) == TK_STRUCT && __ldg(cur.kinds + ps + 3) == TK_LBRACE) {
-                uint32_t rb = __ldg(dm + ps + 3);
-                if (rb == pe - 2 && __ldg(cur.kinds + ps + 4) == TK_INT_KW &&
-                    __ldg(cur.kinds + ps + 5) == TK_COLON && __ldg(cur.kinds + rb - 1) == TK_SEMI) {
+            if (pe - ps >= 8u && gpu::load(cur.kinds + ps) == TK_SIZEOF &&
+                gpu::load(cur.kinds + ps + 1) == TK_LPAREN && gpu::load(dm + ps + 1) == pe - 1 &&
+                gpu::load(cur.kinds + ps + 2) == TK_STRUCT && gpu::load(cur.kinds + ps + 3) == TK_LBRACE) {
+                uint32_t rb = gpu::load(dm + ps + 3);
+                if (rb == pe - 2 && gpu::load(cur.kinds + ps + 4) == TK_INT_KW &&
+                    gpu::load(cur.kinds + ps + 5) == TK_COLON && gpu::load(cur.kinds + rb - 1) == TK_SEMI) {
                     // Verify single unnamed bitfield (no other ';' inside `{ ... }`)
                     bool single_bf = true;
                     for (uint32_t q = ps + 6; q + 1 < rb; q++) {
-                        uint8_t qk = __ldg(cur.kinds + q);
+                        uint8_t qk = gpu::load(cur.kinds + q);
                         if (qk == TK_LPAREN || qk == TK_LBRACE) {
-                            uint32_t m = __ldg(dm + q);
+                            uint32_t m = gpu::load(dm + q);
                             if (m != UINT32_MAX && m < rb) { q = m; continue; }
                         }
                         if (qk == TK_SEMI) { single_bf = false; break; }
@@ -884,10 +894,10 @@ struct FuncCompilerT {
         {
             int pd = 0, bd = 0, sd = 0, qd = 0;
             for (uint32_t p = s; p < e; p++) {
-                uint8_t k = __ldg(cur.kinds + p);
+                uint8_t k = gpu::load(cur.kinds + p);
                 if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
                     if (dm) {
-                        uint32_t m = __ldg(dm + p);
+                        uint32_t m = gpu::load(dm + p);
                         if (m != UINT32_MAX && m < e) { p = m; continue; }
                     }
                     if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
@@ -921,9 +931,9 @@ struct FuncCompilerT {
                 tq = UINT32_MAX; tc = UINT32_MAX;
                 int pd = 0, bd = 0, sd = 0, qd = 0;
                 for (uint32_t p = ts; p < te; p++) {
-                    uint8_t k = __ldg(cur.kinds + p);
+                    uint8_t k = gpu::load(cur.kinds + p);
                     if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                        if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < te) { p = m; continue; } }
+                        if (dm) { uint32_t m = gpu::load(dm + p); if (m != UINT32_MAX && m < te) { p = m; continue; } }
                         if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
                     } else if (k == TK_RPAREN) pd--;
                     else if (k == TK_RBRACE) bd--;
@@ -956,9 +966,9 @@ struct FuncCompilerT {
                 seg_s = p + 1;
                 p = seg_s;
                 while (p < e) {
-                    uint8_t k = __ldg(cur.kinds + p);
+                    uint8_t k = gpu::load(cur.kinds + p);
                     if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                        if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
+                        if (dm) { uint32_t m = gpu::load(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
                         if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
                     } else if (k == TK_RPAREN) pd--;
                     else if (k == TK_RBRACE) bd--;
@@ -981,9 +991,9 @@ struct FuncCompilerT {
                 seg_s = p + 1;
                 p = seg_s;
                 while (p < e) {
-                    uint8_t k = __ldg(cur.kinds + p);
+                    uint8_t k = gpu::load(cur.kinds + p);
                     if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                        if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
+                        if (dm) { uint32_t m = gpu::load(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
                         if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
                     } else if (k == TK_RPAREN) pd--;
                     else if (k == TK_RBRACE) bd--;
@@ -1001,7 +1011,7 @@ struct FuncCompilerT {
         }
         // Quick purity scan across [s, e) (fallback for sizeof / casts / __builtin_* / const-return helpers)
         for (uint32_t p = s; p < e; p++) {
-            uint8_t k = __ldg(cur.kinds + p);
+            uint8_t k = gpu::load(cur.kinds + p);
             if (k == TK_STR || k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
                 (k >= TK_ASSIGN && k <= TK_OR_ASSIGN) || k == TK_COMMA ||
                 k == TK_LBRACE || k == TK_RBRACE || k == TK_ARROW || k == TK_DOT ||
@@ -1010,9 +1020,9 @@ struct FuncCompilerT {
             }
             if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_OFFSETOF ||
                 k == TK_BUILTIN_TYPES_COMPAT || k == TK_BUILTIN_CONSTANT_P) {
-                if (p + 1 < e && __ldg(cur.kinds + p + 1) == TK_LPAREN) {
+                if (p + 1 < e && gpu::load(cur.kinds + p + 1) == TK_LPAREN) {
                     if (dm) {
-                        uint32_t m = __ldg(dm + p + 1);
+                        uint32_t m = gpu::load(dm + p + 1);
                         if (m != UINT32_MAX && m < e) { p = m; continue; }
                     }
                     int d = 1; p += 2;
@@ -1096,13 +1106,16 @@ struct FuncCompilerT {
         TokCursor ec{cur.ts, s, e, cur.dscr};
         LocalTypedefTable lt = get_ltabs();
         ConstEval ev{ec, *env, 0, &lt};
-        out_val = ev.eval_cond();
-        bool ok = (ec.pos == e && !ev.failed);
+        int64_t result = ev.eval_cond();
+        // The memo table also serves branch folding. Truncating a nonzero
+        // fraction here would incorrectly turn its truth value into false.
+        bool ok = (ec.pos == e && !ev.failed && !ev.result_is_float());
+        out_val = ok ? result : 0;
         return memo_store(ok, out_val, 0);
     }
 
     // Helper: check if token range [a, b) may have runtime side effects
-    __device__ __noinline__ bool range_may_have_se(uint32_t a, uint32_t b) {
+    GPUCC_NOINLINE bool range_may_have_se(uint32_t a, uint32_t b) {
         for (uint32_t p = a; p < b; p++) {
             uint8_t k = cur.kinds[p];
             if (k == TK_INC || k == TK_DEC || k == TK_ASM || k == TK_LBRACE ||
@@ -1120,7 +1133,7 @@ struct FuncCompilerT {
     // `likely(0 && ...)`, `flags & 0`, `!1`, and constant-return `static inline`!
     // If `out_has_se` is non-null, sets `*out_has_se = true` when a runtime operand must still
     // be evaluated for side effects before taking the known constant branch!
-    __device__ __noinline__ bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr) {
+    GPUCC_NOINLINE bool is_range_const_bool(uint32_t s, uint32_t e, int64_t& out_val, int bdep = 0, bool* out_has_se = nullptr) {
         ConstProfGuard _pg(prof);
         if (bdep > 48 || s >= e || e - s > 16384) return false;
         uint32_t orig_s = s, orig_e = e;
@@ -1138,16 +1151,16 @@ struct FuncCompilerT {
         }
         // O(1) fast path / fast reject for 1-token expressions
         if (e - s == 1) {
-            uint8_t k0 = __ldg(cur.kinds + s);
-            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)__ldg(cur.vals + s); return true; }
+            uint8_t k0 = gpu::load(cur.kinds + s);
+            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)gpu::load(cur.vals + s); return true; }
             if (k0 == TK_IDENT) {
-                int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t li = find_local(gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
-                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
                 return false;
             }
@@ -1156,16 +1169,16 @@ struct FuncCompilerT {
         // O(1) peel wrapping parentheses `( ... )` using d_match!
         peel_outer_parens(s, e);
         if (e - s == 1) {
-            uint8_t k0 = __ldg(cur.kinds + s);
-            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)__ldg(cur.vals + s); return true; }
+            uint8_t k0 = gpu::load(cur.kinds + s);
+            if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)gpu::load(cur.vals + s); return true; }
             if (k0 == TK_IDENT) {
-                int32_t li = find_local(__ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t li = find_local(gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (li >= 0) {
                     if (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1) { out_val = sc->locals[li].enum_val; return true; }
                     if (sc->locals[li].kind == 3) { out_val = sc->locals[li].enum_val; return true; }
                     return false;
                 }
-                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, __ldg(cur.vals + s), cur.src + __ldg(cur.offs + s), __ldg(cur.lens + s));
+                int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, gpu::load(cur.vals + s), cur.src + gpu::load(cur.offs + s), gpu::load(cur.lens + s));
                 if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) { out_val = env->syms[sid].val; return true; }
                 return false;
             }
@@ -1193,21 +1206,21 @@ struct FuncCompilerT {
         };
         const uint32_t* dm = cur.ts->d_match;
         // O(1) Fast-path for `__builtin_constant_p(arg)` (avoids full ConstEval on Linux `cpu_feature_enabled` / `static_cpu_has`!)
-        if (dm && s + 3 < e && __ldg(cur.kinds + s) == TK_BUILTIN_CONSTANT_P &&
-            __ldg(cur.kinds + s + 1) == TK_LPAREN && __ldg(dm + s + 1) == e - 1) {
+        if (dm && s + 3 < e && gpu::load(cur.kinds + s) == TK_BUILTIN_CONSTANT_P &&
+            gpu::load(cur.kinds + s + 1) == TK_LPAREN && gpu::load(dm + s + 1) == e - 1) {
             int64_t dummy = 0;
             out_val = is_range_pure_const(s + 2, e - 1, dummy, bdep + 1) ? 1 : 0;
             return memo_bstore(true, out_val, false, true);
         }
         // Unwrap `__builtin_expect(inner, expected)` using O(1) d_match jumps!
-        if (s + 3 < e && __ldg(cur.kinds + s) == TK_BUILTIN_EXPECT && __ldg(cur.kinds + s + 1) == TK_LPAREN && __ldg(cur.kinds + e - 1) == TK_RPAREN) {
-            if (!dm || __ldg(dm + s + 1) == e - 1) {
+        if (s + 3 < e && gpu::load(cur.kinds + s) == TK_BUILTIN_EXPECT && gpu::load(cur.kinds + s + 1) == TK_LPAREN && gpu::load(cur.kinds + e - 1) == TK_RPAREN) {
+            if (!dm || gpu::load(dm + s + 1) == e - 1) {
                 uint32_t comma_at = UINT32_MAX;
                 int d = 0;
                 for (uint32_t p = s + 2; p < e - 1; p++) {
-                    uint8_t k = __ldg(cur.kinds + p);
+                    uint8_t k = gpu::load(cur.kinds + p);
                     if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                        if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e - 1) { p = m; continue; } }
+                        if (dm) { uint32_t m = gpu::load(dm + p); if (m != UINT32_MAX && m < e - 1) { p = m; continue; } }
                         d++;
                     } else if (k == TK_RPAREN || k == TK_RBRACE || k == TK_RBRACK) d--;
                     else if (k == TK_COMMA && d == 0) { comma_at = p; break; }
@@ -1227,11 +1240,11 @@ struct FuncCompilerT {
         {
             int pd = 0, bd = 0, sd = 0, qd = 0;
             for (uint32_t p = s; p < e; p++) {
-                uint8_t k = __ldg(cur.kinds + p);
+                uint8_t k = gpu::load(cur.kinds + p);
                 if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
                     if (k != TK_LPAREN && pd == 0) has_impure = true;
                     if (dm) {
-                        uint32_t m = __ldg(dm + p);
+                        uint32_t m = gpu::load(dm + p);
                         if (m != UINT32_MAX && m < e) { p = m; continue; }
                     }
                     if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
@@ -1256,7 +1269,7 @@ struct FuncCompilerT {
                     else if (k == TK_LAND && first_land == UINT32_MAX) first_land = p;
                     else if (k == TK_PIPE || k == TK_CARET) { has_or_xor = true; if (p > s) has_bin_after_s = true; }
                     else if (k == TK_AMP && p > s) {
-                        uint8_t pk = __ldg(cur.kinds + p - 1);
+                        uint8_t pk = gpu::load(cur.kinds + p - 1);
                         if (pk == TK_IDENT || pk == TK_INT || pk == TK_CHAR || pk == TK_RPAREN ||
                             pk == TK_RBRACK || pk == TK_RBRACE || pk == TK_INC || pk == TK_DEC) {
                             if (first_amp == UINT32_MAX) first_amp = p;
@@ -1326,9 +1339,9 @@ struct FuncCompilerT {
                 }
                 seg_s = p + 1; p = seg_s;
                 while (p < e) {
-                    uint8_t k = __ldg(cur.kinds + p);
+                    uint8_t k = gpu::load(cur.kinds + p);
                     if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                        if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
+                        if (dm) { uint32_t m = gpu::load(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
                         if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
                     } else if (k == TK_RPAREN) pd--;
                     else if (k == TK_RBRACE) bd--;
@@ -1372,9 +1385,9 @@ struct FuncCompilerT {
                 }
                 seg_s = p + 1; p = seg_s;
                 while (p < e) {
-                    uint8_t k = __ldg(cur.kinds + p);
+                    uint8_t k = gpu::load(cur.kinds + p);
                     if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                        if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
+                        if (dm) { uint32_t m = gpu::load(dm + p); if (m != UINT32_MAX && m < e) { p = m + 1; continue; } }
                         if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
                     } else if (k == TK_RPAREN) pd--;
                     else if (k == TK_RBRACE) bd--;
@@ -1388,15 +1401,15 @@ struct FuncCompilerT {
         if (first_amp != UINT32_MAX && !has_or_xor) {
             int pd = 0, bd = 0, sd = 0;
             for (uint32_t p = first_amp; p < e; p++) {
-                uint8_t k = __ldg(cur.kinds + p);
+                uint8_t k = gpu::load(cur.kinds + p);
                 if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                    if (dm) { uint32_t m = __ldg(dm + p); if (m != UINT32_MAX && m < e) { p = m; continue; } }
+                    if (dm) { uint32_t m = gpu::load(dm + p); if (m != UINT32_MAX && m < e) { p = m; continue; } }
                     if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
                 } else if (k == TK_RPAREN) pd--;
                 else if (k == TK_RBRACE) bd--;
                 else if (k == TK_RBRACK) sd--;
                 else if (pd == 0 && bd == 0 && sd == 0 && k == TK_AMP && p > s) {
-                    uint8_t pk = __ldg(cur.kinds + p - 1);
+                    uint8_t pk = gpu::load(cur.kinds + p - 1);
                     if (pk != TK_IDENT && pk != TK_INT && pk != TK_CHAR && pk != TK_RPAREN &&
                         pk != TK_RBRACK && pk != TK_RBRACE && pk != TK_INC && pk != TK_DEC) continue;
                     int64_t v = 0;
@@ -1412,7 +1425,7 @@ struct FuncCompilerT {
             }
         }
         // 5. Unary `!expr` (only when NO top-level binary operator splits the expression)
-        if (s + 1 < e && __ldg(cur.kinds + s) == TK_BANG && !has_bin_after_s) {
+        if (s + 1 < e && gpu::load(cur.kinds + s) == TK_BANG && !has_bin_after_s) {
             int64_t iv = 0; bool ise = false;
             if (is_range_const_bool(s + 1, e, iv, bdep + 1, out_has_se ? &ise : nullptr)) {
                 if (out_has_se && ise) *out_has_se = true;
@@ -1434,7 +1447,7 @@ struct FuncCompilerT {
 
     // Check if a dead-branch token range contains a C statement label (`ident:`) that a `goto` might target
     // (e.g. Linux 6.12 `scoped_guard`: `if (0) { __UNIQUE_ID_label: break; } else { ... }`)!
-    __device__ __noinline__ bool range_has_label(uint32_t s, uint32_t e) const {
+    GPUCC_NOINLINE bool range_has_label(uint32_t s, uint32_t e) const {
         int pd = 0;
         for (uint32_t p = s; p + 1 < e; p++) {
             uint8_t k = cur.kinds[p];
@@ -1453,7 +1466,7 @@ struct FuncCompilerT {
     }
 
     // Skip one balanced C statement (for dead-branch elimination on constant `if (0)` / `if (1)`)!
-    __device__ __noinline__ void skip_dead_stmt(int depth = 0) {
+    GPUCC_NOINLINE void skip_dead_stmt(int depth = 0) {
         if (depth > 128 || cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
         if (k == TK_SEMI) { cur.pos++; return; }
@@ -1504,7 +1517,7 @@ struct FuncCompilerT {
     }
 
     // Skip one balanced expression up to stop token (`,` or `)` or `:`) at depth 0
-    __device__ __noinline__ void skip_dead_expr(uint8_t stop1, uint8_t stop2 = TK_EOF) {
+    GPUCC_NOINLINE void skip_dead_expr(uint8_t stop1, uint8_t stop2 = TK_EOF) {
         while (cur.pos < cur.end) {
             uint8_t tk = cur.kind();
             if (tk == stop1 || tk == stop2) break;
@@ -1522,11 +1535,11 @@ struct FuncCompilerT {
     }
 
     // Find or synthesize an extern function symbol by C-string name (for __builtin_memcpy etc.)
-    __device__ __noinline__ int32_t find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t) {
+    GPUCC_NOINLINE int32_t find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t) {
         uint64_t h = fnv1a_hash(cname, clen);
         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, cname, clen);
         if (sid >= 0) return sid;
-        uint32_t soff = atomicAdd(&env->synth_used, clen + 1);
+        uint32_t soff = gpu::atomic_add(&env->synth_used, clen + 1);
         if (soff + clen < env->synth_cap) {
             for (uint32_t i = 0; i < clen; i++) env->synth_names[soff + i] = cname[i];
             env->synth_names[soff + clen] = '\0';
@@ -1542,7 +1555,7 @@ struct FuncCompilerT {
 
     // ---- Load / Store helpers ----
     // Load scalar of type `tid` from address in `base_reg + disp` into RAX (int/ptr) or XMM0 (float/double)
-    __device__ __noinline__ void emit_load_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+    GPUCC_NOINLINE void emit_load_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         const TypeRec& t = env->types[tid];
         switch (t.kind) {
             case TY_BOOL:
@@ -1566,7 +1579,7 @@ struct FuncCompilerT {
                 break;
         }
     }
-    __device__ __forceinline__ void emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+    GPUCC_INLINE void emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         uint8_t tk = env->types[tid].kind;
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_rm64(RAX, base_reg, disp); return; }
         if (tk == TY_I32) { if (seg) a.set_next_seg(seg); a.movsxd_rm(RAX, base_reg, disp); return; }
@@ -1576,7 +1589,7 @@ struct FuncCompilerT {
 
     // Store RAX (or XMM0) of type `tid` into [base_reg + disp]
     // For aggregates: RAX holds src address -> memcpy `t.size` bytes to [base_reg + disp]!
-    __device__ __noinline__ void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+    GPUCC_NOINLINE void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         const TypeRec& t = env->types[tid];
         switch (t.kind) {
             case TY_BOOL:
@@ -1607,7 +1620,7 @@ struct FuncCompilerT {
             default: break;
         }
     }
-    __device__ __forceinline__ void emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+    GPUCC_INLINE void emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         uint8_t tk = env->types[tid].kind;
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
         if (tk == TY_I32 || tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_mr32(base_reg, disp, RAX); return; }
@@ -1615,7 +1628,7 @@ struct FuncCompilerT {
     }
 
     // Extract bitfield after loading storage unit into RAX
-    __device__ __noinline__ void emit_bitfield_extract(uint32_t tid, uint8_t bit_off, uint8_t bit_width) {
+    GPUCC_NOINLINE void emit_bitfield_extract(uint32_t tid, uint8_t bit_off, uint8_t bit_width) {
         if (bit_width == 0 || bit_width >= 64) return;
         const TypeRec& t = env->types[tid];
         if (t.is_unsigned || t.kind == TY_BOOL) {
@@ -1632,7 +1645,7 @@ struct FuncCompilerT {
     }
 
     // Store RAX into bitfield at [dst_reg] (uses R11 for dst addr; clobbers RCX, RDX, R10, R11)
-    __device__ __noinline__ void emit_bitfield_store(uint32_t tid, uint8_t dst_reg, uint8_t bit_off, uint8_t bit_width, uint8_t seg = 0) {
+    GPUCC_NOINLINE void emit_bitfield_store(uint32_t tid, uint8_t dst_reg, uint8_t bit_off, uint8_t bit_width, uint8_t seg = 0) {
         a.mov_rr64(R11, dst_reg);     // preserve dst address in R11!
         uint64_t mask = (bit_width >= 64) ? ~0ULL : ((1ULL << bit_width) - 1ULL);
         a.mov_ri64(RCX, mask);
@@ -1662,7 +1675,7 @@ struct FuncCompilerT {
     }
 
     // Type conversion: convert value currently in RAX / XMM0 from `from_tid` to `to_tid`
-    __device__ __forceinline__ void emit_cast(uint32_t from_tid, uint32_t to_tid) {
+    GPUCC_INLINE void emit_cast(uint32_t from_tid, uint32_t to_tid) {
         if (from_tid == to_tid) return;
         uint8_t tk = env->types[to_tid].kind;
         if (tk == TY_VOID) return;
@@ -1672,7 +1685,7 @@ struct FuncCompilerT {
         }
         emit_cast_slow(from_tid, to_tid);
     }
-    __device__ __noinline__ void emit_cast_slow(uint32_t from_tid, uint32_t to_tid) {
+    GPUCC_NOINLINE void emit_cast_slow(uint32_t from_tid, uint32_t to_tid) {
         if (from_tid == to_tid) return;
         const TypeRec& f = env->types[from_tid];
         const TypeRec& t = env->types[to_tid];
@@ -1805,7 +1818,7 @@ struct FuncCompilerT {
     }
 
     // Emit test against 0 and jump if zero (or non-zero)
-    __device__ __noinline__ uint32_t emit_branch_cond_slow(uint32_t tid, bool jump_if_zero) {
+    GPUCC_NOINLINE uint32_t emit_branch_cond_slow(uint32_t tid, bool jump_if_zero) {
         if (ty_is_float(env->types[tid])) {
             a.pxor_xx(XMM1, XMM1);
             if (env->types[tid].kind == TY_F32) a.ucomiss(XMM0, XMM1);
@@ -1833,7 +1846,7 @@ struct FuncCompilerT {
         a.test_rr64(RAX, RAX);
         return a.jcc_rel32(jump_if_zero ? CC_E : CC_NE);
     }
-    __device__ __forceinline__ uint32_t emit_branch_cond(uint32_t tid, bool jump_if_zero) {
+    GPUCC_INLINE uint32_t emit_branch_cond(uint32_t tid, bool jump_if_zero) {
         const TypeRec& t = env->types[tid];
         if (!ty_is_float(t) && t.kind != TY_I128 && t.kind != TY_U128) {
             a.test_rr64(RAX, RAX);
@@ -1843,7 +1856,7 @@ struct FuncCompilerT {
     }
 
     // Emit symbol address into `dst_reg` (PIE-safe GOTPCREL for userspace, direct PC32 under -mcmodel=kernel/-fno-PIE!)
-    __device__ __noinline__ void emit_sym_addr(uint8_t dst_reg, uint32_t sid) {
+    GPUCC_NOINLINE void emit_sym_addr(uint8_t dst_reg, uint32_t sid) {
         const SymRec& s = env->syms[sid];
         if (is_kernel_model()) {
             // -mcmodel=kernel: sign-extended 32-bit absolute virtual address (`movq $sym, %dst`, R_X86_64_32S)!
@@ -1859,12 +1872,9 @@ struct FuncCompilerT {
     }
 
     // Emit double/float constant into XMM0 via immediate register transfer (zero .rodata bloat!)
-    __device__ __noinline__ void emit_float_imm(uint64_t dbl_bits, bool is_f32) {
+    GPUCC_NOINLINE void emit_float_imm(uint64_t dbl_bits, bool is_f32) {
         if (is_f32) {
-            double dv; memcpy(&dv, &dbl_bits, 8);
-            float fv = (float)dv;
-            uint32_t fb; memcpy(&fb, &fv, 4);
-            a.mov_ri32(RAX, fb);
+            a.mov_ri32(RAX, gpu::softfloat::narrow(dbl_bits));
             a.movd_xr(XMM0, RAX);
         } else {
             a.mov_ri64(RAX, dbl_bits);
@@ -1873,7 +1883,7 @@ struct FuncCompilerT {
     }
 
     // Helper: detect if [es, ee) is a direct global symbol reference (+ optional struct fields / array index / const offset!)
-    __device__ __noinline__ bool try_extract_global_sym_expr(
+    GPUCC_NOINLINE bool try_extract_global_sym_expr(
         uint32_t es, uint32_t ee, bool allow_deref, uint32_t& out_sid, int64_t& out_add)
     {
         uint32_t p = es, e = ee;
@@ -2012,7 +2022,7 @@ struct FuncCompilerT {
     }
 
     // Outlined cold inliner for `is_inline_asm == 1` & `is_inline_asm == 4` (keeps gen_call tiny & low-stack!)
-    __device__ __noinline__ bool try_gen_call_inline(int32_t direct_sym, int depth, ExprVal& out_val) {
+    GPUCC_NOINLINE bool try_gen_call_inline(int32_t direct_sym, int depth, ExprVal& out_val) {
         if constexpr (ENABLE_INLINE_ASM) {
             uint32_t hbs_raw = env->syms[direct_sym].body_start & 0x7FFFFFFFu;
             const TokenStreamSoA* hts = (env->syms[direct_sym].body_start & 0x80000000u)
@@ -2067,7 +2077,7 @@ struct FuncCompilerT {
                     cur.pos = save_call_pos;
                     return false;
                 }
-                uint64_t pt_inl0 = (prof && inline_depth == 0) ? clock64() : 0ULL;
+                uint64_t pt_inl0 = (prof && inline_depth == 0) ? func_profile_ticks() : 0ULL;
                 if (prof) {
                     if (hs.is_inline_asm == 1) prof->cnt_inl1++;
                     else prof->cnt_inl4++;
@@ -2182,7 +2192,7 @@ struct FuncCompilerT {
                 stmt_terminated = saved_term;
                 pop_scope(false, !inl_is_agg);
                 cur = saved_caller;
-                if (prof && inline_depth == 0) prof->clk_inline += (clock64() - pt_inl0);
+                if (prof && inline_depth == 0) prof->clk_inline += (func_profile_ticks() - pt_inl0);
                 out_val = {hft.base, false, 0, 0};
                 return true;
             }
@@ -2193,7 +2203,7 @@ struct FuncCompilerT {
     // ---- Expression Parser & Codegen (Precedence Climbing!) ----
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
-    __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
+    GPUCC_NOINLINE ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
         // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
         // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
         if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
@@ -2496,7 +2506,7 @@ struct FuncCompilerT {
     }
 
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
-    __device__ __noinline__ ExprVal gen_addr(int depth) {
+    GPUCC_NOINLINE ExprVal gen_addr(int depth) {
         if (depth > 128) return {TID_I32, true, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
@@ -2541,7 +2551,7 @@ struct FuncCompilerT {
         return gen_postfix_addr(base, depth + 1);
     }
 
-    __device__ __noinline__ ExprVal gen_primary_addr(int depth) {
+    GPUCC_NOINLINE ExprVal gen_primary_addr(int depth) {
         if (cur.kind() == TK_IDENT) {
             uint64_t h = cur.tok_val();
             const char* nm = cur.tok_str();
@@ -2564,9 +2574,9 @@ struct FuncCompilerT {
                     return {lv.type_id, true, 0, 0};
                 }
             }
-            uint64_t pt_sym0 = prof ? clock64() : 0ULL;
+            uint64_t pt_sym0 = prof ? func_profile_ticks() : 0ULL;
             int32_t sid = find_global_sym_cached(h, nm, nl);
-            if (prof) { prof->clk_sym += (clock64() - pt_sym0); prof->cnt_sym++; }
+            if (prof) { prof->clk_sym += (func_profile_ticks() - pt_sym0); prof->cnt_sym++; }
             if (sid >= 0) {
                 if (env->syms[sid].kind == SYM_FUNC && cur.kind() == TK_LPAREN) {
                     ExprVal rv = gen_call(env->syms[sid].type_id, sid, depth + 1);
@@ -2617,7 +2627,7 @@ struct FuncCompilerT {
         return fv;
     }
 
-    __device__ __noinline__ ExprVal gen_postfix_addr(ExprVal v, int depth) {
+    GPUCC_NOINLINE ExprVal gen_postfix_addr(ExprVal v, int depth) {
         while (cur.pos < cur.end) {
             uint8_t k = cur.kind();
             if (k == TK_LBRACK) {
@@ -2678,7 +2688,7 @@ struct FuncCompilerT {
         return v;
     }
 
-    __device__ __noinline__ ExprVal gen_primary(int depth) {
+    GPUCC_NOINLINE ExprVal gen_primary(int depth) {
         if (depth > 128) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
 
@@ -2766,9 +2776,9 @@ struct FuncCompilerT {
                 return {lv.type_id, true, 0, 0};
             }
 
-            uint64_t pt_sym0 = prof ? clock64() : 0ULL;
+            uint64_t pt_sym0 = prof ? func_profile_ticks() : 0ULL;
             int32_t sid = find_global_sym_cached(h, nm, nl);
-            if (prof) { prof->clk_sym += (clock64() - pt_sym0); prof->cnt_sym++; }
+            if (prof) { prof->clk_sym += (func_profile_ticks() - pt_sym0); prof->cnt_sym++; }
             if (sid >= 0) {
                 const SymRec& sr = env->syms[sid];
                 if (sr.kind == SYM_ENUMVAL) {
@@ -2822,8 +2832,8 @@ struct FuncCompilerT {
             // GNU statement expression `({ ... })` (cold -> __noinline__!)
             if (cur.kind(1) == TK_LBRACE) return gen_primary_stmt_expr(depth);
             // Compound literal `(Type){ ... }`: O(1) pre-filter via d_match so 99.99% of `(` skip is_type_start!
-            uint32_t rp_m = cur.ts->d_match ? __ldg(cur.ts->d_match + cur.pos) : UINT32_MAX;
-            if (rp_m == UINT32_MAX || (rp_m + 1 < cur.end && __ldg(cur.kinds + rp_m + 1) == TK_LBRACE)) {
+            uint32_t rp_m = cur.ts->d_match ? gpu::load(cur.ts->d_match + cur.pos) : UINT32_MAX;
+            if (rp_m == UINT32_MAX || (rp_m + 1 < cur.end && gpu::load(cur.kinds + rp_m + 1) == TK_LBRACE)) {
                 ExprVal clv{};
                 if (try_gen_primary_complit(depth, clv)) return clv;
             }
@@ -2850,7 +2860,7 @@ struct FuncCompilerT {
             if (cur.ts->d_match && rp_m != UINT32_MAX) {
                 uint32_t cur_rp = rp_m;
                 while (cur.kind() == TK_LPAREN && cur.kind(1) != TK_LBRACE) {
-                    uint32_t inner_rp = __ldg(cur.ts->d_match + cur.pos);
+                    uint32_t inner_rp = gpu::load(cur.ts->d_match + cur.pos);
                     if (inner_rp + 1 == cur_rp) {
                         cur.pos++;
                         cur_rp = inner_rp;
@@ -2882,7 +2892,7 @@ struct FuncCompilerT {
         return gen_primary_builtin(k, depth);
     }
 
-    __device__ __noinline__ ExprVal gen_primary_stmt_expr(int depth) {
+    GPUCC_NOINLINE ExprVal gen_primary_stmt_expr(int depth) {
         cur.pos += 2;
         push_scope();
         bool saved_term = stmt_terminated;
@@ -2937,7 +2947,7 @@ struct FuncCompilerT {
         return last;
     }
 
-    __device__ __noinline__ bool try_gen_primary_complit(int depth, ExprVal& out) {
+    GPUCC_NOINLINE bool try_gen_primary_complit(int depth, ExprVal& out) {
         TokCursor probe{cur.ts, cur.pos + 1, cur.end};
         LocalTypedefTable lt_p = get_ltabs();
         if (!is_type_start(probe, *env, &lt_p)) return false;
@@ -2961,7 +2971,7 @@ struct FuncCompilerT {
         return false;
     }
 
-    __device__ __noinline__ ExprVal gen_primary_builtin(uint8_t k, int depth) {
+    GPUCC_NOINLINE ExprVal gen_primary_builtin(uint8_t k, int depth) {
         // ---- Compiler Builtins (va_start, va_arg, va_end, va_copy, offsetof, expect, bswap, clz, ctz, popcount) ----
         if (k == TK_BUILTIN_VA_START) {
             cur.pos++; cur.match(TK_LPAREN);
@@ -3359,7 +3369,7 @@ struct FuncCompilerT {
         return {TID_I32, false, 0, 0};
     }
 
-    __device__ __noinline__ ExprVal gen_postfix(int depth) {
+    GPUCC_NOINLINE ExprVal gen_postfix(int depth) {
         // Arch E Fast-Path: direct stack-local scalar `i++` / `i--` (ZERO IR_LEA, ZERO PUSH/POP -> unblocks RegAlloc!)
         if (cur.kind() == TK_IDENT && (cur.kind(1) == TK_INC || cur.kind(1) == TK_DEC)) {
             int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -3549,7 +3559,7 @@ struct FuncCompilerT {
         return v;
     }
 
-    __device__ __noinline__ ExprVal gen_unary(int depth) {
+    GPUCC_NOINLINE ExprVal gen_unary(int depth) {
         if (depth > 128) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
@@ -3749,7 +3759,7 @@ struct FuncCompilerT {
     }
 
     // Binary operator helper (LHS in RCX/XMM1, RHS in RAX/XMM0 -> result in RAX/XMM0)
-    __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
+    GPUCC_NOINLINE uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
 
@@ -3983,7 +3993,7 @@ struct FuncCompilerT {
         }
     }
 
-    __device__ __forceinline__ int binop_prec_of(uint8_t op) const {
+    GPUCC_INLINE int binop_prec_of(uint8_t op) const {
         switch (op) {
             case TK_STAR: case TK_SLASH: case TK_PERCENT: return 10;
             case TK_PLUS: case TK_MINUS:                  return 9;
@@ -3999,7 +4009,7 @@ struct FuncCompilerT {
         }
     }
 
-    __device__ __forceinline__ uint32_t int_lit_type(uint64_t val, uint16_t fl) const {
+    GPUCC_INLINE uint32_t int_lit_type(uint64_t val, uint16_t fl) const {
         bool is_u = (fl & TF_UNSIGNED) != 0;
         bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
         if (is_l) return is_u ? TID_U64 : TID_I64;
@@ -4009,7 +4019,7 @@ struct FuncCompilerT {
     }
 
     // Peek pure integer constant leaf (literal, char, local enum, or parenthesized `((14))`) WITHOUT emitting IR!
-    __device__ __noinline__ bool try_peek_imm_leaf_slow(uint32_t& out_next, int64_t& out_val, uint32_t& out_tid) const {
+    GPUCC_NOINLINE bool try_peek_imm_leaf_slow(uint32_t& out_next, int64_t& out_val, uint32_t& out_tid) const {
         uint8_t k = cur.kind();
         if (k == TK_CHAR) {
             if (cur.kind(1) == TK_LBRACK) return false;
@@ -4021,31 +4031,31 @@ struct FuncCompilerT {
         if (k == TK_LPAREN) {
             const uint32_t* dm = cur.ts->d_match;
             if (!dm) return false;
-            uint32_t outer_rp = __ldg(dm + cur.pos);
+            uint32_t outer_rp = gpu::load(dm + cur.pos);
             if (outer_rp == UINT32_MAX || outer_rp >= cur.end || outer_rp <= cur.pos + 1u) return false;
-            uint8_t ka = (outer_rp + 1u < cur.end) ? __ldg(cur.kinds + outer_rp + 1u) : TK_EOF;
+            uint8_t ka = (outer_rp + 1u < cur.end) ? gpu::load(cur.kinds + outer_rp + 1u) : TK_EOF;
             if (ka == TK_LBRACK || ka == TK_DOT || ka == TK_ARROW || ka == TK_LPAREN || ka == TK_INC || ka == TK_DEC || ka == TK_LBRACE) return false;
             uint32_t in_s = cur.pos + 1u, in_e = outer_rp;
-            while (in_s + 1u < in_e && __ldg(cur.kinds + in_s) == TK_LPAREN && __ldg(dm + in_s) == in_e - 1u) {
+            while (in_s + 1u < in_e && gpu::load(cur.kinds + in_s) == TK_LPAREN && gpu::load(dm + in_s) == in_e - 1u) {
                 in_s++; in_e--;
             }
             if (in_e != in_s + 1u) return false;
-            uint8_t ik = __ldg(cur.kinds + in_s);
+            uint8_t ik = gpu::load(cur.kinds + in_s);
             if (ik == TK_INT) {
-                uint64_t val = __ldg(cur.vals + in_s);
+                uint64_t val = gpu::load(cur.vals + in_s);
                 out_val = (int64_t)val;
-                out_tid = int_lit_type(val, __ldg(cur.ts->d_flags + in_s));
+                out_tid = int_lit_type(val, gpu::load(cur.ts->d_flags + in_s));
                 out_next = outer_rp + 1u;
                 return true;
             }
             if (ik == TK_CHAR) {
-                out_val = (int64_t)__ldg(cur.vals + in_s);
+                out_val = (int64_t)gpu::load(cur.vals + in_s);
                 out_tid = TID_I32;
                 out_next = outer_rp + 1u;
                 return true;
             }
             if (ik == TK_IDENT) {
-                int32_t li = find_local(__ldg(cur.vals + in_s), cur.src + __ldg(cur.offs + in_s), __ldg(cur.lens + in_s));
+                int32_t li = find_local(gpu::load(cur.vals + in_s), cur.src + gpu::load(cur.offs + in_s), gpu::load(cur.lens + in_s));
                 if (li >= 0 && sc->locals[li].kind == 3) {
                     out_val = sc->locals[li].enum_val;
                     out_tid = sc->locals[li].type_id ? sc->locals[li].type_id : TID_I32;
@@ -4069,7 +4079,7 @@ struct FuncCompilerT {
         }
         return false;
     }
-    __device__ __forceinline__ bool try_peek_imm_leaf(uint32_t& out_next, int64_t& out_val, uint32_t& out_tid) const {
+    GPUCC_INLINE bool try_peek_imm_leaf(uint32_t& out_next, int64_t& out_val, uint32_t& out_tid) const {
         uint8_t k = cur.kind();
         if (k == TK_INT) {
             if (cur.kind(1) == TK_LBRACK) return false;
@@ -4084,7 +4094,7 @@ struct FuncCompilerT {
     }
 
     // Peek non-float local scalar variable leaf (`x` or `((x))`) WITHOUT emitting IR!
-    __device__ __noinline__ bool try_peek_local_scalar_leaf_slow(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid) const {
+    GPUCC_NOINLINE bool try_peek_local_scalar_leaf_slow(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid) const {
         uint8_t k = cur.kind();
         uint32_t id_pos = UINT32_MAX, next_p = 0;
         if (k == TK_IDENT) {
@@ -4094,20 +4104,20 @@ struct FuncCompilerT {
         } else if (k == TK_LPAREN) {
             const uint32_t* dm = cur.ts->d_match;
             if (!dm) return false;
-            uint32_t outer_rp = __ldg(dm + cur.pos);
+            uint32_t outer_rp = gpu::load(dm + cur.pos);
             if (outer_rp == UINT32_MAX || outer_rp >= cur.end || outer_rp <= cur.pos + 1u) return false;
-            uint8_t ka = (outer_rp + 1u < cur.end) ? __ldg(cur.kinds + outer_rp + 1u) : TK_EOF;
+            uint8_t ka = (outer_rp + 1u < cur.end) ? gpu::load(cur.kinds + outer_rp + 1u) : TK_EOF;
             if (ka == TK_LBRACK || ka == TK_DOT || ka == TK_ARROW || ka == TK_LPAREN || ka == TK_INC || ka == TK_DEC || ka == TK_LBRACE) return false;
             uint32_t in_s = cur.pos + 1u, in_e = outer_rp;
-            while (in_s + 1u < in_e && __ldg(cur.kinds + in_s) == TK_LPAREN && __ldg(dm + in_s) == in_e - 1u) {
+            while (in_s + 1u < in_e && gpu::load(cur.kinds + in_s) == TK_LPAREN && gpu::load(dm + in_s) == in_e - 1u) {
                 in_s++; in_e--;
             }
-            if (in_e != in_s + 1u || __ldg(cur.kinds + in_s) != TK_IDENT) return false;
+            if (in_e != in_s + 1u || gpu::load(cur.kinds + in_s) != TK_IDENT) return false;
             id_pos = in_s; next_p = outer_rp + 1u;
         } else {
             return false;
         }
-        int32_t li = find_local(__ldg(cur.vals + id_pos), cur.src + __ldg(cur.offs + id_pos), __ldg(cur.lens + id_pos));
+        int32_t li = find_local(gpu::load(cur.vals + id_pos), cur.src + gpu::load(cur.offs + id_pos), gpu::load(cur.lens + id_pos));
         if (li < 0 || sc->locals[li].kind != 0) return false;
         uint32_t tid = sc->locals[li].type_id;
         const TypeRec& lt = env->types[tid];
@@ -4118,14 +4128,14 @@ struct FuncCompilerT {
         out_next = next_p;
         return true;
     }
-    __device__ __forceinline__ bool try_peek_local_scalar_leaf(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid) const {
+    GPUCC_INLINE bool try_peek_local_scalar_leaf(uint32_t& out_next, int32_t& out_slot, uint32_t& out_tid) const {
         uint8_t k = cur.kind();
         if (k != TK_IDENT && k != TK_LPAREN) return false;
         return try_peek_local_scalar_leaf_slow(out_next, out_slot, out_tid);
     }
 
     // Compile-time pure integer binary constant folder (e.g., `64 - (14)` -> `50`!)
-    __device__ __noinline__ bool try_fold_int_const(uint8_t op, uint32_t ltid, int64_t lv, uint32_t rtid, int64_t rv,
+    GPUCC_NOINLINE bool try_fold_int_const(uint8_t op, uint32_t ltid, int64_t lv, uint32_t rtid, int64_t rv,
                                                     int64_t& out_v, uint32_t& out_tid) const {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
@@ -4178,7 +4188,7 @@ struct FuncCompilerT {
     }
 
     // Direct immediate-RHS binary op emission (RAX = LHS, rval = imm RHS -> RAX; ZERO PUSH/POP/MOV!)
-    __device__ __forceinline__ bool try_emit_binary_op_imm(uint8_t op, uint32_t ltid, int64_t rval, uint32_t rtid, uint32_t& out_tid) {
+    GPUCC_INLINE bool try_emit_binary_op_imm(uint8_t op, uint32_t ltid, int64_t rval, uint32_t rtid, uint32_t& out_tid) {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
         if (!ty_is_int(rt)) return false;
@@ -4282,7 +4292,7 @@ struct FuncCompilerT {
     }
 
     // Shared compact integer binary op emitter (+, -, *, <<, >>, &, |, ^, ==, !=, <, <=, >, >=)
-    __device__ __forceinline__ uint32_t emit_binary_op_fast(uint8_t op, uint32_t ltid, uint32_t rtid) {
+    GPUCC_INLINE uint32_t emit_binary_op_fast(uint8_t op, uint32_t ltid, uint32_t rtid) {
         const TypeRec& lt = env->types[ltid];
         const TypeRec& rt = env->types[rtid];
         if (ty_is_int(lt) && ty_is_int(rt)) {
@@ -4351,18 +4361,18 @@ struct FuncCompilerT {
         return emit_binary_op(op, ltid, rtid);
     }
 
-    __device__ __noinline__ bool try_emit_binary_op_imm_ni(uint8_t op, uint32_t ltid, int64_t rval, uint32_t rtid, uint32_t& out_tid) {
+    GPUCC_NOINLINE bool try_emit_binary_op_imm_ni(uint8_t op, uint32_t ltid, int64_t rval, uint32_t rtid, uint32_t& out_tid) {
         return try_emit_binary_op_imm(op, ltid, rval, rtid, out_tid);
     }
-    __device__ __noinline__ uint32_t emit_binary_op_fast_ni(uint8_t op, uint32_t ltid, uint32_t rtid) {
+    GPUCC_NOINLINE uint32_t emit_binary_op_fast_ni(uint8_t op, uint32_t ltid, uint32_t rtid) {
         return emit_binary_op_fast(op, ltid, rtid);
     }
 
     // Outlined Fast-Path C helper for `arr_or_ptr[imm | local | local +/- imm]` (keeps gen_binop compact in L1I!)
-    __device__ __noinline__ bool try_gen_binop_arr_leaf(ExprVal& out_lhs) {
-        uint32_t rb = __ldg(cur.ts->d_match + cur.pos + 1u);
+    GPUCC_NOINLINE bool try_gen_binop_arr_leaf(ExprVal& out_lhs) {
+        uint32_t rb = gpu::load(cur.ts->d_match + cur.pos + 1u);
         if (rb == UINT32_MAX || rb >= cur.end || (rb != cur.pos + 3u && rb != cur.pos + 5u)) return false;
-        uint8_t ka = (rb + 1u < cur.end) ? __ldg(cur.kinds + rb + 1u) : TK_EOF;
+        uint8_t ka = (rb + 1u < cur.end) ? gpu::load(cur.kinds + rb + 1u) : TK_EOF;
         if (ka == TK_LBRACK || ka == TK_DOT || ka == TK_ARROW || ka == TK_LPAREN || ka == TK_INC || ka == TK_DEC) return false;
         uint8_t base_kind = 0; // 1=local_arr, 2=local_ptr, 3=global_arr
         int32_t base_slot = 0;
@@ -4389,10 +4399,10 @@ struct FuncCompilerT {
         uint32_t esz = et.size;
         uint8_t new_as = (base_kind == 2) ? et.addr_space : (env->types[base_tid].addr_space ? env->types[base_tid].addr_space : et.addr_space);
         uint32_t p_i = cur.pos + 2u;
-        uint8_t k_i = __ldg(cur.kinds + p_i);
+        uint8_t k_i = gpu::load(cur.kinds + p_i);
         bool handled_arr = false;
         if (rb == cur.pos + 3u && k_i == TK_INT) {
-            uint64_t ic = __ldg(cur.vals + p_i);
+            uint64_t ic = gpu::load(cur.vals + p_i);
             if (ic <= 0x100000ULL) {
                 int64_t boff = (int64_t)ic * (int64_t)esz;
                 if (boff <= 0x7FFFFFFFLL) {
@@ -4412,14 +4422,14 @@ struct FuncCompilerT {
             bool ok_idx = (rb == cur.pos + 3u);
             uint8_t op_i = 0; uint64_t dval = 0;
             if (!ok_idx && rb == cur.pos + 5u) {
-                op_i = __ldg(cur.kinds + p_i + 1u);
-                if ((op_i == TK_PLUS || op_i == TK_MINUS) && __ldg(cur.kinds + p_i + 2u) == TK_INT) {
-                    dval = __ldg(cur.vals + p_i + 2u);
+                op_i = gpu::load(cur.kinds + p_i + 1u);
+                if ((op_i == TK_PLUS || op_i == TK_MINUS) && gpu::load(cur.kinds + p_i + 2u) == TK_INT) {
+                    dval = gpu::load(cur.vals + p_i + 2u);
                     if (dval <= 0x7FFFFFFFULL) ok_idx = true;
                 }
             }
             if (ok_idx) {
-                int32_t ili = find_local(__ldg(cur.vals + p_i), cur.src + __ldg(cur.offs + p_i), __ldg(cur.lens + p_i));
+                int32_t ili = find_local(gpu::load(cur.vals + p_i), cur.src + gpu::load(cur.offs + p_i), gpu::load(cur.lens + p_i));
                 if (ili >= 0 && sc->locals[ili].kind == 0) {
                     uint32_t itid = sc->locals[ili].type_id;
                     const TypeRec& it = env->types[itid];
@@ -4451,14 +4461,14 @@ struct FuncCompilerT {
         return false;
     }
 
-    __device__ __noinline__ void skip_logical_rhs(uint8_t stop_op) {
+    GPUCC_NOINLINE void skip_logical_rhs(uint8_t stop_op) {
         // Skip tokens of an unevaluated `0 && rhs` or `1 || rhs` operand using O(1) d_match jumps!
         const uint32_t* dm = cur.ts->d_match;
         int pd = 0, bd = 0, sd = 0;
         while (cur.pos < cur.end) {
             uint8_t k = cur.kind();
             if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
-                if (dm) { uint32_t m = __ldg(dm + cur.pos); if (m != UINT32_MAX && m < cur.end) { cur.pos = m + 1; continue; } }
+                if (dm) { uint32_t m = gpu::load(dm + cur.pos); if (m != UINT32_MAX && m < cur.end) { cur.pos = m + 1; continue; } }
                 if (k == TK_LPAREN) pd++; else if (k == TK_LBRACE) bd++; else sd++;
                 cur.pos++; continue;
             }
@@ -4489,7 +4499,7 @@ struct FuncCompilerT {
     };
 
     // Iterative non-recursive binary + parenthesized expression parser with direct imm/leaf emission & const folding!
-    __device__ __noinline__ ExprVal gen_binop(int min_prec, int depth) {
+    GPUCC_NOINLINE ExprVal gen_binop(int min_prec, int depth) {
         BinFrame stk[16];
         int sp = 0;
         uint32_t lhs_tok_s = cur.pos;
@@ -4630,9 +4640,9 @@ struct FuncCompilerT {
             }
             // Fast-Path D: Direct global function call `foo(...)` from gen_binop (skips gen_unary + gen_postfix + gen_primary!)
             if (cur.kind() == TK_IDENT && cur.kind(1) == TK_LPAREN && cur.ts->d_match) {
-                uint32_t rp = __ldg(cur.ts->d_match + cur.pos + 1u);
+                uint32_t rp = gpu::load(cur.ts->d_match + cur.pos + 1u);
                 if (rp != UINT32_MAX && rp < cur.end) {
-                    uint8_t ka = (rp + 1u < cur.end) ? __ldg(cur.kinds + rp + 1u) : TK_EOF;
+                    uint8_t ka = (rp + 1u < cur.end) ? gpu::load(cur.kinds + rp + 1u) : TK_EOF;
                     if (ka != TK_LBRACK && ka != TK_DOT && ka != TK_ARROW && ka != TK_LPAREN && ka != TK_INC && ka != TK_DEC) {
                         uint64_t fh = cur.tok_val();
                         const char* fnm = cur.tok_str();
@@ -4652,9 +4662,9 @@ struct FuncCompilerT {
             }
             if (cur.kind() == TK_LPAREN && cur.ts->d_match && sp < 15) {
                 const uint32_t* dm = cur.ts->d_match;
-                uint32_t outer_rp = __ldg(dm + cur.pos);
+                uint32_t outer_rp = gpu::load(dm + cur.pos);
                 if (outer_rp != UINT32_MAX && outer_rp < cur.end && outer_rp > cur.pos + 1u) {
-                    uint8_t ka = (outer_rp + 1u < cur.end) ? __ldg(cur.kinds + outer_rp + 1u) : TK_EOF;
+                    uint8_t ka = (outer_rp + 1u < cur.end) ? gpu::load(cur.kinds + outer_rp + 1u) : TK_EOF;
                     if (ka != TK_LBRACK && ka != TK_DOT && ka != TK_ARROW && ka != TK_LPAREN &&
                         ka != TK_INC && ka != TK_DEC && ka != TK_LBRACE) {
                         // O(1) Memo shortcut for pure compile-time boolean parenthesized expressions!
@@ -4683,14 +4693,14 @@ struct FuncCompilerT {
                             }
                         }
                         uint32_t in_s = cur.pos + 1u, in_e = outer_rp;
-                        while (in_s + 1u < in_e && __ldg(cur.kinds + in_s) == TK_LPAREN && __ldg(dm + in_s) == in_e - 1u) {
+                        while (in_s + 1u < in_e && gpu::load(cur.kinds + in_s) == TK_LPAREN && gpu::load(dm + in_s) == in_e - 1u) {
                             in_s++; in_e--;
                         }
-                        uint8_t ik = __ldg(cur.kinds + in_s);
+                        uint8_t ik = gpu::load(cur.kinds + in_s);
                         bool def_expr = (ik == TK_LPAREN || ik == TK_INT || ik == TK_CHAR || ik == TK_MINUS ||
                                          ik == TK_PLUS || ik == TK_TILDE || ik == TK_BANG || ik == TK_STAR || ik == TK_AMP);
                         if (!def_expr && ik == TK_IDENT) {
-                            int32_t li = find_local(__ldg(cur.vals + in_s), cur.src + __ldg(cur.offs + in_s), __ldg(cur.lens + in_s));
+                            int32_t li = find_local(gpu::load(cur.vals + in_s), cur.src + gpu::load(cur.offs + in_s), gpu::load(cur.lens + in_s));
                             if (li >= 0 && sc->locals[li].kind != 2) def_expr = true;
                         }
                         if (def_expr) {
@@ -4925,7 +4935,7 @@ struct FuncCompilerT {
             {
                 uint32_t imm_next = 0, rtid = 0; int64_t rval = 0;
                 if (try_peek_imm_leaf(imm_next, rval, rtid)) {
-                    uint8_t nk = (imm_next < cur.end) ? __ldg(cur.kinds + imm_next) : TK_EOF;
+                    uint8_t nk = (imm_next < cur.end) ? gpu::load(cur.kinds + imm_next) : TK_EOF;
                     if (binop_prec_of(nk) <= prec) {
                         int64_t fv = 0; uint32_t ftid = 0;
                         if (cur_is_imm && try_fold_int_const(op, ltid, cur_imm, rtid, rval, fv, ftid)) {
@@ -4951,7 +4961,7 @@ struct FuncCompilerT {
             if (!ty_is_float(env->types[ltid]) && env->types[ltid].kind != TY_I128 && env->types[ltid].kind != TY_U128) {
                 uint32_t loc_next = 0, loc_tid = 0; int32_t loc_slot = 0;
                 if (try_peek_local_scalar_leaf(loc_next, loc_slot, loc_tid)) {
-                    uint8_t nk = (loc_next < cur.end) ? __ldg(cur.kinds + loc_next) : TK_EOF;
+                    uint8_t nk = (loc_next < cur.end) ? gpu::load(cur.kinds + loc_next) : TK_EOF;
                     if (binop_prec_of(nk) <= prec) {
                         a.mov_rr64(RCX, RAX);
                         emit_load(loc_tid, RBP, loc_slot);
@@ -5005,7 +5015,7 @@ struct FuncCompilerT {
         return lhs;
     }
 
-    __device__ __noinline__ ExprVal gen_cond_tail(ExprVal c, uint32_t cond_s, uint32_t ir_s, uint32_t rel_s, bool ovf_s, int depth) {
+    GPUCC_NOINLINE ExprVal gen_cond_tail(ExprVal c, uint32_t cond_s, uint32_t ir_s, uint32_t rel_s, bool ovf_s, int depth) {
         uint32_t qpos = cur.pos;
         cur.pos++; // consume '?'
         {
@@ -5066,7 +5076,7 @@ struct FuncCompilerT {
         return {res_tid, false, 0, 0};
     }
 
-    __device__ __forceinline__ ExprVal gen_cond(int depth) {
+    GPUCC_INLINE ExprVal gen_cond(int depth) {
         uint32_t cond_s = cur.pos;
         uint32_t ir_s = a.pos, rel_s = a.num_relocs; bool ovf_s = a.overflow;
         ExprVal c = gen_binop(1, depth + 1);
@@ -5074,7 +5084,7 @@ struct FuncCompilerT {
         return gen_cond_tail(c, cond_s, ir_s, rel_s, ovf_s, depth);
     }
 
-    __device__ __noinline__ ExprVal gen_assign(int depth) {
+    GPUCC_NOINLINE ExprVal gen_assign(int depth) {
         // Arch E Fast-Path: direct stack-local scalar assignment `x = rhs` / `(x) = rhs` / `x op= rhs` / `(x) op= rhs`!
         // Zero rewind, zero IR_LEA [RBP+slot], zero outer PUSH/POP -> unlocks RegAlloc for EVERY local!
         {
@@ -5088,8 +5098,8 @@ struct FuncCompilerT {
                 if (k3 >= TK_ASSIGN && k3 <= TK_OR_ASSIGN) { id_pos = cur.pos + 1u; op_pos = cur.pos + 3u; }
             }
             if (id_pos != UINT32_MAX) {
-                uint8_t op = __ldg(cur.kinds + op_pos);
-                int32_t li = find_local(__ldg(cur.vals + id_pos), cur.src + __ldg(cur.offs + id_pos), __ldg(cur.lens + id_pos));
+                uint8_t op = gpu::load(cur.kinds + op_pos);
+                int32_t li = find_local(gpu::load(cur.vals + id_pos), cur.src + gpu::load(cur.offs + id_pos), gpu::load(cur.lens + id_pos));
                 if (li >= 0 && sc->locals[li].kind == 0) {
                     uint32_t ltid = sc->locals[li].type_id;
                     const TypeRec& lt = env->types[ltid];
@@ -5105,7 +5115,7 @@ struct FuncCompilerT {
                             bool fast_imm = false, fast_loc = false;
                             int64_t r_iv = 0; uint32_t r_next = 0, r_tid = 0; int32_t r_slot = 0;
                             if (try_peek_imm_leaf(r_next, r_iv, r_tid)) {
-                                uint8_t nk = (r_next < cur.end) ? __ldg(cur.kinds + r_next) : TK_EOF;
+                                uint8_t nk = (r_next < cur.end) ? gpu::load(cur.kinds + r_next) : TK_EOF;
                                 if (nk == TK_SEMI || nk == TK_COMMA || nk == TK_RPAREN) {
                                     a.mov_ri64(RAX, (uint64_t)r_iv);
                                     cur.pos = r_next;
@@ -5114,7 +5124,7 @@ struct FuncCompilerT {
                                 }
                             }
                             if (!fast_imm && try_peek_local_scalar_leaf(r_next, r_slot, r_tid)) {
-                                uint8_t nk = (r_next < cur.end) ? __ldg(cur.kinds + r_next) : TK_EOF;
+                                uint8_t nk = (r_next < cur.end) ? gpu::load(cur.kinds + r_next) : TK_EOF;
                                 if (nk == TK_SEMI || nk == TK_COMMA || nk == TK_RPAREN) {
                                     emit_load(r_tid, RBP, r_slot);
                                     cur.pos = r_next;
@@ -5167,7 +5177,7 @@ struct FuncCompilerT {
                         if (!lfloat && lt.kind != TY_I128 && lt.kind != TY_U128) {
                             uint32_t imm_next = 0, rtid_f = 0, res_tid_f = 0; int64_t rval_f = 0;
                             if (try_peek_imm_leaf(imm_next, rval_f, rtid_f)) {
-                                uint8_t nk = (imm_next < cur.end) ? __ldg(cur.kinds + imm_next) : TK_EOF;
+                                uint8_t nk = (imm_next < cur.end) ? gpu::load(cur.kinds + imm_next) : TK_EOF;
                                 if ((nk == TK_SEMI || nk == TK_COMMA || nk == TK_RPAREN) &&
                                     try_emit_binary_op_imm_ni(binop, ltid, rval_f, rtid_f, res_tid_f)) {
                                     cur.pos = imm_next;
@@ -5183,7 +5193,7 @@ struct FuncCompilerT {
                             }
                             uint32_t loc_next = 0, loc_tid = 0; int32_t loc_slot = 0;
                             if (try_peek_local_scalar_leaf(loc_next, loc_slot, loc_tid)) {
-                                uint8_t nk = (loc_next < cur.end) ? __ldg(cur.kinds + loc_next) : TK_EOF;
+                                uint8_t nk = (loc_next < cur.end) ? gpu::load(cur.kinds + loc_next) : TK_EOF;
                                 if (nk == TK_SEMI || nk == TK_COMMA || nk == TK_RPAREN) {
                                     a.mov_rr64(RCX, RAX);
                                     emit_load(loc_tid, RBP, loc_slot);
@@ -5247,12 +5257,12 @@ struct FuncCompilerT {
         }
         if (!zero_rw) {
             // Fallback (bitfields, Arch C, or parenthesized local): rewind and compute lvalue address cleanly!
-            uint64_t pt_rw0 = prof ? clock64() : 0ULL;
+            uint64_t pt_rw0 = prof ? func_profile_ticks() : 0ULL;
             cur.pos = save_pos;
             a.pos = save_code;
             a.num_relocs = save_rel;
             lv = gen_addr(depth + 1);
-            if (prof) { prof->clk_assign_rw += (clock64() - pt_rw0); prof->cnt_assign_rw++; }
+            if (prof) { prof->clk_assign_rw += (func_profile_ticks() - pt_rw0); prof->cnt_assign_rw++; }
         }
         cur.pos++; // consume assignment operator
         a.push(RAX); // save lvalue address on stack
@@ -5305,7 +5315,7 @@ struct FuncCompilerT {
         return {lv.type_id, false, 0, 0};
     }
 
-    __device__ __forceinline__ ExprVal gen_expr(int depth) {
+    GPUCC_INLINE ExprVal gen_expr(int depth) {
         ExprVal v = gen_assign(depth + 1);
         while (cur.match(TK_COMMA)) {
             v = gen_assign(depth + 1);
@@ -5314,7 +5324,7 @@ struct FuncCompilerT {
     }
 
     // ---- Local Aggregate / Scalar / Designated Initializer Codegen ----
-    __device__ __noinline__ void emit_zero_stack(int32_t rbp_off, uint32_t sz) {
+    GPUCC_NOINLINE void emit_zero_stack(int32_t rbp_off, uint32_t sz) {
         if (sz == 0) return;
         if (sz <= 32) {
             a.xor_rr32(RAX, RAX);
@@ -5332,7 +5342,7 @@ struct FuncCompilerT {
         }
     }
 
-    __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
+    GPUCC_NOINLINE void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
         if (depth > 128) return;
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
@@ -5548,23 +5558,23 @@ struct FuncCompilerT {
 
     // ---- Local Declaration Parser inside Function Bodies ----
     // O(N) fast counter & emitter for large static local integer array initializers (e.g. FFmpeg xpmdec.c TIMES256(0) 75K toks!)
-    __device__ __noinline__ bool try_count_static_int_array_fast(uint32_t& out_cnt) const {
+    GPUCC_NOINLINE bool try_count_static_int_array_fast(uint32_t& out_cnt) const {
         const uint32_t* dm = cur.ts->d_match;
         if (!dm || cur.kind() != TK_LBRACE) return false;
-        uint32_t rb = __ldg(dm + cur.pos);
+        uint32_t rb = gpu::load(dm + cur.pos);
         if (rb == UINT32_MAX || rb >= cur.end || (rb - cur.pos) < 64u) return false;
         uint32_t p = cur.pos + 1u;
         uint32_t cur_idx = 0u, max_len = 0u;
         while (p < rb) {
-            uint8_t k = __ldg(cur.kinds + p);
+            uint8_t k = gpu::load(cur.kinds + p);
             if (k == TK_LBRACK) {
-                uint32_t rbr = __ldg(dm + p);
+                uint32_t rbr = gpu::load(dm + p);
                 if (rbr == UINT32_MAX || rbr >= rb || rbr <= p + 1u) return false;
                 int64_t iv = 0;
                 if (try_eval_fast_const(p + 1u, rbr, iv) != 1 || iv < 0 || iv > 65536LL) return false;
                 cur_idx = (uint32_t)iv;
                 p = rbr + 1u;
-                if (p < rb && __ldg(cur.kinds + p) == TK_ASSIGN) p++;
+                if (p < rb && gpu::load(cur.kinds + p) == TK_ASSIGN) p++;
             } else if (k == TK_DOT || k == TK_LBRACE) {
                 return false;
             }
@@ -5572,9 +5582,9 @@ struct FuncCompilerT {
             // Skip value expression to top-level `,` or `rb` using O(1) d_match jumps!
             int pd = 0, bd = 0, sd = 0;
             while (p < rb) {
-                uint8_t vk = __ldg(cur.kinds + p);
+                uint8_t vk = gpu::load(cur.kinds + p);
                 if (vk == TK_LPAREN || vk == TK_LBRACE || vk == TK_LBRACK) {
-                    uint32_t m = __ldg(dm + p);
+                    uint32_t m = gpu::load(dm + p);
                     if (m != UINT32_MAX && m < rb) { p = m + 1u; continue; }
                     if (vk == TK_LPAREN) pd++; else if (vk == TK_LBRACE) bd++; else sd++;
                 } else if (vk == TK_RPAREN) pd--;
@@ -5585,96 +5595,13 @@ struct FuncCompilerT {
             }
             cur_idx++;
             if (cur_idx > max_len) max_len = cur_idx;
-            if (p < rb && __ldg(cur.kinds + p) == TK_COMMA) p++;
+            if (p < rb && gpu::load(cur.kinds + p) == TK_COMMA) p++;
         }
         out_cnt = max_len;
         return true;
     }
 
-    // Fast iterative Shunting-Yard double evaluator for static float/Q30 table initializers (e.g. FFmpeg ps_tableinit!)
-    __device__ __noinline__ bool try_eval_fast_const_fp(uint32_t s, uint32_t e, double& out_d) const {
-        double vst[24];
-        uint8_t ost[24]; // 0='(', 1='+', 2='-', 3='*', 4='/', 200=u+, 201=u-, 202=(int), 203=(float), 204=(double)
-        vst[0] = 0.0; ost[0] = 0u;
-        int vsp = 0, osp = 0;
-        bool expect_val = true;
-        auto prec = [](uint8_t op) -> int {
-            if (op >= 200u) return 4;
-            if (op == 3u || op == 4u) return 3;
-            if (op == 1u || op == 2u) return 2;
-            return 0;
-        };
-        auto apply_top = [&]() -> bool {
-            uint8_t op = ost[--osp];
-            if (op >= 200u) {
-                if (vsp < 1) return false;
-                if (op == 201u) vst[vsp - 1] = -vst[vsp - 1];
-                else if (op == 202u) vst[vsp - 1] = (double)(int64_t)vst[vsp - 1];
-                else if (op == 203u) vst[vsp - 1] = (double)(float)vst[vsp - 1];
-                return true;
-            }
-            if (vsp < 2) return false;
-            double r = vst[--vsp], l = vst[vsp - 1];
-            if (op == 1u) vst[vsp - 1] = l + r;
-            else if (op == 2u) vst[vsp - 1] = l - r;
-            else if (op == 3u) vst[vsp - 1] = l * r;
-            else if (op == 4u) { if (r == 0.0) return false; vst[vsp - 1] = l / r; }
-            else return false;
-            return true;
-        };
-        for (uint32_t p = s; p < e; p++) {
-            uint8_t k = __ldg(cur.kinds + p);
-            if (expect_val) {
-                if (k == TK_FLOAT) {
-                    if (vsp >= 24) return false;
-                    uint64_t bits = __ldg(cur.vals + p);
-                    double dv; memcpy(&dv, &bits, 8);
-                    if (__ldg(cur.ts->d_flags + p) & TF_FLOAT32) dv = (double)(float)dv;
-                    vst[vsp++] = dv; expect_val = false;
-                } else if (k == TK_INT) {
-                    if (vsp >= 24) return false;
-                    vst[vsp++] = (double)__ldg(cur.vals + p); expect_val = false;
-                } else if (k == TK_LPAREN) {
-                    // Check simple scalar cast: `(int)`, `(float)`, `(double)`
-                    if (p + 2u < e && __ldg(cur.kinds + p + 2u) == TK_RPAREN) {
-                        uint8_t tk1 = __ldg(cur.kinds + p + 1u);
-                        if (tk1 == TK_INT_KW || tk1 == TK_FLOAT_KW || tk1 == TK_DOUBLE) {
-                            if (osp >= 24) return false;
-                            ost[osp++] = (tk1 == TK_INT_KW) ? 202u : (tk1 == TK_FLOAT_KW) ? 203u : 204u;
-                            p += 2u; continue;
-                        }
-                    }
-                    if (osp >= 24) return false;
-                    ost[osp++] = 0u;
-                } else if (k == TK_PLUS || k == TK_MINUS) {
-                    if (osp >= 24) return false;
-                    ost[osp++] = (k == TK_PLUS) ? 200u : 201u;
-                } else return false;
-            } else {
-                if (k == TK_RPAREN) {
-                    while (osp > 0 && ost[osp - 1] != 0u) { if (!apply_top()) return false; }
-                    if (osp == 0) return false;
-                    osp--;
-                } else {
-                    uint8_t mop = (k == TK_PLUS) ? 1u : (k == TK_MINUS) ? 2u : (k == TK_STAR) ? 3u : (k == TK_SLASH) ? 4u : 0u;
-                    if (mop == 0u) return false;
-                    int pr = prec(mop);
-                    while (osp > 0 && ost[osp - 1] != 0u && prec(ost[osp - 1]) >= pr) {
-                        if (!apply_top()) return false;
-                    }
-                    if (osp >= 24) return false;
-                    ost[osp++] = mop; expect_val = true;
-                }
-            }
-        }
-        if (expect_val) return false;
-        while (osp > 0) { if (ost[osp - 1] == 0u || !apply_top()) return false; }
-        if (vsp != 1) return false;
-        out_d = vst[0];
-        return true;
-    }
-
-    __device__ __noinline__ bool try_emit_static_int_array_fast(uint32_t doff, uint32_t decl_tid) {
+    GPUCC_NOINLINE bool try_emit_static_int_array_fast(uint32_t doff, uint32_t decl_tid) {
         const uint32_t* dm = cur.ts->d_match;
         if (!dm || cur.kind() != TK_LBRACE) return false;
         const TypeRec& at = env->types[decl_tid];
@@ -5682,7 +5609,7 @@ struct FuncCompilerT {
         const TypeRec& et = env->types[at.base];
         bool is_fp = (et.kind == TY_F32 || et.kind == TY_F64);
         if (!is_fp && (!ty_is_int(et) || (et.size != 1 && et.size != 2 && et.size != 4 && et.size != 8))) return false;
-        uint32_t rb = __ldg(dm + cur.pos);
+        uint32_t rb = gpu::load(dm + cur.pos);
         if (rb == UINT32_MAX || rb >= cur.end || (rb - cur.pos) < 64u) return false;
         uint32_t esz = et.size;
         uint32_t arr_len = at.array_len;
@@ -5690,15 +5617,15 @@ struct FuncCompilerT {
         uint32_t p = cur.pos + 1u;
         uint32_t cur_idx = 0u;
         while (p < rb) {
-            uint8_t k = __ldg(cur.kinds + p);
+            uint8_t k = gpu::load(cur.kinds + p);
             if (k == TK_LBRACK) {
-                uint32_t rbr = __ldg(dm + p);
+                uint32_t rbr = gpu::load(dm + p);
                 if (rbr == UINT32_MAX || rbr >= rb || rbr <= p + 1u) return false;
                 int64_t iv = 0;
                 if (try_eval_fast_const(p + 1u, rbr, iv) != 1 || iv < 0 || iv > 65536LL) return false;
                 cur_idx = (uint32_t)iv;
                 p = rbr + 1u;
-                if (p < rb && __ldg(cur.kinds + p) == TK_ASSIGN) p++;
+                if (p < rb && gpu::load(cur.kinds + p) == TK_ASSIGN) p++;
             } else if (k == TK_DOT || k == TK_LBRACE) {
                 return false;
             }
@@ -5706,9 +5633,9 @@ struct FuncCompilerT {
             uint32_t val_s = p;
             int pd = 0, bd = 0, sd = 0;
             while (p < rb) {
-                uint8_t vk = __ldg(cur.kinds + p);
+                uint8_t vk = gpu::load(cur.kinds + p);
                 if (vk == TK_LPAREN || vk == TK_LBRACE || vk == TK_LBRACK) {
-                    uint32_t m = __ldg(dm + p);
+                    uint32_t m = gpu::load(dm + p);
                     if (m != UINT32_MAX && m < rb) { p = m + 1u; continue; }
                     if (vk == TK_LPAREN) pd++; else if (vk == TK_LBRACE) bd++; else sd++;
                 } else if (vk == TK_RPAREN) pd--;
@@ -5719,27 +5646,26 @@ struct FuncCompilerT {
             }
             uint32_t val_e = p;
             uint64_t uv = 0;
-            if (is_fp) {
-                double dv = 0.0;
-                if (!try_eval_fast_const_fp(val_s, val_e, dv)) return false;
-                if (et.kind == TY_F32) { float fv = (float)dv; uint32_t fb; memcpy(&fb, &fv, 4); uv = fb; }
-                else memcpy(&uv, &dv, 8);
-            } else {
+            // Apply C promotions and casts at each operation, including for
+            // integer tables whose entries contain floating-point expressions.
+            if (!eval_numeric_init_bits(*cur.ts, val_s, val_e, et, uv, env->compile_flags)) {
+                if (is_fp) return false;
+                // Constants referring to local names need the function's scope.
                 int64_t ev = 0;
                 // Iterative short-circuit ternary `cond ? a : b` evaluator using fast Shunting-Yard!
                 uint32_t es = val_s, ee = val_e;
                 bool fast_ok = false;
                 for (int t_iter = 0; t_iter < 32 && es < ee; t_iter++) {
                     // Peel outer balanced parentheses
-                    while (es + 1u < ee && __ldg(cur.kinds + es) == TK_LPAREN && __ldg(dm + es) == ee - 1u) {
+                    while (es + 1u < ee && gpu::load(cur.kinds + es) == TK_LPAREN && gpu::load(dm + es) == ee - 1u) {
                         es++; ee--;
                     }
                     // Scan for top-level '?' using O(1) d_match jumps!
                     uint32_t qpos = UINT32_MAX;
                     for (uint32_t q = es; q < ee; ) {
-                        uint8_t qk = __ldg(cur.kinds + q);
+                        uint8_t qk = gpu::load(cur.kinds + q);
                         if (qk == TK_LPAREN || qk == TK_LBRACE || qk == TK_LBRACK) {
-                            uint32_t m = __ldg(dm + q);
+                            uint32_t m = gpu::load(dm + q);
                             if (m != UINT32_MAX && m < ee) { q = m + 1u; continue; }
                             qpos = UINT32_MAX; break;
                         }
@@ -5754,9 +5680,9 @@ struct FuncCompilerT {
                     uint32_t colpos = UINT32_MAX;
                     int qd = 0;
                     for (uint32_t q = qpos + 1u; q < ee; ) {
-                        uint8_t qk = __ldg(cur.kinds + q);
+                        uint8_t qk = gpu::load(cur.kinds + q);
                         if (qk == TK_LPAREN || qk == TK_LBRACE || qk == TK_LBRACK) {
-                            uint32_t m = __ldg(dm + q);
+                            uint32_t m = gpu::load(dm + q);
                             if (m != UINT32_MAX && m < ee) { q = m + 1u; continue; }
                             break;
                         }
@@ -5773,11 +5699,7 @@ struct FuncCompilerT {
                     if (cv != 0) { es = qpos + 1u; ee = colpos; }
                     else         { es = colpos + 1u; }
                 }
-                if (!fast_ok && !is_range_pure_const(val_s, val_e, ev)) {
-                    double dv = 0.0;
-                    if (!try_eval_fast_const_fp(val_s, val_e, dv)) return false;
-                    ev = (int64_t)dv;
-                }
+                if (!fast_ok && !is_range_pure_const(val_s, val_e, ev)) return false;
                 if (is_bool) ev = (ev != 0) ? 1 : 0;
                 uv = (uint64_t)ev;
             }
@@ -5786,13 +5708,13 @@ struct FuncCompilerT {
                 for (uint32_t b = 0; b < esz; b++) dst[b] = (uint8_t)((uv >> (b * 8u)) & 0xFFu);
             }
             cur_idx++;
-            if (p < rb && __ldg(cur.kinds + p) == TK_COMMA) p++;
+            if (p < rb && gpu::load(cur.kinds + p) == TK_COMMA) p++;
         }
         cur.pos = rb + 1u;
         return true;
     }
 
-    __device__ __noinline__ void gen_local_decl(int depth) {
+    GPUCC_NOINLINE void gen_local_decl(int depth) {
 #ifdef GPUCC_ARCH_D_ONLY
         if (par_in_chunk && scope_depth <= par_root_scope_depth) {
             par_chunk_abort = true;
@@ -5826,27 +5748,27 @@ struct FuncCompilerT {
         // Skips parse_type_specifiers (75KB) + VLA scan + parse_declarator (98KB) + skip_gnu_attrs + gen_local_init (64KB)!
         {
             uint32_t fp = cur.pos;
-            if (fp < cur.end && __ldg(cur.kinds + fp) == TK_CONST) fp++;
+            if (fp < cur.end && gpu::load(cur.kinds + fp) == TK_CONST) fp++;
             uint32_t ftid = UINT32_MAX;
             if (fp < cur.end) {
-                uint8_t fk0 = __ldg(cur.kinds + fp);
+                uint8_t fk0 = gpu::load(cur.kinds + fp);
                 if (fk0 == TK_INT_KW)        { ftid = TID_I32; fp++; }
                 else if (fk0 == TK_LONG)     { ftid = TID_I64; fp++; }
                 else if (fk0 == TK_FLOAT_KW) { ftid = TID_F32; fp++; }
                 else if (fk0 == TK_DOUBLE)   { ftid = TID_F64; fp++; }
                 else if (fk0 == TK_BOOL)     { ftid = TID_BOOL; fp++; }
                 else if (fk0 == TK_UNSIGNED && fp + 1u < cur.end) {
-                    uint8_t fk1 = __ldg(cur.kinds + fp + 1u);
+                    uint8_t fk1 = gpu::load(cur.kinds + fp + 1u);
                     if (fk1 == TK_INT_KW)   { ftid = TID_U32; fp += 2u; }
                     else if (fk1 == TK_LONG){ ftid = TID_U64; fp += 2u; }
                 }
             }
-            if (ftid != UINT32_MAX && fp + 1u < cur.end && __ldg(cur.kinds + fp) == TK_IDENT) {
-                uint8_t fk_after = __ldg(cur.kinds + fp + 1u);
+            if (ftid != UINT32_MAX && fp + 1u < cur.end && gpu::load(cur.kinds + fp) == TK_IDENT) {
+                uint8_t fk_after = gpu::load(cur.kinds + fp + 1u);
                 if (fk_after == TK_SEMI) {
                     const TypeRec& vt = env->types[ftid];
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
-                    add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
+                    add_local(gpu::load(cur.vals + fp), gpu::load(cur.offs + fp), gpu::load(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                     cur.pos = fp + 2u;
                     return;
                 }
@@ -5855,12 +5777,12 @@ struct FuncCompilerT {
                     cur.pos = fp + 2u;
                     uint32_t r_next = 0, r_tid = 0; int64_t r_iv = 0; int32_t r_slot = 0;
                     if (try_peek_imm_leaf(r_next, r_iv, r_tid) &&
-                        r_next < cur.end && __ldg(cur.kinds + r_next) == TK_SEMI &&
+                        r_next < cur.end && gpu::load(cur.kinds + r_next) == TK_SEMI &&
                         (ftid != TID_BOOL || r_iv == 0 || r_iv == 1)) {
                         const TypeRec& vt = env->types[ftid];
                         int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                         uint8_t l_kk = (!ty_is_float(vt)) ? 1u : 0u;
-                        add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, r_iv, l_kk, -1);
+                        add_local(gpu::load(cur.vals + fp), gpu::load(cur.offs + fp), gpu::load(cur.lens + fp), ftid, slot, 0, r_iv, l_kk, -1);
                         a.mov_ri64(RAX, (uint64_t)r_iv);
                         emit_cast(r_tid, ftid);
                         emit_store(ftid, RBP, slot);
@@ -5868,10 +5790,10 @@ struct FuncCompilerT {
                         return;
                     }
                     if (!is_kernel_model() && try_peek_local_scalar_leaf(r_next, r_slot, r_tid) &&
-                        r_next < cur.end && __ldg(cur.kinds + r_next) == TK_SEMI) {
+                        r_next < cur.end && gpu::load(cur.kinds + r_next) == TK_SEMI) {
                         const TypeRec& vt = env->types[ftid];
                         int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
-                        add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
+                        add_local(gpu::load(cur.vals + fp), gpu::load(cur.offs + fp), gpu::load(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                         emit_load(r_tid, RBP, r_slot);
                         emit_cast(r_tid, ftid);
                         emit_store(ftid, RBP, slot);
@@ -6005,7 +5927,7 @@ struct FuncCompilerT {
                     do { tmp[k++] = '0' + (v2 % 10); v2 /= 10; } while (v2);
                     while (k--) nbuf[npos++] = tmp[k];
 
-                    uint32_t soff = atomicAdd(&env->synth_used, (uint32_t)npos + 1);
+                    uint32_t soff = gpu::atomic_add(&env->synth_used, (uint32_t)npos + 1);
                     if (soff + npos < env->synth_cap) {
                         for (int c = 0; c < npos; c++) env->synth_names[soff + c] = nbuf[c];
                         env->synth_names[soff + npos] = '\0';
@@ -6031,10 +5953,10 @@ struct FuncCompilerT {
                         // (e.g. `LIST_HEAD_INIT(fn##_na.list)` in `register_nmi_handler`) resolve to `sym_idx`!
                         sr.section = ssec;
                         sr.val = (int64_t)doff;
-                        uint32_t sym_idx = atomicAdd(&env->num_syms, 1u);
+                        uint32_t sym_idx = gpu::atomic_add(&env->num_syms, 1u);
                         if (sym_idx < env->max_syms) env->syms[sym_idx] = sr;
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
-                            uint32_t ci = atomicAdd(&env->num_cdata_items, 1u);
+                            uint32_t ci = gpu::atomic_add(&env->num_cdata_items, 1u);
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, doff, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
@@ -6045,10 +5967,10 @@ struct FuncCompilerT {
                             const TypeRec& dat = env->types[decl_tid];
                             const TypeRec& det = env->types[dat.base];
                             bool d_fp = (det.kind == TY_F32 || det.kind == TY_F64);
-                            uint32_t drb = __ldg(cur.ts->d_match + cur.pos);
+                            uint32_t drb = gpu::load(cur.ts->d_match + cur.pos);
                             if ((d_fp || (ty_is_int(det) && (det.size == 1 || det.size == 2 || det.size == 4 || det.size == 8))) &&
                                 drb != UINT32_MAX && drb < cur.end && (drb - cur.pos) >= 8192u) {
-                                uint32_t di = atomicAdd(d_def_static_cnt, 1u);
+                                uint32_t di = gpu::atomic_add(d_def_static_cnt, 1u);
                                 if (di < DEF_STATIC_CAP) {
                                     uint8_t is_pch_ts = (pch_ts && cur.ts == pch_ts) ? 1u : 0u;
                                     d_def_static[di] = { tu_id, doff, decl_tid, cur.pos, drb, dat.array_len, is_pch_ts, ssec, 0u };
@@ -6077,10 +5999,10 @@ struct FuncCompilerT {
                         else if (ssec == SEC_DATA) sr.val = (int64_t)tu_alloc_data(*env, sz, al);
                         else if (ssec == SEC_RODATA) sr.val = (int64_t)tu_alloc_rodata(*env, sz, al);
                         else sr.val = (int64_t)tu_alloc_bss(*env, sz, al);
-                        uint32_t sym_idx = atomicAdd(&env->num_syms, 1u);
+                        uint32_t sym_idx = gpu::atomic_add(&env->num_syms, 1u);
                         if (sym_idx < env->max_syms) env->syms[sym_idx] = sr;
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
-                            uint32_t ci = atomicAdd(&env->num_cdata_items, 1u);
+                            uint32_t ci = gpu::atomic_add(&env->num_cdata_items, 1u);
                             if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, UINT32_MAX, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
@@ -6188,7 +6110,7 @@ struct FuncCompilerT {
                         if (!ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
                             uint32_t r_next = 0, r_tid = 0; int64_t r_iv = 0; int32_t r_slot = 0;
                             if (try_peek_imm_leaf(r_next, r_iv, r_tid)) {
-                                uint8_t nk = (r_next < cur.end) ? __ldg(cur.kinds + r_next) : TK_EOF;
+                                uint8_t nk = (r_next < cur.end) ? gpu::load(cur.kinds + r_next) : TK_EOF;
                                 if (nk == TK_SEMI || nk == TK_COMMA) {
                                     a.mov_ri64(RAX, (uint64_t)r_iv);
                                     emit_cast(r_tid, decl_tid);
@@ -6197,7 +6119,7 @@ struct FuncCompilerT {
                                     fast_init_done = true;
                                 }
                             } else if (try_peek_local_scalar_leaf(r_next, r_slot, r_tid)) {
-                                uint8_t nk = (r_next < cur.end) ? __ldg(cur.kinds + r_next) : TK_EOF;
+                                uint8_t nk = (r_next < cur.end) ? gpu::load(cur.kinds + r_next) : TK_EOF;
                                 if (nk == TK_SEMI || nk == TK_COMMA) {
                                     emit_load(r_tid, RBP, r_slot);
                                     emit_cast(r_tid, decl_tid);
@@ -6217,7 +6139,7 @@ struct FuncCompilerT {
     }
 
     // ---- Full GNU Extended Inline Assembly (`asm` / `asm volatile` / `asm goto`) ----
-    __device__ __noinline__ void gen_inline_asm(int depth) {
+    GPUCC_NOINLINE void gen_inline_asm(int depth) {
         if constexpr (!ENABLE_INLINE_ASM) {
             cur.pos++;
             while (cur.kind() == TK_VOLATILE || cur.kind() == TK_CONST || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO) cur.pos++;
@@ -6360,7 +6282,7 @@ struct FuncCompilerT {
         }
 
         // Real inline assembly -> mark TU for hybrid GAS `.s` + `/usr/bin/as`!
-        atomicOr(&env->has_real_asm, 1u);
+        gpu::atomic_or(&env->has_real_asm, 1u);
 
         struct AsmOp {
             uint64_t name_hash;
@@ -6623,7 +6545,7 @@ struct FuncCompilerT {
                     ConstEval ev{ec, *env, 0, &lt};
                     int64_t cv = ev.eval_cond();
                     if (ec.pos == op.expr_e && !ev.failed) {
-                        op.kind = 3; op.imm_val = cv; continue;
+                        op.kind = 3; op.imm_val = ev.integer_value(cv); continue;
                     }
                 }
             }
@@ -6786,11 +6708,11 @@ struct FuncCompilerT {
             while (k--) putc_i(tmp[k]);
         };
         auto put_reg = [&](uint8_t r, char mod, uint8_t sz, bool no_pct) {
-            static const char* R64[16] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
-            static const char* R32[16] = {"eax","ecx","edx","ebx","esp","ebp","esi","edi","r8d","r9d","r10d","r11d","r12d","r13d","r14d","r15d"};
-            static const char* R16[16] = {"ax","cx","dx","bx","sp","bp","si","di","r8w","r9w","r10w","r11w","r12w","r13w","r14w","r15w"};
-            static const char* R8L[16] = {"al","cl","dl","bl","spl","bpl","sil","dil","r8b","r9b","r10b","r11b","r12b","r13b","r14b","r15b"};
-            static const char* R8H[4]  = {"ah","ch","dh","bh"};
+            static constexpr char R64[16][5] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
+            static constexpr char R32[16][5] = {"eax","ecx","edx","ebx","esp","ebp","esi","edi","r8d","r9d","r10d","r11d","r12d","r13d","r14d","r15d"};
+            static constexpr char R16[16][5] = {"ax","cx","dx","bx","sp","bp","si","di","r8w","r9w","r10w","r11w","r12w","r13w","r14w","r15w"};
+            static constexpr char R8L[16][5] = {"al","cl","dl","bl","spl","bpl","sil","dil","r8b","r9b","r10b","r11b","r12b","r13b","r14b","r15b"};
+            static constexpr char R8H[4][5]  = {"ah","ch","dh","bh"};
             if (!no_pct) putc_i('%');
             if (mod == 'h' && r < 4) put_cstr(R8H[r]);
             else if (mod == 'b' || (mod == 0 && sz == 1)) put_cstr(R8L[r & 15]);
@@ -7257,48 +7179,48 @@ struct FuncCompilerT {
     }
 
     // O(1) inline fast-reject for obviously-runtime `if (cond)` expressions (avoids ABI call to is_range_const_bool!)
-    __device__ __forceinline__ bool if_cond_maybe_const(uint32_t cs, uint32_t ce) const {
+    GPUCC_INLINE bool if_cond_maybe_const(uint32_t cs, uint32_t ce) const {
         peel_outer_parens(cs, ce);
         uint32_t n = ce - cs;
         if (n == 0) return false;
         if (n == 1) {
-            uint8_t k0 = __ldg(cur.kinds + cs);
+            uint8_t k0 = gpu::load(cur.kinds + cs);
             if (k0 == TK_INT || k0 == TK_CHAR) return true;
             if (k0 == TK_IDENT) {
-                int32_t li = find_local(__ldg(cur.vals + cs), cur.src + __ldg(cur.offs + cs), __ldg(cur.lens + cs));
+                int32_t li = find_local(gpu::load(cur.vals + cs), cur.src + gpu::load(cur.offs + cs), gpu::load(cur.lens + cs));
                 if (li >= 0) return (sc->locals[li].kind == 3) || (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1);
                 return true;
             }
             return false;
         }
         if (n == 2) {
-            uint8_t k0 = __ldg(cur.kinds + cs);
+            uint8_t k0 = gpu::load(cur.kinds + cs);
             if (k0 == TK_STAR) return false;
             if (k0 == TK_BANG) {
-                uint8_t k1 = __ldg(cur.kinds + cs + 1u);
+                uint8_t k1 = gpu::load(cur.kinds + cs + 1u);
                 if (k1 == TK_IDENT) {
-                    int32_t li = find_local(__ldg(cur.vals + cs + 1u), cur.src + __ldg(cur.offs + cs + 1u), __ldg(cur.lens + cs + 1u));
+                    int32_t li = find_local(gpu::load(cur.vals + cs + 1u), cur.src + gpu::load(cur.offs + cs + 1u), gpu::load(cur.lens + cs + 1u));
                     if (li >= 0) return (sc->locals[li].kind == 3) || (sc->locals[li].kind == 0 && sc->locals[li].known_kind == 1);
                 }
                 return true;
             }
         }
-        if (n == 3 && __ldg(cur.kinds + cs) == TK_IDENT) {
-            uint8_t k1 = __ldg(cur.kinds + cs + 1u);
+        if (n == 3 && gpu::load(cur.kinds + cs) == TK_IDENT) {
+            uint8_t k1 = gpu::load(cur.kinds + cs + 1u);
             if (k1 == TK_ARROW || k1 == TK_DOT) return false;
             if (k1 >= TK_LT && k1 <= TK_NE) {
-                int32_t li = find_local(__ldg(cur.vals + cs), cur.src + __ldg(cur.offs + cs), __ldg(cur.lens + cs));
+                int32_t li = find_local(gpu::load(cur.vals + cs), cur.src + gpu::load(cur.offs + cs), gpu::load(cur.lens + cs));
                 if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].known_kind == 0) return false;
             }
         }
         // Fast-reject `!p->field`, `p->field == x`, `a[i] == x` (100% runtime in both C99 and kernel!)
-        if (n == 4 && __ldg(cur.kinds + cs) == TK_BANG && __ldg(cur.kinds + cs + 1u) == TK_IDENT) {
-            uint8_t k2 = __ldg(cur.kinds + cs + 2u);
+        if (n == 4 && gpu::load(cur.kinds + cs) == TK_BANG && gpu::load(cur.kinds + cs + 1u) == TK_IDENT) {
+            uint8_t k2 = gpu::load(cur.kinds + cs + 2u);
             if (k2 == TK_ARROW || k2 == TK_DOT) return false;
         }
-        if (n == 5 && __ldg(cur.kinds + cs) == TK_IDENT) {
-            uint8_t k1 = __ldg(cur.kinds + cs + 1u);
-            uint8_t k3 = __ldg(cur.kinds + cs + 3u);
+        if (n == 5 && gpu::load(cur.kinds + cs) == TK_IDENT) {
+            uint8_t k1 = gpu::load(cur.kinds + cs + 1u);
+            uint8_t k3 = gpu::load(cur.kinds + cs + 3u);
             if ((k1 == TK_ARROW || k1 == TK_DOT) && k3 >= TK_LT && k3 <= TK_NE) return false;
         }
         // In pure-C99 non-kernel builds, skip full recursive is_range_const_bool on multi-clause runtime expressions
@@ -7307,23 +7229,23 @@ struct FuncCompilerT {
         if (!is_kernel_model() && (!has_any_const_local || num_const_locals <= 64u) && n >= 4u) {
             uint64_t bloom = has_any_const_local ? const_local_bloom : 0ULL;
             for (uint32_t p = cs; p < ce; p++) {
-                uint8_t k = __ldg(cur.kinds + p);
+                uint8_t k = gpu::load(cur.kinds + p);
                 if (k == TK_IDENT && bloom != 0ULL) {
-                    if (bloom & (1ULL << (__ldg(cur.vals + p) & 63u))) return true;
+                    if (bloom & (1ULL << (gpu::load(cur.vals + p) & 63u))) return true;
                 }
                 if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_CONSTANT_P ||
                     k == TK_BUILTIN_CHOOSE_EXPR || k == TK_GENERIC || k == TK_BUILTIN_OFFSETOF) {
                     return true;
                 }
                 if (k == TK_INT || k == TK_CHAR) {
-                    uint8_t pk = (p > cs) ? __ldg(cur.kinds + p - 1u) : TK_LPAREN;
-                    uint8_t nk = (p + 1u < ce) ? __ldg(cur.kinds + p + 1u) : TK_RPAREN;
+                    uint8_t pk = (p > cs) ? gpu::load(cur.kinds + p - 1u) : TK_LPAREN;
+                    uint8_t nk = (p + 1u < ce) ? gpu::load(cur.kinds + p + 1u) : TK_RPAREN;
                     if ((pk == TK_LPAREN || pk == TK_BANG || pk == TK_LAND || pk == TK_LOR) &&
                         (nk == TK_RPAREN || nk == TK_LAND || nk == TK_LOR)) {
                         return true;
                     }
                     if (p + 2u < ce && nk >= TK_LT && nk <= TK_NE) {
-                        uint8_t k2 = __ldg(cur.kinds + p + 2u);
+                        uint8_t k2 = gpu::load(cur.kinds + p + 2u);
                         if (k2 == TK_INT || k2 == TK_CHAR) return true;
                     }
                 }
@@ -7334,7 +7256,7 @@ struct FuncCompilerT {
     }
 
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
-    __device__ __noinline__ void gen_stmt_switch(int depth) {
+    GPUCC_NOINLINE void gen_stmt_switch(int depth) {
         cur.pos++;
         if (cur.kind() == TK_LPAREN) {
             uint32_t cond_s = cur.pos + 1;
@@ -7523,7 +7445,7 @@ struct FuncCompilerT {
     }
 
     // ---- Statement Codegen ----
-    __device__ __noinline__ void gen_stmt(int depth) {
+    GPUCC_NOINLINE void gen_stmt(int depth) {
         stmt_terminated = false;
         if (depth > 128 || cur.pos >= cur.end) return;
         uint8_t k = cur.kind();
@@ -7534,9 +7456,9 @@ struct FuncCompilerT {
         }
         if (k == TK_ASM) {
             if constexpr (ENABLE_INLINE_ASM) {
-                uint64_t pt_asm0 = prof ? clock64() : 0ULL;
+                uint64_t pt_asm0 = prof ? func_profile_ticks() : 0ULL;
                 gen_inline_asm(depth + 1);
-                if (prof) { prof->clk_asm += (clock64() - pt_asm0); prof->cnt_asm++; }
+                if (prof) { prof->clk_asm += (func_profile_ticks() - pt_asm0); prof->cnt_asm++; }
             } else {
                 cur.pos++;
                 while (cur.pos < cur.end && (cur.kind() == TK_VOLATILE || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO)) cur.pos++;
@@ -7733,7 +7655,7 @@ struct FuncCompilerT {
                 if (cur.kind() == TK_LPAREN) {
                     uint32_t cond_s = cur.pos + 1;
                     uint32_t save_lp = cur.pos;
-                    uint32_t m_rp = cur.ts->d_match ? __ldg(cur.ts->d_match + save_lp) : UINT32_MAX;
+                    uint32_t m_rp = cur.ts->d_match ? gpu::load(cur.ts->d_match + save_lp) : UINT32_MAX;
                     if (m_rp != UINT32_MAX && m_rp < cur.end) cur.pos = m_rp + 1u;
                     else cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                     uint32_t cond_e = (cur.pos > cond_s) ? (cur.pos - 1) : cond_s;
@@ -7811,7 +7733,7 @@ struct FuncCompilerT {
                         loc_p = cur.pos + 1u; end_p = cur.pos + 3u; neg_cond = true;
                     }
                     if (loc_p != UINT32_MAX) {
-                        int32_t li = find_local(__ldg(cur.vals + loc_p), nullptr, __ldg(cur.lens + loc_p));
+                        int32_t li = find_local(gpu::load(cur.vals + loc_p), nullptr, gpu::load(cur.lens + loc_p));
                         if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) {
                             uint32_t ltid = sc->locals[li].type_id;
                             uint8_t ltk = env->types[ltid].kind;
@@ -8040,13 +7962,13 @@ struct FuncCompilerT {
                 if (!ty_is_agg(env->types[ret_tid])) {
                     uint32_t r_next = 0, r_tid = 0; int64_t r_iv = 0; int32_t r_slot = 0;
                     if (try_peek_imm_leaf(r_next, r_iv, r_tid) &&
-                        r_next < cur.end && __ldg(cur.kinds + r_next) == TK_SEMI) {
+                        r_next < cur.end && gpu::load(cur.kinds + r_next) == TK_SEMI) {
                         a.mov_ri64(RAX, (uint64_t)r_iv);
                         emit_cast(r_tid, ret_tid);
                         cur.pos = r_next;
                         fast_ret = true;
                     } else if (try_peek_local_scalar_leaf(r_next, r_slot, r_tid) &&
-                               r_next < cur.end && __ldg(cur.kinds + r_next) == TK_SEMI) {
+                               r_next < cur.end && gpu::load(cur.kinds + r_next) == TK_SEMI) {
                         emit_load(r_tid, RBP, r_slot);
                         emit_cast(r_tid, ret_tid);
                         cur.pos = r_next;
@@ -8107,7 +8029,7 @@ struct FuncCompilerT {
             ((k == TK_INC || k == TK_DEC) && cur.kind(1) == TK_IDENT && cur.kind(2) == TK_SEMI)) {
             uint32_t idp = (k == TK_IDENT) ? cur.pos : (cur.pos + 1u);
             uint8_t  opk = (k == TK_IDENT) ? cur.kind(1) : k;
-            int32_t li = find_local(__ldg(cur.vals + idp), nullptr, __ldg(cur.lens + idp));
+            int32_t li = find_local(gpu::load(cur.vals + idp), nullptr, gpu::load(cur.lens + idp));
             if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) {
                 uint32_t ltid = sc->locals[li].type_id;
                 uint8_t ltk = env->types[ltid].kind;
@@ -8132,7 +8054,7 @@ struct FuncCompilerT {
     }
 
     // ---- Top-Level Function Compilation Entry ----
-    __device__ __noinline__ void compile_function() {
+    GPUCC_NOINLINE void compile_function() {
         const TypeRec& ft = env->types[func_type_id];
         ret_tid = ft.base;
         frame_used = 0;
@@ -8341,7 +8263,7 @@ struct FuncCompilerT {
     }
 
 #ifdef GPUCC_ARCH_D_ONLY
-    __device__ __noinline__ void snapshot_par_state(ParFuncDesc& pd) {
+    GPUCC_NOINLINE void snapshot_par_state(ParFuncDesc& pd) {
         pd.ret_tid               = ret_tid;
         pd.sret_rbp_off          = sret_rbp_off;
         pd.rsa_rbp_off           = rsa_rbp_off;
@@ -8365,7 +8287,7 @@ struct FuncCompilerT {
         for (uint32_t i = 0; i < ncl; i++) pd.snap_const_local_list[i] = sc->const_local_list[i];
     }
 
-    __device__ __noinline__ void compile_par_chunk(const ParFuncDesc& pd, ParChunkResult& res) {
+    GPUCC_NOINLINE void compile_par_chunk(const ParFuncDesc& pd, ParChunkResult& res) {
         ret_tid               = pd.ret_tid;
         sret_rbp_off          = pd.sret_rbp_off;
         rsa_rbp_off           = pd.rsa_rbp_off;
@@ -8545,6 +8467,7 @@ struct FuncCompilerT {
 #endif
 };
 
+#ifndef GPUCC_SYCL
 #ifndef GPUCC_ARCH_D_ONLY
 using FuncCompiler = FuncCompilerT<X64Asm>;
 
@@ -8608,3 +8531,5 @@ static __global__ void k_arch_c_func_codegen(
     }
 }
 #endif // !GPUCC_ARCH_D_ONLY
+
+#endif // GPUCC_SYCL

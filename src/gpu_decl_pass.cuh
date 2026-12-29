@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "gpu_types.cuh"
 #include "gpu_x86_enc.cuh"
+#include "gpu_typed_const.hpp"
 
 // ============================================================
 // Shared GPU C99 Type / Declarator / Const-Expr Parser
@@ -106,7 +107,7 @@ struct DeclScratch {
     FieldRec           field_stack[2048];
     FuncParamRec       param_stack[256];
 
-    __device__ __forceinline__ void init(
+    GPUCC_INLINE void init(
         DeferredFuncDecl* def = nullptr,
         DeferredStructDef* dstr = nullptr, uint32_t* dstr_cnt = nullptr,
         uint32_t max_dstr = 0, uint32_t tu_id = 0)
@@ -137,49 +138,49 @@ struct TokCursor {
     uint32_t end;
     void*    dscr;
 
-    __device__ __forceinline__ TokCursor()
+    GPUCC_INLINE TokCursor()
         : ts(nullptr), kinds(nullptr), offs(nullptr), lens(nullptr), vals(nullptr), src(nullptr), pos(0), end(0), dscr(nullptr) {}
-    __device__ __forceinline__ TokCursor(const TokenStreamSoA* ts_, uint32_t pos_, uint32_t end_, void* dscr_ = nullptr)
+    GPUCC_INLINE TokCursor(const TokenStreamSoA* ts_, uint32_t pos_, uint32_t end_, void* dscr_ = nullptr)
         : ts(ts_), kinds(ts_->d_kind), offs(ts_->d_off), lens(ts_->d_len), vals(ts_->d_val), src(ts_->d_src),
           pos(pos_), end(end_), dscr(dscr_) {}
 
-    __device__ __forceinline__ uint8_t kind(uint32_t off = 0) const {
+    GPUCC_INLINE uint8_t kind(uint32_t off = 0) const {
         uint32_t i = pos + off;
-        return (i < end) ? __ldg(kinds + i) : TK_EOF;
+        return (i < end) ? gpu::load(kinds + i) : TK_EOF;
     }
-    __device__ __forceinline__ uint32_t tok_off(uint32_t off = 0) const {
+    GPUCC_INLINE uint32_t tok_off(uint32_t off = 0) const {
         uint32_t i = pos + off;
-        return (i < end) ? __ldg(offs + i) : 0;
+        return (i < end) ? gpu::load(offs + i) : 0;
     }
-    __device__ __forceinline__ uint32_t tok_len(uint32_t off = 0) const {
+    GPUCC_INLINE uint32_t tok_len(uint32_t off = 0) const {
         uint32_t i = pos + off;
-        return (i < end) ? __ldg(lens + i) : 0;
+        return (i < end) ? gpu::load(lens + i) : 0;
     }
-    __device__ __forceinline__ uint64_t tok_val(uint32_t off = 0) const {
+    GPUCC_INLINE uint64_t tok_val(uint32_t off = 0) const {
         uint32_t i = pos + off;
-        return (i < end) ? __ldg(vals + i) : 0;
+        return (i < end) ? gpu::load(vals + i) : 0;
     }
-    __device__ __forceinline__ uint16_t tok_flags(uint32_t off = 0) const {
+    GPUCC_INLINE uint16_t tok_flags(uint32_t off = 0) const {
         uint32_t i = pos + off;
-        return (i < end) ? __ldg(ts->d_flags + i) : 0;
+        return (i < end) ? gpu::load(ts->d_flags + i) : 0;
     }
-    __device__ __forceinline__ const char* tok_str(uint32_t off = 0) const {
+    GPUCC_INLINE const char* tok_str(uint32_t off = 0) const {
         return src + tok_off(off);
     }
-    __device__ __forceinline__ bool match(uint8_t k) {
+    GPUCC_INLINE bool match(uint8_t k) {
         if (kind() == k) { pos++; return true; }
         return false;
     }
-    __device__ __forceinline__ void skip_balanced(uint8_t open_k, uint8_t close_k) {
+    GPUCC_INLINE void skip_balanced(uint8_t open_k, uint8_t close_k) {
         if (kind() != open_k) return;
         if (open_k == TK_LBRACE) {
-            uint32_t m = __ldg(ts->d_match + pos);
+            uint32_t m = gpu::load(ts->d_match + pos);
             if (m != UINT32_MAX && m < end) { pos = m + 1; return; }
         }
         int d = 1;
         pos++;
         while (pos < end && d > 0) {
-            uint8_t k = __ldg(kinds + pos);
+            uint8_t k = gpu::load(kinds + pos);
             pos++;
             if (k == open_k) d++;
             else if (k == close_k) d--;
@@ -253,7 +254,7 @@ struct LocalTypedefTable {
     const int16_t*  local_hash = nullptr;
     const TuEnv*    env = nullptr;
 
-    __device__ inline int32_t find(const char* src, uint64_t h, const char* nm, uint32_t len) const {
+    GPUCC_INLINE int32_t find(const char* src, uint64_t h, const char* nm, uint32_t len) const {
         if (!entries) return -1;
         for (int32_t i = (int32_t)count - 1; i >= 0; i--) {
             const char* p = env ? tu_str_ptr(*env, src, entries[i].off) : (src + entries[i].off);
@@ -265,7 +266,7 @@ struct LocalTypedefTable {
         return -1;
     }
 
-    __device__ inline int32_t find_local_var(const char* src, uint64_t h, const char* nm, uint32_t len) const {
+    GPUCC_INLINE int32_t find_local_var(const char* src, uint64_t h, const char* nm, uint32_t len) const {
         if (!locals || !local_hash) return -1;
         int32_t i = (int32_t)local_hash[(uint32_t)(h & 255u)];
         while (i >= 0) {
@@ -282,23 +283,23 @@ struct LocalTypedefTable {
 };
 
 // Forward declarations for mutual recursion (bounded depth)
-static __device__ __noinline__ uint32_t parse_type_specifiers(
+static GPUCC_NOINLINE uint32_t parse_type_specifiers(
     TokCursor& cur, TuEnv& env, uint16_t& out_flags, uint16_t& out_align, int depth,
     const LocalTypedefTable* ltabs = nullptr, DeclAttrInfo* attr = nullptr);
-static __device__ __noinline__ uint32_t parse_declarator(
+static GPUCC_NOINLINE uint32_t parse_declarator(
     TokCursor& cur, TuEnv& env, uint32_t base_tid, uint32_t& out_name_tok, bool allow_abstract, int depth,
     const LocalTypedefTable* ltabs = nullptr,
     uint16_t* io_flags = nullptr, uint16_t* io_align = nullptr, DeclAttrInfo* io_attr = nullptr);
-static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
+static GPUCC_NOINLINE uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
     const LocalTypedefTable* ltabs = nullptr);
-static __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth);
-static __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
-static __device__ __noinline__ void emit_global_init(
+static GPUCC_NOINLINE int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth);
+static GPUCC_NOINLINE void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
+static GPUCC_NOINLINE void emit_global_init(
     TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
     uint8_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
-__device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env);
+GPUCC_INLINE uint32_t count_init_array_len(TokCursor cur, TuEnv& env);
 
-__device__ __forceinline__ void tu_upsert_cdata_item(
+GPUCC_INLINE void tu_upsert_cdata_item(
     TuEnv& env, uint32_t sid, uint32_t doff, uint32_t sz, uint32_t al, uint8_t vsec, bool is_new = false)
 {
     if (vsec < SEC_FIRST_CUSTOM || !env.cdata_items) return;
@@ -315,14 +316,14 @@ __device__ __forceinline__ void tu_upsert_cdata_item(
     }
 }
 
-__host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
+GPUCC_HD constexpr uint64_t decl_fnv1a_cstr(const char* s) {
     uint64_t h = 14695981039346656037ULL;
     while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
     return h;
 }
 
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
-__device__ inline void skip_gnu_attrs(
+GPUCC_INLINE void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
     uint32_t* asm_off = nullptr, uint32_t* asm_len = nullptr, DeclAttrInfo* attr = nullptr)
 {
@@ -506,7 +507,7 @@ __device__ inline void skip_gnu_attrs(
 }
 
 // Check if current token starts a type specifier / qualifier / storage class
-__device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, const LocalTypedefTable* ltabs = nullptr) {
+GPUCC_INLINE bool is_type_start(const TokCursor& cur, const TuEnv& env, const LocalTypedefTable* ltabs = nullptr) {
     uint8_t k = cur.kind();
     switch (k) {
         case TK_VOID: case TK_BOOL: case TK_CHAR_KW: case TK_SHORT: case TK_INT_KW:
@@ -530,11 +531,11 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
     }
 }
 
-static __device__ __noinline__ int64_t eval_const_expr_lt(
+static GPUCC_NOINLINE int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
 
 // Resolve the type of a C expression inside typeof(expr) or sizeof(expr) / alignof(expr)
-static __device__ __noinline__ uint32_t resolve_expr_type_id(
+static GPUCC_NOINLINE uint32_t resolve_expr_type_id(
     TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth)
 {
     if (depth > 24) return UINT32_MAX;
@@ -551,7 +552,7 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
         uint32_t q_pos = UINT32_MAX, c_pos = UINT32_MAX;
         int q_nest = 0;
         for (uint32_t p = tc.pos; p < end_p; p++) {
-            uint8_t k = __ldg(tc.kinds + p);
+            uint8_t k = gpu::load(tc.kinds + p);
             if (k == TK_LPAREN) pd++;
             else if (k == TK_RPAREN) { if (pd > 0) pd--; }
             else if (k == TK_LBRACE) bd++;
@@ -841,127 +842,26 @@ struct ConstEval {
     int        depth;
     const LocalTypedefTable* ltabs = nullptr;
     bool       failed = false;
-    uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64
+    uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64, 4=F32, 5=F64
 
-    __device__ static __forceinline__ uint8_t ce_int_lit_ct(uint64_t uv, uint16_t fl) {
-        bool is_u = (fl & TF_UNSIGNED) != 0;
-        bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-        if (is_l) return is_u ? 3 : 2;
-        if (is_u) return (uv > 0xFFFFFFFFULL) ? 3 : 1;
-        if (uv > 0x7FFFFFFFULL) {
-            if (uv > 0xFFFFFFFFULL || !(fl & TF_HEX)) return (uv > 0x7FFFFFFFFFFFFFFFULL) ? 3 : 2;
-            return 1;
-        }
-        return 0;
+    GPUCC_INLINE bool result_is_float() const { return last_ct >= gpu::constant::Float32; }
+    GPUCC_INLINE int64_t integer_value(int64_t v) const { return gpu::constant::as_integer(v, last_ct); }
+    GPUCC_INLINE bool truth_value(int64_t v) const { return gpu::constant::truth(v, last_ct); }
+
+    static GPUCC_INLINE uint8_t ce_int_lit_ct(uint64_t uv, uint16_t fl) {
+        return gpu::constant::int_lit_ct(uv, fl);
+    }
+    static GPUCC_INLINE uint8_t ce_enum_ct(int64_t ev) {
+        return gpu::constant::enum_ct(ev);
+    }
+    static GPUCC_INLINE void ce_apply_unary(uint8_t o, int64_t& v, uint8_t& ct) {
+        gpu::constant::apply_unary(o, v, ct);
+    }
+    static GPUCC_INLINE void ce_apply_binary(uint8_t o, int64_t& lhs, uint8_t& lct, int64_t rhs, uint8_t rct) {
+        gpu::constant::apply_binary(o, lhs, lct, rhs, rct);
     }
 
-    __device__ static __forceinline__ uint8_t ce_enum_ct(int64_t ev) {
-        if (ev >= -2147483648LL && ev <= 2147483647LL) return 0;
-        if (ev > 2147483647LL && ev <= 0xFFFFFFFFLL) return 1;
-        return 2;
-    }
-
-    __device__ static __forceinline__ void ce_apply_unary(uint8_t o, int64_t& v, uint8_t& ct) {
-        switch (o) {
-            case 30: break;
-            case 31:
-                if (ct == 0) v = (int64_t)(int32_t)(-(uint32_t)v);
-                else if (ct == 1) v = (int64_t)(uint32_t)(-(uint32_t)v);
-                else v = (int64_t)(-(uint64_t)v);
-                break;
-            case 32:
-                if (ct == 0) v = (int64_t)(int32_t)(~(uint32_t)v);
-                else if (ct == 1) v = (int64_t)(uint32_t)(~(uint32_t)v);
-                else v = ~v;
-                break;
-            case 33: v = (v == 0) ? 1 : 0; ct = 0; break;
-            case 34: v = (v != 0) ? 1 : 0; ct = 0; break;
-            case 35: v = (int8_t)v;  ct = 0; break;
-            case 36: v = (uint8_t)v; ct = 0; break;
-            case 37: v = (int16_t)v; ct = 0; break;
-            case 38: v = (uint16_t)v; ct = 0; break;
-            case 39: v = (int32_t)v; ct = 0; break;
-            case 40: v = (uint32_t)v; ct = 1; break;
-            case 41: ct = 2; break;
-            case 42: ct = 3; break;
-        }
-    }
-
-    __device__ static __forceinline__ void ce_apply_binary(uint8_t o, int64_t& lhs, uint8_t& lct, int64_t rhs, uint8_t rct) {
-        if (o == 7) { // <<
-            if (lct == 0) lhs = (int64_t)(int32_t)((uint32_t)lhs << (rhs & 31));
-            else if (lct == 1) lhs = (int64_t)(uint32_t)((uint32_t)lhs << (rhs & 31));
-            else lhs = (int64_t)((uint64_t)lhs << (rhs & 63));
-            return;
-        }
-        if (o == 8) { // >>
-            if (lct == 0) lhs = (int64_t)((int32_t)lhs >> (rhs & 31));
-            else if (lct == 1) lhs = (int64_t)((uint32_t)lhs >> (rhs & 31));
-            else if (lct == 2) lhs = lhs >> (rhs & 63);
-            else lhs = (int64_t)((uint64_t)lhs >> (rhs & 63));
-            return;
-        }
-        if (o == 18) { lhs = (lhs && rhs) ? 1 : 0; lct = 0; return; }
-        if (o == 19) { lhs = (lhs || rhs) ? 1 : 0; lct = 0; return; }
-        uint8_t ct = (lct > rct) ? lct : rct;
-        if (o == 2 || o == 5 || o == 6 || o == 15 || o == 16 || o == 17) {
-            uint64_t ul = (uint64_t)lhs, ur = (uint64_t)rhs, r = 0;
-            switch (o) {
-                case 2:  r = ul * ur; break;
-                case 5:  r = ul + ur; break;
-                case 6:  r = ul - ur; break;
-                case 15: r = ul & ur; break;
-                case 16: r = ul ^ ur; break;
-                case 17: r = ul | ur; break;
-            }
-            if (ct == 0) lhs = (int64_t)(int32_t)r;
-            else if (ct == 1) lhs = (int64_t)(uint32_t)r;
-            else lhs = (int64_t)r;
-            lct = ct;
-            return;
-        }
-        if (o == 3 || o == 4) { // / %
-            bool is_div = (o == 3);
-            if (ct == 0) {
-                int32_t l = (int32_t)lhs, r = (int32_t)rhs;
-                if (!r) lhs = 0;
-                else if (l == (-2147483647 - 1) && r == -1) lhs = is_div ? (-2147483647LL - 1LL) : 0;
-                else lhs = is_div ? (int64_t)(l / r) : (int64_t)(l % r);
-            } else if (ct == 1) {
-                uint32_t l = (uint32_t)lhs, r = (uint32_t)rhs;
-                lhs = r ? (int64_t)(is_div ? (l / r) : (l % r)) : 0;
-            } else if (ct == 2) {
-                int64_t l = lhs, r = rhs;
-                if (!r) lhs = 0;
-                else if (l == (-9223372036854775807LL - 1LL) && r == -1) lhs = is_div ? (-9223372036854775807LL - 1LL) : 0;
-                else lhs = is_div ? (l / r) : (l % r);
-            } else {
-                uint64_t l = (uint64_t)lhs, r = (uint64_t)rhs;
-                lhs = r ? (int64_t)(is_div ? (l / r) : (l % r)) : 0;
-            }
-            lct = ct;
-            return;
-        }
-        // Comparisons 9..14: < <= > >= == !=
-        bool res = false;
-        if (ct == 0) {
-            int32_t l = (int32_t)lhs, r = (int32_t)rhs;
-            switch (o) { case 9: res=l<r; break; case 10: res=l<=r; break; case 11: res=l>r; break; case 12: res=l>=r; break; case 13: res=l==r; break; case 14: res=l!=r; break; }
-        } else if (ct == 1) {
-            uint32_t l = (uint32_t)lhs, r = (uint32_t)rhs;
-            switch (o) { case 9: res=l<r; break; case 10: res=l<=r; break; case 11: res=l>r; break; case 12: res=l>=r; break; case 13: res=l==r; break; case 14: res=l!=r; break; }
-        } else if (ct == 2) {
-            int64_t l = lhs, r = rhs;
-            switch (o) { case 9: res=l<r; break; case 10: res=l<=r; break; case 11: res=l>r; break; case 12: res=l>=r; break; case 13: res=l==r; break; case 14: res=l!=r; break; }
-        } else {
-            uint64_t l = (uint64_t)lhs, r = (uint64_t)rhs;
-            switch (o) { case 9: res=l<r; break; case 10: res=l<=r; break; case 11: res=l>r; break; case 12: res=l>=r; break; case 13: res=l==r; break; case 14: res=l!=r; break; }
-        }
-        lhs = res ? 1 : 0;
-        lct = 0;
-    }
-
-    __device__ __noinline__ bool check_const_p_range(uint32_t arg_s, uint32_t arg_e, int cdep, int64_t* out_val = nullptr) {
+    GPUCC_NOINLINE bool check_const_p_range(uint32_t arg_s, uint32_t arg_e, int cdep, int64_t* out_val = nullptr) {
         if (cdep > 48 || arg_s >= arg_e || arg_e - arg_s > 16384) return false;
         while (arg_s + 1 < arg_e && cur.kinds[arg_s] == TK_LPAREN && cur.kinds[arg_e - 1] == TK_RPAREN) {
             int d = 0; bool enc = true;
@@ -1130,12 +1030,13 @@ struct ConstEval {
             TokCursor ec{cur.ts, arg_s, arg_e, cur.dscr};
             ConstEval cev{ec, env, depth + 1, ltabs};
             *out_val = cev.eval_cond();
+            if (cev.last_ct >= gpu::constant::Float32) *out_val = gpu::constant::truth(*out_val, cev.last_ct);
             if (ec.pos != arg_e || cev.failed) return false;
         }
         return true;
     }
 
-    __device__ int64_t eval_primary() {
+    GPUCC_INLINE int64_t eval_primary() {
         if (depth > 32) { last_ct = 0; return 0; }
         uint8_t k = cur.kind();
         if (k == TK_INT) {
@@ -1152,11 +1053,17 @@ struct ConstEval {
             return v;
         }
         if (k == TK_FLOAT) {
-            double dv = 0; uint64_t bits = cur.tok_val();
-            memcpy(&dv, &bits, 8);
+            int64_t v = gpu::constant::float_token(cur.tok_val(), cur.tok_flags(), last_ct);
             cur.pos++;
-            last_ct = 2;
-            return (int64_t)dv;
+            return v;
+        }
+        if (k == TK_BUILTIN_INF || k == TK_BUILTIN_NAN) {
+            bool single = cur.tok_len() == 14;
+            cur.pos++;
+            if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            last_ct = single ? gpu::constant::Float32 : gpu::constant::Float64;
+            if (single) return k == TK_BUILTIN_INF ? gpu::softfloat::F32::inf : gpu::softfloat::F32::nan;
+            return k == TK_BUILTIN_INF ? gpu::softfloat::F64::inf : gpu::softfloat::F64::nan;
         }
         if (k == TK_IDENT) {
             if (ltabs) {
@@ -1196,17 +1103,9 @@ struct ConstEval {
                 cur.match(TK_RPAREN);
                 int64_t v = eval_unary();
                 const TypeRec& t = env.types[cast_tid];
-                if (t.kind == TY_BOOL)      { last_ct = 0; return v != 0 ? 1 : 0; }
-                if (t.kind == TY_I8)        { last_ct = 0; return (int8_t)v; }
-                if (t.kind == TY_U8)        { last_ct = 0; return (uint8_t)v; }
-                if (t.kind == TY_I16)       { last_ct = 0; return (int16_t)v; }
-                if (t.kind == TY_U16)       { last_ct = 0; return (uint16_t)v; }
-                if (t.kind == TY_I32)       { last_ct = 0; return (int32_t)v; }
-                if (t.kind == TY_U32)       { last_ct = 1; return (uint32_t)v; }
-                if (t.kind == TY_I64)       { last_ct = 2; return v; }
-                if (t.kind == TY_U64 || t.kind == TY_PTR) { last_ct = 3; return v; }
-                if (t.kind == TY_ENUM)      { last_ct = (t.size >= 8) ? 2 : 0; return (t.size >= 8) ? v : (int32_t)v; }
-                last_ct = 2;
+                uint8_t op = gpu::constant::cast_op(t.kind, t.size);
+                if (op) ce_apply_unary(op, v, last_ct);
+                else { v = gpu::constant::as_integer(v, last_ct); last_ct = gpu::constant::I64; }
                 return v;
             }
             int64_t v = eval_cond();
@@ -1342,6 +1241,7 @@ struct ConstEval {
         if (k == TK_BUILTIN_CHOOSE_EXPR) {
             cur.pos++; cur.match(TK_LPAREN);
             int64_t cond = eval_cond();
+            cond = gpu::constant::truth(cond, last_ct);
             cur.match(TK_COMMA);
             int64_t v1 = eval_cond(); uint8_t ct1 = last_ct;
             cur.match(TK_COMMA);
@@ -1368,6 +1268,7 @@ struct ConstEval {
             cur.pos++;
             cur.match(TK_LPAREN);
             int64_t av = eval_cond();
+            av = gpu::constant::as_integer(av, last_ct);
             cur.match(TK_RPAREN);
             if (k == TK_BUILTIN_BSWAP16) {
                 uint16_t u = (uint16_t)av;
@@ -1391,21 +1292,21 @@ struct ConstEval {
             }
             last_ct = 0;
             uint32_t u32 = (uint32_t)av;
-            if (k == TK_BUILTIN_CLZ)        return u32 ? __clz((int)u32) : 32;
-            if (k == TK_BUILTIN_CLZLL)      return av ? __clzll((long long)(uint64_t)av) : 64;
-            if (k == TK_BUILTIN_CTZ)        return u32 ? (__ffs((int)u32) - 1) : 32;
-            if (k == TK_BUILTIN_CTZLL)      return av ? (__ffsll((long long)(uint64_t)av) - 1) : 64;
-            if (k == TK_BUILTIN_POPCOUNT)   return __popc((unsigned int)u32);
-            if (k == TK_BUILTIN_POPCOUNTLL) return __popcll((unsigned long long)(uint64_t)av);
-            if (k == TK_BUILTIN_FFS)        return __ffs((int)u32);
-            if (k == TK_BUILTIN_FFSLL)      return __ffsll((long long)(uint64_t)av);
+            if (k == TK_BUILTIN_CLZ)        return u32 ? gpu::leading_zeros((int)u32) : 32;
+            if (k == TK_BUILTIN_CLZLL)      return av ? gpu::leading_zeros((long long)(uint64_t)av) : 64;
+            if (k == TK_BUILTIN_CTZ)        return u32 ? (gpu::first_set((int)u32) - 1) : 32;
+            if (k == TK_BUILTIN_CTZLL)      return av ? (gpu::first_set((long long)(uint64_t)av) - 1) : 64;
+            if (k == TK_BUILTIN_POPCOUNT)   return gpu::popcount((unsigned int)u32);
+            if (k == TK_BUILTIN_POPCOUNTLL) return gpu::popcount((unsigned long long)(uint64_t)av);
+            if (k == TK_BUILTIN_FFS)        return gpu::first_set((int)u32);
+            if (k == TK_BUILTIN_FFSLL)      return gpu::first_set((long long)(uint64_t)av);
         }
         failed = true;
         last_ct = 0;
         return 0;
     }
 
-    __device__ int64_t eval_unary() {
+    GPUCC_INLINE int64_t eval_unary() {
         uint8_t k = cur.kind();
         if (k == TK_PLUS)  { cur.pos++; return eval_unary(); }
         if (k == TK_MINUS) { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(31, v, last_ct); return v; }
@@ -1415,34 +1316,13 @@ struct ConstEval {
         return eval_primary();
     }
 
-    __device__ int64_t eval_prec(int min_prec) {
+    GPUCC_INLINE int64_t eval_prec(int min_prec) {
         int64_t lhs = eval_unary();
         uint8_t lct = last_ct;
         while (cur.pos < cur.end) {
             uint8_t op = cur.kind();
-            int prec = 0;
-            uint8_t bop = 0;
-            switch (op) {
-                case TK_STAR:    prec = 10; bop = 2;  break;
-                case TK_SLASH:   prec = 10; bop = 3;  break;
-                case TK_PERCENT: prec = 10; bop = 4;  break;
-                case TK_PLUS:    prec = 9;  bop = 5;  break;
-                case TK_MINUS:   prec = 9;  bop = 6;  break;
-                case TK_SHL:     prec = 8;  bop = 7;  break;
-                case TK_SHR:     prec = 8;  bop = 8;  break;
-                case TK_LT:      prec = 7;  bop = 9;  break;
-                case TK_LE:      prec = 7;  bop = 10; break;
-                case TK_GT:      prec = 7;  bop = 11; break;
-                case TK_GE:      prec = 7;  bop = 12; break;
-                case TK_EQ:      prec = 6;  bop = 13; break;
-                case TK_NE:      prec = 6;  bop = 14; break;
-                case TK_AMP:     prec = 5;  bop = 15; break;
-                case TK_CARET:   prec = 4;  bop = 16; break;
-                case TK_PIPE:    prec = 3;  bop = 17; break;
-                case TK_LAND:    prec = 2;  bop = 18; break;
-                case TK_LOR:     prec = 1;  bop = 19; break;
-                default: prec = 0; break;
-            }
+            uint8_t bop = gpu::constant::binary_op(op);
+            int prec = gpu::constant::precedence(bop);
             if (prec == 0 || prec < min_prec) break;
             cur.pos++;
             int64_t rhs = eval_prec(prec + 1);
@@ -1455,7 +1335,7 @@ struct ConstEval {
 
     // Zero-stack inline wrapper for 95% of integer constants (`0`, `-1`, `ENUM`, `A|B`, `1U<<k`, `128*1000`)!
     // Calls __noinline__ try_fast_eval_int_const_full ONLY for complex multi-op/paren expressions!
-    __device__ __forceinline__ bool try_fast_eval_int_const(int64_t& out_val, bool allow_smem = true) {
+    GPUCC_INLINE bool try_fast_eval_int_const(int64_t& out_val, bool allow_smem = true) {
         const uint8_t*  kinds = cur.kinds;
         const uint64_t* tvals = cur.vals;
         uint32_t pos = cur.pos;
@@ -1466,17 +1346,17 @@ struct ConstEval {
                    kt == TK_RPAREN || kt == TK_COLON || kt == TK_EOF;
         };
         auto eval_atom = [&](uint32_t p, int64_t& v, uint8_t& ct) -> bool {
-            uint8_t ak = __ldg(kinds + p);
+            uint8_t ak = gpu::load(kinds + p);
             if (ak == TK_INT) {
-                uint64_t uv = __ldg(tvals + p);
+                uint64_t uv = gpu::load(tvals + p);
                 v = (int64_t)uv;
-                ct = ce_int_lit_ct(uv, __ldg(cur.ts->d_flags + p));
+                ct = ce_int_lit_ct(uv, gpu::load(cur.ts->d_flags + p));
                 return true;
             }
-            if (ak == TK_CHAR) { v = (int64_t)__ldg(tvals + p); ct = 0; return true; }
+            if (ak == TK_CHAR) { v = (int64_t)gpu::load(tvals + p); ct = 0; return true; }
             if (ak == TK_IDENT) {
-                int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, __ldg(tvals + p),
-                                          cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
+                int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, gpu::load(tvals + p),
+                                          cur.src + gpu::load(cur.offs + p), gpu::load(cur.lens + p));
                 if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) {
                     v = env.syms[sid].val;
                     ct = ce_enum_ct(v);
@@ -1485,16 +1365,16 @@ struct ConstEval {
             }
             return false;
         };
-        uint8_t k0 = __ldg(kinds + pos);
+        uint8_t k0 = gpu::load(kinds + pos);
         // 1-token or simple 3-token `A op B` (or chained `A | B | C`!)
         if (k0 == TK_INT || k0 == TK_CHAR || k0 == TK_IDENT) {
-            uint8_t k1 = (pos + 1u < end) ? __ldg(kinds + pos + 1u) : TK_EOF;
+            uint8_t k1 = (pos + 1u < end) ? gpu::load(kinds + pos + 1u) : TK_EOF;
             int64_t v0 = 0; uint8_t ct0 = 0;
             if (is_term(k1)) {
                 if (eval_atom(pos, v0, ct0)) { out_val = v0; last_ct = ct0; cur.pos = pos + 1u; return true; }
             } else if ((k1 == TK_PIPE || k1 == TK_AMP || k1 == TK_CARET || k1 == TK_SHL || k1 == TK_SHR ||
                         k1 == TK_PLUS || k1 == TK_MINUS || k1 == TK_STAR || k1 == TK_SLASH) &&
-                       pos + 2u < end && is_term((pos + 3u < end) ? __ldg(kinds + pos + 3u) : TK_EOF)) {
+                       pos + 2u < end && is_term((pos + 3u < end) ? gpu::load(kinds + pos + 3u) : TK_EOF)) {
                 int64_t v1 = 0; uint8_t ct1 = 0;
                 if (eval_atom(pos, v0, ct0) && eval_atom(pos + 2u, v1, ct1)) {
                     uint8_t bop = (k1 == TK_STAR) ? 2 : (k1 == TK_SLASH) ? 3 :
@@ -1512,19 +1392,19 @@ struct ConstEval {
                     uint32_t q = pos + 1u;
                     int64_t acc = v0; uint8_t act = ct0;
                     bool ok_or = true;
-                    while (q < end && __ldg(kinds + q) == TK_PIPE) {
+                    while (q < end && gpu::load(kinds + q) == TK_PIPE) {
                         int64_t vn = 0; uint8_t ctn = 0;
                         if (q + 1u >= end || !eval_atom(q + 1u, vn, ctn)) { ok_or = false; break; }
                         ce_apply_binary(17, acc, act, vn, ctn);
                         q += 2u;
                     }
-                    if (ok_or && is_term((q < end) ? __ldg(kinds + q) : TK_EOF)) {
+                    if (ok_or && is_term((q < end) ? gpu::load(kinds + q) : TK_EOF)) {
                         out_val = acc; last_ct = act; cur.pos = q; return true;
                     }
                 }
             }
         } else if ((k0 == TK_MINUS || k0 == TK_TILDE || k0 == TK_BANG) && pos + 1u < end) {
-            uint8_t k2 = (pos + 2u < end) ? __ldg(kinds + pos + 2u) : TK_EOF;
+            uint8_t k2 = (pos + 2u < end) ? gpu::load(kinds + pos + 2u) : TK_EOF;
             int64_t v0 = 0; uint8_t ct0 = 0;
             if (is_term(k2) && eval_atom(pos + 1u, v0, ct0)) {
                 uint8_t uop = (k0 == TK_MINUS) ? 31 : ((k0 == TK_TILDE) ? 32 : 33);
@@ -1538,7 +1418,7 @@ struct ConstEval {
     }
 
     // Zero-recursion iterative fast-path for complex integer constant expressions (e.g. Linux HWEIGHT64/bitmasks)!
-    __device__ __noinline__ bool try_fast_eval_int_const_full(int64_t& out_val, bool allow_smem = true) {
+    GPUCC_NOINLINE bool try_fast_eval_int_const_full(int64_t& out_val, bool allow_smem = true) {
         const uint8_t*  kinds = cur.kinds;
         const uint64_t* tvals = cur.vals;
         uint32_t pos = cur.pos;
@@ -1562,24 +1442,8 @@ struct ConstEval {
         // Op codes in ops[]:
         //   1 = '('
         //   2..19 = binary ops
-        //   30..42 = unary ops (prec 11, right-assoc):
-        //     30=U+, 31=U-, 32=U~, 33=U!, 34=BOOL, 35=I8, 36=U8, 37=I16, 38=U16, 39=I32, 40=U32, 41=I64, 42=U64
-        auto op_prec = [](uint8_t o) -> int {
-            if (o >= 30) return 11;
-            switch (o) {
-                case 2: case 3: case 4: return 10; // * / %
-                case 5: case 6:         return 9;  // + -
-                case 7: case 8:         return 8;  // << >>
-                case 9: case 10: case 11: case 12: return 7; // < <= > >=
-                case 13: case 14:       return 6;  // == !=
-                case 15:                return 5;  // &
-                case 16:                return 4;  // ^
-                case 17:                return 3;  // |
-                case 18:                return 2;  // &&
-                case 19:                return 1;  // ||
-                default:                return 0;
-            }
-        };
+        //   30..44 = unary ops (prec 11, right-assoc):
+        //     30=U+, 31=U-, 32=U~, 33=U!, 34=BOOL, 35=I8, 36=U8, 37=I16, 38=U16, 39=I32, 40=U32, 41=I64, 42=U64, 43=F32, 44=F64
         auto apply_top = [&]() -> bool {
             uint8_t o = ops[--osp];
             if (o >= 30) {
@@ -1595,14 +1459,12 @@ struct ConstEval {
         };
 
         while (pos < end) {
-            uint8_t k = __ldg(kinds + pos);
+            uint8_t k = gpu::load(kinds + pos);
             if (expect_val) {
                 if (k == TK_FLOAT) {
                     if (vsp >= 62) { cur.pos = save_pos; return false; }
-                    double dv = 0; uint64_t bits = __ldg(tvals + pos);
-                    memcpy(&dv, &bits, 8);
-                    vals[vsp] = (int64_t)dv;
-                    vct[vsp]  = 2;
+                    uint16_t flags = cur.ts->d_flags ? gpu::load(cur.ts->d_flags + pos) : 0;
+                    vals[vsp] = gpu::constant::float_token(gpu::load(tvals + pos), flags, vct[vsp]);
                     vsp++;
                     pos++;
                     expect_val = false;
@@ -1610,9 +1472,9 @@ struct ConstEval {
                 }
                 if (k == TK_INT) {
                     if (vsp >= 62) { cur.pos = save_pos; return false; }
-                    uint64_t uv = __ldg(tvals + pos);
+                    uint64_t uv = gpu::load(tvals + pos);
                     vals[vsp] = (int64_t)uv;
-                    vct[vsp]  = ce_int_lit_ct(uv, __ldg(cur.ts->d_flags + pos));
+                    vct[vsp]  = ce_int_lit_ct(uv, gpu::load(cur.ts->d_flags + pos));
                     vsp++;
                     pos++;
                     expect_val = false;
@@ -1620,15 +1482,15 @@ struct ConstEval {
                 }
                 if (k == TK_CHAR) {
                     if (vsp >= 62) { cur.pos = save_pos; return false; }
-                    vals[vsp] = (int64_t)__ldg(tvals + pos);
+                    vals[vsp] = (int64_t)gpu::load(tvals + pos);
                     vct[vsp]  = 0;
                     vsp++;
                     pos++;
                     expect_val = false;
                     continue;
                 }
-                if (k == TK_IDENT && (pos + 1 >= end || __ldg(kinds + pos + 1) != TK_LPAREN)) {
-                    uint64_t eh = __ldg(tvals + pos);
+                if (k == TK_IDENT && (pos + 1 >= end || gpu::load(kinds + pos + 1) != TK_LPAREN)) {
+                    uint64_t eh = gpu::load(tvals + pos);
                     if (eh == last_ev_h && last_ev_h != 0) {
                         if (vsp >= 62) { cur.pos = save_pos; return false; }
                         vals[vsp] = last_ev_val;
@@ -1638,7 +1500,7 @@ struct ConstEval {
                         expect_val = false;
                         continue;
                     }
-                    int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, eh, cur.src + __ldg(cur.offs + pos), __ldg(cur.lens + pos));
+                    int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, eh, cur.src + gpu::load(cur.offs + pos), gpu::load(cur.lens + pos));
                     if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) {
                         if (vsp >= 62) { cur.pos = save_pos; return false; }
                         last_ev_h = eh;
@@ -1654,13 +1516,13 @@ struct ConstEval {
                     return false;
                 }
                 if (k == TK_SIZEOF && pos + 7 < end &&
-                    __ldg(kinds + pos + 1) == TK_LPAREN &&
-                    __ldg(kinds + pos + 2) == TK_STRUCT && __ldg(kinds + pos + 3) == TK_LBRACE &&
-                    __ldg(kinds + pos + 4) == TK_INT_KW && __ldg(kinds + pos + 5) == TK_COLON &&
-                    __ldg(kinds + pos + 6) == TK_LPAREN && __ldg(kinds + pos + 7) == TK_MINUS) {
+                    gpu::load(kinds + pos + 1) == TK_LPAREN &&
+                    gpu::load(kinds + pos + 2) == TK_STRUCT && gpu::load(kinds + pos + 3) == TK_LBRACE &&
+                    gpu::load(kinds + pos + 4) == TK_INT_KW && gpu::load(kinds + pos + 5) == TK_COLON &&
+                    gpu::load(kinds + pos + 6) == TK_LPAREN && gpu::load(kinds + pos + 7) == TK_MINUS) {
                     // O(1) BUILD_BUG_ON_ZERO fast-path inside integer constant expressions (e.g. Linux HWEIGHT)!
-                    uint32_t rb = cur.ts->d_match ? __ldg(cur.ts->d_match + pos + 3) : UINT32_MAX;
-                    if (rb != UINT32_MAX && rb + 1 < end && __ldg(kinds + rb + 1) == TK_RPAREN) {
+                    uint32_t rb = cur.ts->d_match ? gpu::load(cur.ts->d_match + pos + 3) : UINT32_MAX;
+                    if (rb != UINT32_MAX && rb + 1 < end && gpu::load(kinds + rb + 1) == TK_RPAREN) {
                         if (vsp >= 62) { cur.pos = save_pos; return false; }
                         vals[vsp] = 0;
                         vct[vsp]  = 3; // size_t
@@ -1671,20 +1533,20 @@ struct ConstEval {
                     }
                 }
                 if (k == TK_LPAREN) {
-                    // O(1) exact __const_hweight64(W) recognizer -> __popcll(W) (crushes Linux core.c 188ms -> 0.3ms!)
+                    // O(1) exact __const_hweight64(W) recognizer -> gpu::popcount(W) (crushes Linux core.c 188ms -> 0.3ms!)
                     if (pos + 24 < end &&
-                        __ldg(kinds + pos + 1) == TK_LPAREN && __ldg(kinds + pos + 2) == TK_LPAREN &&
-                        __ldg(kinds + pos + 3) == TK_LPAREN && __ldg(kinds + pos + 4) == TK_LPAREN &&
-                        __ldg(kinds + pos + 5) == TK_UNSIGNED && __ldg(kinds + pos + 6) == TK_INT_KW &&
-                        __ldg(kinds + pos + 7) == TK_RPAREN && __ldg(kinds + pos + 8) == TK_LPAREN &&
-                        __ldg(kinds + pos + 9) == TK_LPAREN && __ldg(kinds + pos + 10) == TK_BANG &&
-                        __ldg(kinds + pos + 11) == TK_BANG && __ldg(kinds + pos + 12) == TK_LPAREN &&
-                        __ldg(kinds + pos + 13) == TK_LPAREN) {
+                        gpu::load(kinds + pos + 1) == TK_LPAREN && gpu::load(kinds + pos + 2) == TK_LPAREN &&
+                        gpu::load(kinds + pos + 3) == TK_LPAREN && gpu::load(kinds + pos + 4) == TK_LPAREN &&
+                        gpu::load(kinds + pos + 5) == TK_UNSIGNED && gpu::load(kinds + pos + 6) == TK_INT_KW &&
+                        gpu::load(kinds + pos + 7) == TK_RPAREN && gpu::load(kinds + pos + 8) == TK_LPAREN &&
+                        gpu::load(kinds + pos + 9) == TK_LPAREN && gpu::load(kinds + pos + 10) == TK_BANG &&
+                        gpu::load(kinds + pos + 11) == TK_BANG && gpu::load(kinds + pos + 12) == TK_LPAREN &&
+                        gpu::load(kinds + pos + 13) == TK_LPAREN) {
                         uint32_t ws = pos + 14;
                         uint32_t q = ws;
                         int pd = 1;
                         while (q < end && q - ws < 256u && pd > 0) {
-                            uint8_t qk = __ldg(kinds + q);
+                            uint8_t qk = gpu::load(kinds + q);
                             if (qk == TK_LPAREN) pd++;
                             else if (qk == TK_RPAREN) pd--;
                             q++;
@@ -1694,28 +1556,28 @@ struct ConstEval {
                             uint32_t wlen = we - ws;
                             uint32_t hw_end = pos + 64u * wlen + 1421u;
                             if (we + 9 < end && hw_end <= end &&
-                                __ldg(kinds + we + 1) == TK_AMP && __ldg(kinds + we + 2) == TK_LPAREN &&
-                                __ldg(kinds + we + 3) == TK_INT && __ldg(tvals + we + 3) == 1ULL &&
-                                __ldg(kinds + we + 4) == TK_SHL && __ldg(kinds + we + 5) == TK_INT &&
-                                __ldg(tvals + we + 5) == 0ULL && __ldg(kinds + we + 6) == TK_RPAREN &&
-                                __ldg(kinds + we + 7) == TK_RPAREN && __ldg(kinds + we + 8) == TK_RPAREN &&
-                                __ldg(kinds + we + 9) == TK_PLUS &&
-                                __ldg(kinds + hw_end - 23) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 22) == TK_SHR && __ldg(kinds + hw_end - 21) == TK_INT && __ldg(tvals + hw_end - 21) == 32ULL &&
-                                __ldg(kinds + hw_end - 20) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 19) == TK_SHR && __ldg(kinds + hw_end - 18) == TK_INT && __ldg(tvals + hw_end - 18) == 16ULL &&
-                                __ldg(kinds + hw_end - 17) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 16) == TK_SHR && __ldg(kinds + hw_end - 15) == TK_INT && __ldg(tvals + hw_end - 15) == 8ULL &&
-                                __ldg(kinds + hw_end - 14) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 13) == TK_AMP && __ldg(kinds + hw_end - 12) == TK_LPAREN &&
-                                __ldg(kinds + hw_end - 11) == TK_INT && __ldg(tvals + hw_end - 11) == 1ULL &&
-                                __ldg(kinds + hw_end - 10) == TK_SHL && __ldg(kinds + hw_end - 9) == TK_INT && __ldg(tvals + hw_end - 9) == 7ULL &&
-                                __ldg(kinds + hw_end - 8) == TK_RPAREN && __ldg(kinds + hw_end - 7) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 6) == TK_RPAREN && __ldg(kinds + hw_end - 5) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 4) == TK_RPAREN && __ldg(kinds + hw_end - 3) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 2) == TK_RPAREN && __ldg(kinds + hw_end - 1) == TK_RPAREN &&
-                                __ldg(kinds + hw_end - 23 - wlen) == __ldg(kinds + ws) &&
-                                __ldg(kinds + hw_end - 24) == __ldg(kinds + we - 1)) {
+                                gpu::load(kinds + we + 1) == TK_AMP && gpu::load(kinds + we + 2) == TK_LPAREN &&
+                                gpu::load(kinds + we + 3) == TK_INT && gpu::load(tvals + we + 3) == 1ULL &&
+                                gpu::load(kinds + we + 4) == TK_SHL && gpu::load(kinds + we + 5) == TK_INT &&
+                                gpu::load(tvals + we + 5) == 0ULL && gpu::load(kinds + we + 6) == TK_RPAREN &&
+                                gpu::load(kinds + we + 7) == TK_RPAREN && gpu::load(kinds + we + 8) == TK_RPAREN &&
+                                gpu::load(kinds + we + 9) == TK_PLUS &&
+                                gpu::load(kinds + hw_end - 23) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 22) == TK_SHR && gpu::load(kinds + hw_end - 21) == TK_INT && gpu::load(tvals + hw_end - 21) == 32ULL &&
+                                gpu::load(kinds + hw_end - 20) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 19) == TK_SHR && gpu::load(kinds + hw_end - 18) == TK_INT && gpu::load(tvals + hw_end - 18) == 16ULL &&
+                                gpu::load(kinds + hw_end - 17) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 16) == TK_SHR && gpu::load(kinds + hw_end - 15) == TK_INT && gpu::load(tvals + hw_end - 15) == 8ULL &&
+                                gpu::load(kinds + hw_end - 14) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 13) == TK_AMP && gpu::load(kinds + hw_end - 12) == TK_LPAREN &&
+                                gpu::load(kinds + hw_end - 11) == TK_INT && gpu::load(tvals + hw_end - 11) == 1ULL &&
+                                gpu::load(kinds + hw_end - 10) == TK_SHL && gpu::load(kinds + hw_end - 9) == TK_INT && gpu::load(tvals + hw_end - 9) == 7ULL &&
+                                gpu::load(kinds + hw_end - 8) == TK_RPAREN && gpu::load(kinds + hw_end - 7) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 6) == TK_RPAREN && gpu::load(kinds + hw_end - 5) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 4) == TK_RPAREN && gpu::load(kinds + hw_end - 3) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 2) == TK_RPAREN && gpu::load(kinds + hw_end - 1) == TK_RPAREN &&
+                                gpu::load(kinds + hw_end - 23 - wlen) == gpu::load(kinds + ws) &&
+                                gpu::load(kinds + hw_end - 24) == gpu::load(kinds + we - 1)) {
                                 TokCursor wc{cur.ts, ws, we, cur.dscr};
                                 ConstEval wev{wc, env, depth + 1, ltabs};
                                 int64_t wv = 0;
@@ -1724,7 +1586,7 @@ struct ConstEval {
                                     wv = wev.eval_prec(1);
                                 }
                                 if (wc.pos == we && vsp < 62) {
-                                    vals[vsp] = (int64_t)__popcll((unsigned long long)wv);
+                                    vals[vsp] = (int64_t)gpu::popcount((unsigned long long)wv);
                                     vct[vsp]  = 1;
                                     vsp++;
                                     pos = hw_end;
@@ -1735,9 +1597,9 @@ struct ConstEval {
                         }
                     }
 
-                    uint8_t nk = (pos + 1 < end) ? __ldg(kinds + pos + 1) : TK_EOF;
-                    if (nk == TK_IDENT && pos + 2 < end && __ldg(kinds + pos + 2) == TK_RPAREN) {
-                        uint64_t th = __ldg(tvals + pos + 1);
+                    uint8_t nk = (pos + 1 < end) ? gpu::load(kinds + pos + 1) : TK_EOF;
+                    if (nk == TK_IDENT && pos + 2 < end && gpu::load(kinds + pos + 2) == TK_RPAREN) {
+                        uint64_t th = gpu::load(tvals + pos + 1);
                         if (th == last_td_h && last_td_op != 0) {
                             if (osp >= 62) { cur.pos = save_pos; return false; }
                             ops[osp++] = last_td_op;
@@ -1745,17 +1607,10 @@ struct ConstEval {
                             continue;
                         }
                         uint32_t td_tid = 0;
-                        if (tu_lookup_typedef_tid(env, cur.src, th, cur.src + __ldg(cur.offs + pos + 1), __ldg(cur.lens + pos + 1), td_tid)) {
+                        if (tu_lookup_typedef_tid(env, cur.src, th, cur.src + gpu::load(cur.offs + pos + 1), gpu::load(cur.lens + pos + 1), td_tid)) {
                             const TypeRec& ct = env.types[td_tid];
-                            if (ty_is_int(ct)) {
-                                uint8_t cop = (ct.kind == TY_BOOL) ? 34 :
-                                              (ct.kind == TY_I8)   ? 35 :
-                                              (ct.kind == TY_U8)   ? 36 :
-                                              (ct.kind == TY_I16)  ? 37 :
-                                              (ct.kind == TY_U16)  ? 38 :
-                                              (ct.kind == TY_I32)  ? 39 :
-                                              (ct.kind == TY_U32)  ? 40 :
-                                              (ct.kind == TY_U64)  ? 42 : 41;
+                            uint8_t cop = gpu::constant::cast_op(ct.kind, ct.size);
+                            if (cop) {
                                 if (osp >= 62) { cur.pos = save_pos; return false; }
                                 last_td_h = th;
                                 last_td_op = cop;
@@ -1765,30 +1620,10 @@ struct ConstEval {
                             }
                         }
                     }
-                    if (nk == TK_UNSIGNED || nk == TK_SIGNED || nk == TK_INT_KW || nk == TK_LONG ||
-                        nk == TK_SHORT || nk == TK_CHAR_KW || nk == TK_BOOL || nk == TK_CONST || nk == TK_VOLATILE) {
-                        uint32_t q = pos + 1;
-                        bool is_u = false, is_sig = false, is_b = false, is_c = false, is_s = false, is_l = false, ok_c = true;
-                        while (q < end) {
-                            uint8_t ck = __ldg(kinds + q);
-                            if (ck == TK_RPAREN) break;
-                            if (ck == TK_UNSIGNED) is_u = true;
-                            else if (ck == TK_SIGNED) is_sig = true;
-                            else if (ck == TK_INT_KW || ck == TK_CONST || ck == TK_VOLATILE) {}
-                            else if (ck == TK_BOOL) is_b = true;
-                            else if (ck == TK_CHAR_KW) is_c = true;
-                            else if (ck == TK_SHORT) is_s = true;
-                            else if (ck == TK_LONG) is_l = true;
-                            else { ok_c = false; break; }
-                            q++;
-                        }
-                        if (!ok_c || q >= end || __ldg(kinds + q) != TK_RPAREN) {
-                            cur.pos = save_pos; return false;
-                        }
-                        uint8_t cop = is_b ? 34 : (is_c ? ((is_u || (!is_sig && (env.compile_flags & CF_UNSIGNED_CHAR))) ? 36 : 35) : (is_s ? (is_u ? 38 : 37) : (is_l ? (is_u ? 42 : 41) : (is_u ? 40 : 39))));
+                    uint8_t cast = gpu::constant::builtin_cast(kinds, pos, end, env.compile_flags);
+                    if (cast) {
                         if (osp >= 62) { cur.pos = save_pos; return false; }
-                        ops[osp++] = cop;
-                        pos = q + 1;
+                        ops[osp++] = cast;
                         continue;
                     }
                     if (osp >= 62) { cur.pos = save_pos; return false; }
@@ -1804,7 +1639,7 @@ struct ConstEval {
                     continue;
                 }
                 if (k == TK_EXTENSION) { pos++; continue; }
-                // Any non-pure-int primary (non-enum ident, sizeof, builtin, float, etc.) -> fallback cleanly
+                // Non-enum names, sizeof and builtins require the general parser.
                 cur.pos = save_pos;
                 return false;
             } else {
@@ -1819,31 +1654,10 @@ struct ConstEval {
                     pos++;
                     continue;
                 }
-                uint8_t bop = 0;
-                switch (k) {
-                    case TK_STAR:    bop = 2;  break;
-                    case TK_SLASH:   bop = 3;  break;
-                    case TK_PERCENT: bop = 4;  break;
-                    case TK_PLUS:    bop = 5;  break;
-                    case TK_MINUS:   bop = 6;  break;
-                    case TK_SHL:     bop = 7;  break;
-                    case TK_SHR:     bop = 8;  break;
-                    case TK_LT:      bop = 9;  break;
-                    case TK_LE:      bop = 10; break;
-                    case TK_GT:      bop = 11; break;
-                    case TK_GE:      bop = 12; break;
-                    case TK_EQ:      bop = 13; break;
-                    case TK_NE:      bop = 14; break;
-                    case TK_AMP:     bop = 15; break;
-                    case TK_CARET:   bop = 16; break;
-                    case TK_PIPE:    bop = 17; break;
-                    case TK_LAND:    bop = 18; break;
-                    case TK_LOR:     bop = 19; break;
-                    default:         bop = 0;  break;
-                }
+                uint8_t bop = gpu::constant::binary_op(k);
                 if (bop != 0) {
-                    int pr = op_prec(bop);
-                    while (osp > 0 && ops[osp - 1] != 1 && op_prec(ops[osp - 1]) >= pr) {
+                    int pr = gpu::constant::precedence(bop);
+                    while (osp > 0 && ops[osp - 1] != 1 && gpu::constant::precedence(ops[osp - 1]) >= pr) {
                         if (!apply_top()) { cur.pos = save_pos; return false; }
                     }
                     if (osp >= 62) { cur.pos = save_pos; return false; }
@@ -1867,12 +1681,12 @@ struct ConstEval {
         return true;
     }
 
-    __device__ __forceinline__ void skip_ternary_tokens(bool stop_at_colon) {
+    GPUCC_INLINE void skip_ternary_tokens(bool stop_at_colon) {
         const uint8_t* kinds = cur.kinds;
         uint32_t p = cur.pos, end = cur.end;
         int pd = 0, qd = 0;
         while (p < end) {
-            uint8_t k = __ldg(kinds + p);
+            uint8_t k = gpu::load(kinds + p);
             if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) { pd++; p++; continue; }
             if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) {
                 if (pd == 0) break;
@@ -1891,7 +1705,7 @@ struct ConstEval {
         cur.pos = p;
     }
 
-    __device__ int64_t eval_cond() {
+    GPUCC_INLINE int64_t eval_cond() {
         // O(1) fast-path for Linux `const_ilog2(n)`:
         // `(n) < 2 ? 0 : (n) & (1ULL << 63) ? 63 : ... : 1` -> evaluates `n` ONCE + __clzll (~750x faster!)
         {
@@ -1902,35 +1716,35 @@ struct ConstEval {
             int pd = 0;
             uint32_t p_lt = 0u;
             for (uint32_t p = p0; p < slim; p++) {
-                uint8_t k = __ldg(kinds + p);
+                uint8_t k = gpu::load(kinds + p);
                 if (k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE) pd++;
                 else if (k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE) { if (pd == 0) break; pd--; }
                 else if (pd == 0 && k == TK_LT) { p_lt = p; break; }
                 else if (pd == 0 && (k == TK_QUEST || k == TK_COLON || k == TK_COMMA || k == TK_SEMI)) break;
             }
             if (p_lt > p0 && p_lt + 5u < end &&
-                __ldg(kinds + p_lt + 1u) == TK_INT && __ldg(tvals + p_lt + 1u) == 2ULL &&
-                __ldg(kinds + p_lt + 2u) == TK_QUEST &&
-                __ldg(kinds + p_lt + 3u) == TK_INT && __ldg(tvals + p_lt + 3u) == 0ULL &&
-                __ldg(kinds + p_lt + 4u) == TK_COLON) {
+                gpu::load(kinds + p_lt + 1u) == TK_INT && gpu::load(tvals + p_lt + 1u) == 2ULL &&
+                gpu::load(kinds + p_lt + 2u) == TK_QUEST &&
+                gpu::load(kinds + p_lt + 3u) == TK_INT && gpu::load(tvals + p_lt + 3u) == 0ULL &&
+                gpu::load(kinds + p_lt + 4u) == TK_COLON) {
                 uint32_t nlen = p_lt - p0;
                 uint32_t p2 = p_lt + 5u;
                 if (p2 + nlen + 9u < end &&
-                    __ldg(kinds + p2 + nlen + 0u) == TK_AMP &&
-                    __ldg(kinds + p2 + nlen + 1u) == TK_LPAREN &&
-                    __ldg(kinds + p2 + nlen + 2u) == TK_INT && __ldg(tvals + p2 + nlen + 2u) == 1ULL &&
-                    __ldg(kinds + p2 + nlen + 3u) == TK_SHL &&
-                    __ldg(kinds + p2 + nlen + 4u) == TK_INT && __ldg(tvals + p2 + nlen + 4u) == 63ULL &&
-                    __ldg(kinds + p2 + nlen + 5u) == TK_RPAREN &&
-                    __ldg(kinds + p2 + nlen + 6u) == TK_QUEST &&
-                    __ldg(kinds + p2 + nlen + 7u) == TK_INT && __ldg(tvals + p2 + nlen + 7u) == 63ULL &&
-                    __ldg(kinds + p2 + nlen + 8u) == TK_COLON) {
+                    gpu::load(kinds + p2 + nlen + 0u) == TK_AMP &&
+                    gpu::load(kinds + p2 + nlen + 1u) == TK_LPAREN &&
+                    gpu::load(kinds + p2 + nlen + 2u) == TK_INT && gpu::load(tvals + p2 + nlen + 2u) == 1ULL &&
+                    gpu::load(kinds + p2 + nlen + 3u) == TK_SHL &&
+                    gpu::load(kinds + p2 + nlen + 4u) == TK_INT && gpu::load(tvals + p2 + nlen + 4u) == 63ULL &&
+                    gpu::load(kinds + p2 + nlen + 5u) == TK_RPAREN &&
+                    gpu::load(kinds + p2 + nlen + 6u) == TK_QUEST &&
+                    gpu::load(kinds + p2 + nlen + 7u) == TK_INT && gpu::load(tvals + p2 + nlen + 7u) == 63ULL &&
+                    gpu::load(kinds + p2 + nlen + 8u) == TK_COLON) {
                     bool same = true;
                     for (uint32_t j = 0; j < nlen; j++) {
-                        uint8_t kj = __ldg(kinds + p0 + j);
-                        if (kj != __ldg(kinds + p2 + j)) { same = false; break; }
+                        uint8_t kj = gpu::load(kinds + p0 + j);
+                        if (kj != gpu::load(kinds + p2 + j)) { same = false; break; }
                         if ((kj == TK_IDENT || kj == TK_INT || kj == TK_CHAR) &&
-                            __ldg(tvals + p0 + j) != __ldg(tvals + p2 + j)) {
+                            gpu::load(tvals + p0 + j) != gpu::load(tvals + p2 + j)) {
                             same = false; break;
                         }
                     }
@@ -1939,7 +1753,7 @@ struct ConstEval {
                         ConstEval nev{ncur, env, depth + 1, ltabs};
                         int64_t nv = nev.eval_cond();
                         uint64_t uv = (uint64_t)nv;
-                        int64_t ans = (uv < 2ULL) ? 0LL : (int64_t)(63 - __clzll(uv));
+                        int64_t ans = (uv < 2ULL) ? 0LL : (int64_t)(63 - gpu::leading_zeros(uv));
                         cur.pos = p2 + nlen + 9u;
                         skip_ternary_tokens(false);
                         last_ct = 0;
@@ -1953,14 +1767,22 @@ struct ConstEval {
         uint8_t chosen_ct = 0;
         bool has_chosen = false;
         for (int iter = 0; iter < 256; iter++) {
+            uint32_t start = cur.pos;
             int64_t c = 0;
             if (!try_fast_eval_int_const(c)) c = eval_prec(1);
             uint8_t cct = last_ct;
+            // Both arms determine the result type of a numeric conditional.
+            // Keep short-circuit parsing for operands that need symbol lookup.
+            if (cur.kind() == TK_QUEST &&
+                gpu::constant::numeric(*cur.ts, start, cur.end, env.compile_flags, c, last_ct)) {
+                cur.pos = start;
+                return c;
+            }
             if (!cur.match(TK_QUEST)) {
                 last_ct = has_chosen ? chosen_ct : cct;
                 return has_chosen ? chosen : c;
             }
-            if (c) {
+            if (gpu::constant::truth(c, cct)) {
                 int64_t t = c;
                 uint8_t tct = cct;
                 if (cur.kind() != TK_COLON) {
@@ -1992,38 +1814,40 @@ struct ConstEval {
     }
 };
 
-static __device__ __noinline__ int64_t eval_const_expr_lt(
+static GPUCC_NOINLINE int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
     ConstEval ev{cur, env, depth + 1, ltabs};
-    return ev.eval_cond();
+    int64_t v = ev.eval_cond();
+    return ev.integer_value(v);
 }
 
-static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
+static GPUCC_NOINLINE int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
     ConstEval ev{cur, env, depth + 1};
-    return ev.eval_cond();
+    int64_t v = ev.eval_cond();
+    return ev.integer_value(v);
 }
 
 // ============================================================
 // Struct / Union / Enum Parser + Bitfield Layout (SysV AMD64)
 // ============================================================
-static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& env, int depth) {
+static GPUCC_NOINLINE uint32_t parse_enum_spec(TokCursor& cur, TuEnv& env, int depth) {
     const uint8_t*  kinds = cur.kinds;
     const uint64_t* tvals = cur.vals;
     uint32_t pos = cur.pos + 1; // consume 'enum'
     uint32_t end = cur.end;
     uint16_t df = 0, da = 0;
     if (pos < end) {
-        uint8_t ak = __ldg(kinds + pos);
+        uint8_t ak = gpu::load(kinds + pos);
         if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
             cur.pos = pos; skip_gnu_attrs(cur, env, df, da); pos = cur.pos;
         }
     }
 
     uint32_t enum_tid = TID_I32;
-    if (pos < end && __ldg(kinds + pos) == TK_IDENT) {
-        uint64_t h   = __ldg(tvals + pos);
-        uint32_t off = __ldg(cur.offs + pos);
-        uint32_t len = __ldg(cur.lens + pos);
+    if (pos < end && gpu::load(kinds + pos) == TK_IDENT) {
+        uint64_t h   = gpu::load(tvals + pos);
+        uint32_t off = gpu::load(cur.offs + pos);
+        uint32_t len = gpu::load(cur.lens + pos);
         pos++;
         if (!tu_lookup_tag_tid(env, cur.src, h, cur.src + off, len, enum_tid)) {
             TypeRec tr{};
@@ -2036,37 +1860,37 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
         }
     }
 
-    if (pos < end && __ldg(kinds + pos) == TK_LBRACE) {
+    if (pos < end && gpu::load(kinds + pos) == TK_LBRACE) {
         pos++;
         int64_t next_val = 0;
         bool has_neg = false;
         int64_t min_val = 0;
         uint64_t max_pos = 0;
-        while (pos < end && __ldg(kinds + pos) != TK_RBRACE) {
+        while (pos < end && gpu::load(kinds + pos) != TK_RBRACE) {
             uint32_t before = pos;
-            if (__ldg(kinds + pos) == TK_IDENT) {
-                uint64_t h   = __ldg(tvals + pos);
-                uint32_t off = __ldg(cur.offs + pos);
-                uint32_t len = __ldg(cur.lens + pos);
+            if (gpu::load(kinds + pos) == TK_IDENT) {
+                uint64_t h   = gpu::load(tvals + pos);
+                uint32_t off = gpu::load(cur.offs + pos);
+                uint32_t len = gpu::load(cur.lens + pos);
                 pos++;
                 if (pos < end) {
-                    uint8_t ak = __ldg(kinds + pos);
+                    uint8_t ak = gpu::load(kinds + pos);
                     if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
                         uint16_t ef = 0, ea = 0;
                         cur.pos = pos; skip_gnu_attrs(cur, env, ef, ea); pos = cur.pos;
                     }
                 }
-                if (pos < end && __ldg(kinds + pos) == TK_ASSIGN) {
+                if (pos < end && gpu::load(kinds + pos) == TK_ASSIGN) {
                     pos++;
                     // Inline 90% fast-path for `= INT` / `= -INT` (zero __noinline__ parse_const_expr call!)
-                    uint8_t vk0 = (pos < end) ? __ldg(kinds + pos) : TK_EOF;
-                    uint8_t vk1 = (pos + 1 < end) ? __ldg(kinds + pos + 1) : TK_EOF;
+                    uint8_t vk0 = (pos < end) ? gpu::load(kinds + pos) : TK_EOF;
+                    uint8_t vk1 = (pos + 1 < end) ? gpu::load(kinds + pos + 1) : TK_EOF;
                     if (vk0 == TK_INT && (vk1 == TK_COMMA || vk1 == TK_RBRACE)) {
-                        next_val = (int64_t)__ldg(tvals + pos);
+                        next_val = (int64_t)gpu::load(tvals + pos);
                         pos++;
                     } else if (vk0 == TK_MINUS && vk1 == TK_INT && pos + 2 < end &&
-                               (__ldg(kinds + pos + 2) == TK_COMMA || __ldg(kinds + pos + 2) == TK_RBRACE)) {
-                        next_val = -(int64_t)__ldg(tvals + pos + 1);
+                               (gpu::load(kinds + pos + 2) == TK_COMMA || gpu::load(kinds + pos + 2) == TK_RBRACE)) {
+                        next_val = -(int64_t)gpu::load(tvals + pos + 1);
                         pos += 2;
                     } else {
                         cur.pos = pos;
@@ -2075,7 +1899,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                         // Defensive recovery: skip any unconsumed tokens up to top-level ',' or '}'
                         int pd = 0, bd = 0, br = 0;
                         while (pos < end) {
-                            uint8_t ek = __ldg(kinds + pos);
+                            uint8_t ek = gpu::load(kinds + pos);
                             if (pd == 0 && bd == 0 && br == 0 && (ek == TK_COMMA || ek == TK_RBRACE)) break;
                             if (ek == TK_LPAREN) pd++;
                             else if (ek == TK_RPAREN) { if (pd > 0) pd--; }
@@ -2095,16 +1919,16 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                 tu_add_sym(env, env.sym_hash, es);
                 next_val++;
             }
-            if (pos < end && __ldg(kinds + pos) == TK_COMMA) {
+            if (pos < end && gpu::load(kinds + pos) == TK_COMMA) {
                 pos++;
             } else {
                 if (pos == before) pos++;
                 break;
             }
         }
-        if (pos < end && __ldg(kinds + pos) == TK_RBRACE) pos++;
+        if (pos < end && gpu::load(kinds + pos) == TK_RBRACE) pos++;
         if (pos < end) {
-            uint8_t ak = __ldg(kinds + pos);
+            uint8_t ak = gpu::load(kinds + pos);
             if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
                 cur.pos = pos; skip_gnu_attrs(cur, env, df, da); pos = cur.pos;
             }
@@ -2144,7 +1968,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
 }
 
 // Consume preserved `#pragma pack(...)` directive (returns true if consumed)
-__device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
+GPUCC_INLINE bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
     if (cur.kind() != TK_HASH || cur.kind(1) != TK_IDENT || cur.tok_len(1) != 6 ||
         cur.tok_val(1) != decl_fnv1a_cstr("pragma")) return false;
     cur.pos += 2;
@@ -2181,7 +2005,7 @@ __device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
 }
 
 // Shared SysV AMD64 struct/union byte & bitfield layout helper (used by Phase 3A, on-demand, AND Phase 3B-Layout!)
-__device__ inline bool layout_struct_fields_dev(
+GPUCC_INLINE bool layout_struct_fields_dev(
     TuEnv& env, uint32_t tid, bool is_union, bool packed, uint16_t salign, bool force_complete,
     uint8_t pack_align = 0, const DeferredStructDef* d_def_structs = nullptr, uint8_t pass_tag = 0)
 {
@@ -2316,7 +2140,7 @@ __device__ inline bool layout_struct_fields_dev(
 // Exact C99-promotion zero-recursion integer constant expression evaluator for `[s, e)`:
 // Uses ConstEval::ce_int_lit_ct / ce_enum_ct / ce_apply_unary / ce_apply_binary for 100% bit-exact parity!
 // Handles INT, CHAR, SYM_ENUMVAL, (), unary + - ~ !, binary * / % + - << >> & ^ | (returns false on anything else).
-__device__ inline bool try_eval_simple_int_expr_dev(
+GPUCC_INLINE bool try_eval_simple_int_expr_dev(
     const TokenStreamSoA& ts, const TuEnv& env, uint32_t s, uint32_t e, int64_t& out_val)
 {
     if (s >= e || e - s > 64u) return false;
@@ -2325,22 +2149,22 @@ __device__ inline bool try_eval_simple_int_expr_dev(
     const char*     src   = ts.d_src;
 
     // Fast path for single token `INT` / `ENUMVAL` or unary `-`/`+`/`~` `INT`
-    uint8_t k0 = __ldg(kinds + s);
+    uint8_t k0 = gpu::load(kinds + s);
     if (s + 1u == e) {
-        if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)__ldg(tvals + s); return true; }
+        if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)gpu::load(tvals + s); return true; }
         if (k0 == TK_IDENT) {
-            int32_t sid = tu_find_sym_ro(env, src, env.sym_hash, __ldg(tvals + s),
-                                         src + __ldg(ts.d_off + s), __ldg(ts.d_len + s));
+            int32_t sid = tu_find_sym_ro(env, src, env.sym_hash, gpu::load(tvals + s),
+                                         src + gpu::load(ts.d_off + s), gpu::load(ts.d_len + s));
             if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) { out_val = env.syms[sid].val; return true; }
         }
         return false;
     }
     if (s + 2u == e && (k0 == TK_MINUS || k0 == TK_PLUS || k0 == TK_TILDE)) {
-        uint8_t k1 = __ldg(kinds + s + 1u);
+        uint8_t k1 = gpu::load(kinds + s + 1u);
         if (k1 == TK_INT || k1 == TK_CHAR) {
-            uint64_t uv = __ldg(tvals + s + 1u);
+            uint64_t uv = gpu::load(tvals + s + 1u);
             int64_t v = (int64_t)uv;
-            uint8_t ct = (k1 == TK_INT) ? ConstEval::ce_int_lit_ct(uv, ts.d_flags ? __ldg(ts.d_flags + s + 1u) : 0u) : 0u;
+            uint8_t ct = (k1 == TK_INT) ? ConstEval::ce_int_lit_ct(uv, ts.d_flags ? gpu::load(ts.d_flags + s + 1u) : 0u) : 0u;
             if (k0 == TK_MINUS) ConstEval::ce_apply_unary(31, v, ct);
             else if (k0 == TK_TILDE) ConstEval::ce_apply_unary(32, v, ct);
             out_val = v;
@@ -2398,18 +2222,18 @@ __device__ inline bool try_eval_simple_int_expr_dev(
     };
 
     for (uint32_t p = s; p < e; p++) {
-        uint8_t k = __ldg(kinds + p);
+        uint8_t k = gpu::load(kinds + p);
         if (expect_val) {
             if (k == TK_INT || k == TK_CHAR) {
                 if (vsp >= 16) return false;
-                uint64_t uv = __ldg(tvals + p);
+                uint64_t uv = gpu::load(tvals + p);
                 vstk[vsp] = (int64_t)uv;
-                cstk[vsp] = (k == TK_INT) ? ConstEval::ce_int_lit_ct(uv, ts.d_flags ? __ldg(ts.d_flags + p) : 0u) : 0u;
+                cstk[vsp] = (k == TK_INT) ? ConstEval::ce_int_lit_ct(uv, ts.d_flags ? gpu::load(ts.d_flags + p) : 0u) : 0u;
                 vsp++;
                 expect_val = false;
             } else if (k == TK_IDENT) {
-                int32_t sid = tu_find_sym_ro(env, src, env.sym_hash, __ldg(tvals + p),
-                                             src + __ldg(ts.d_off + p), __ldg(ts.d_len + p));
+                int32_t sid = tu_find_sym_ro(env, src, env.sym_hash, gpu::load(tvals + p),
+                                             src + gpu::load(ts.d_off + p), gpu::load(ts.d_len + p));
                 if (sid < 0 || env.syms[sid].kind != SYM_ENUMVAL || vsp >= 16) return false;
                 int64_t ev = env.syms[sid].val;
                 vstk[vsp] = ev;
@@ -2457,7 +2281,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
 // Out-of-line zero-recursion function-pointer struct field / typedef parser:
 // Matches `(* [const|volatile|restrict] IDENT [ '[' expr ']' ]) ( [void | simple_params [, ...]] )`
 // starting at `p` (`kinds[p] == TK_LPAREN`). Kept __noinline__ so `FuncParamRec fp[8]` NEVER inflates caller stack!
-static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
+static GPUCC_NOINLINE bool try_parse_fast_fnptr_field_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t ret_tid,
     uint32_t& io_p, uint32_t end_p, bool ro_tags,
     uint32_t& out_ftid, uint32_t& out_nt)
@@ -2466,23 +2290,23 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     const uint64_t* tvals = ts.d_val;
     const char*     src   = ts.d_src;
     uint32_t p = io_p;
-    if (p + 5u >= end_p || __ldg(kinds + p) != TK_LPAREN || __ldg(kinds + p + 1u) != TK_STAR) return false;
+    if (p + 5u >= end_p || gpu::load(kinds + p) != TK_LPAREN || gpu::load(kinds + p + 1u) != TK_STAR) return false;
     p += 2u;
     while (p < end_p) {
-        uint8_t qk = __ldg(kinds + p);
+        uint8_t qk = gpu::load(kinds + p);
         if (qk == TK_CONST || qk == TK_VOLATILE || qk == TK_RESTRICT) p++;
         else break;
     }
-    if (p >= end_p || __ldg(kinds + p) != TK_IDENT) return false;
+    if (p >= end_p || gpu::load(kinds + p) != TK_IDENT) return false;
     uint32_t nt = p++;
     uint32_t arr_dims[2];
     uint32_t ndims = 0u;
-    while (p < end_p && __ldg(kinds + p) == TK_LBRACK) {
+    while (p < end_p && gpu::load(kinds + p) == TK_LBRACK) {
         if (ndims >= 2u) return false;
         uint32_t lb = p + 1u, rb = lb;
         int brd = 1;
         while (rb < end_p && brd > 0) {
-            uint8_t bk = __ldg(kinds + rb);
+            uint8_t bk = gpu::load(kinds + rb);
             if (bk == TK_LBRACK) brd++;
             else if (bk == TK_RBRACK) brd--;
             if (brd > 0) rb++;
@@ -2493,21 +2317,21 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
         arr_dims[ndims++] = (uint32_t)av;
         p = rb + 1u;
     }
-    if (p + 2u >= end_p || __ldg(kinds + p) != TK_RPAREN || __ldg(kinds + p + 1u) != TK_LPAREN) return false;
+    if (p + 2u >= end_p || gpu::load(kinds + p) != TK_RPAREN || gpu::load(kinds + p + 1u) != TK_LPAREN) return false;
     p += 2u; // consume ')' '('
 
     FuncParamRec fp[8];
     uint32_t np = 0u;
     bool variadic = false;
-    if (p < end_p && __ldg(kinds + p) == TK_RPAREN) {
+    if (p < end_p && gpu::load(kinds + p) == TK_RPAREN) {
         p++;
-    } else if (p + 1u < end_p && __ldg(kinds + p) == TK_VOID && __ldg(kinds + p + 1u) == TK_RPAREN) {
+    } else if (p + 1u < end_p && gpu::load(kinds + p) == TK_VOID && gpu::load(kinds + p + 1u) == TK_RPAREN) {
         p += 2u;
     } else {
-        while (p < end_p && __ldg(kinds + p) != TK_RPAREN) {
-            if (__ldg(kinds + p) == TK_ELLIPSIS) {
+        while (p < end_p && gpu::load(kinds + p) != TK_RPAREN) {
+            if (gpu::load(kinds + p) == TK_ELLIPSIS) {
                 variadic = true; p++;
-                if (p < end_p && __ldg(kinds + p) == TK_RPAREN) { p++; break; }
+                if (p < end_p && gpu::load(kinds + p) == TK_RPAREN) { p++; break; }
                 return false;
             }
             if (np >= 8u) return false;
@@ -2515,7 +2339,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
             int lc = 0;
             uint32_t ctid = UINT32_MAX;
             while (p < end_p) {
-                uint8_t pk = __ldg(kinds + p);
+                uint8_t pk = gpu::load(kinds + p);
                 if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_REGISTER || pk == TK_EXTENSION) { p++; continue; }
                 if (pk == TK_VOID) { hv = true; p++; continue; }
                 if (pk == TK_BOOL) { hb = true; p++; continue; }
@@ -2528,12 +2352,12 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                 if (pk == TK_SIGNED) { hsg = true; p++; continue; }
                 if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
                 if (pk == TK_BUILTIN_VA_LIST) { ctid = TID_VA_LIST; p++; continue; }
-                if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1u < end_p && __ldg(kinds + p + 1u) == TK_IDENT) {
-                    uint8_t k2 = (p + 2u < end_p) ? __ldg(kinds + p + 2u) : TK_EOF;
+                if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1u < end_p && gpu::load(kinds + p + 1u) == TK_IDENT) {
+                    uint8_t k2 = (p + 2u < end_p) ? gpu::load(kinds + p + 2u) : TK_EOF;
                     if (k2 == TK_LBRACE || k2 == TK_ATTRIBUTE || ctid != UINT32_MAX) return false;
-                    uint64_t th = __ldg(tvals + p + 1u);
-                    uint32_t to = __ldg(ts.d_off + p + 1u);
-                    uint32_t tl = __ldg(ts.d_len + p + 1u);
+                    uint64_t th = gpu::load(tvals + p + 1u);
+                    uint32_t to = gpu::load(ts.d_off + p + 1u);
+                    uint32_t tl = gpu::load(ts.d_len + p + 1u);
                     uint32_t ttid = 0;
                     if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) {
                         if (ro_tags) return false;
@@ -2553,11 +2377,11 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                     continue;
                 }
                 if (pk == TK_IDENT) {
-                    uint64_t ih = __ldg(tvals + p);
+                    uint64_t ih = gpu::load(tvals + p);
                     if (ih == decl_fnv1a_cstr("__seg_gs") || ih == decl_fnv1a_cstr("__seg_fs")) return false;
                     if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) {
                         uint32_t td_tid = 0;
-                        if (tu_lookup_typedef_tid(env, src, ih, src + __ldg(ts.d_off + p), __ldg(ts.d_len + p), td_tid)) {
+                        if (tu_lookup_typedef_tid(env, src, ih, src + gpu::load(ts.d_off + p), gpu::load(ts.d_len + p), td_tid)) {
                             ctid = td_tid;
                             p++;
                             continue;
@@ -2576,38 +2400,38 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                             hs ? (hu ? TID_U16 : TID_I16) :
                             (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
                             hu ? TID_U32 : TID_I32;
-            while (p < end_p && __ldg(kinds + p) == TK_STAR) {
+            while (p < end_p && gpu::load(kinds + p) == TK_STAR) {
                 ptid = tu_make_ptr(env, ptid);
                 p++;
                 while (p < end_p) {
-                    uint8_t qk = __ldg(kinds + p);
+                    uint8_t qk = gpu::load(kinds + p);
                     if (qk == TK_CONST || qk == TK_VOLATILE || qk == TK_RESTRICT) p++;
                     else break;
                 }
             }
             uint32_t pnt = UINT32_MAX;
-            if (p < end_p && __ldg(kinds + p) == TK_LPAREN && p + 2u < end_p && __ldg(kinds + p + 1u) == TK_STAR) {
+            if (p < end_p && gpu::load(kinds + p) == TK_LPAREN && p + 2u < end_p && gpu::load(kinds + p + 1u) == TK_STAR) {
                 // Function-pointer parameter e.g. `void (*xFree)(void*)` -> decays to pointer (`TID_VOIDPTR`)!
                 p += 2u;
-                while (p < end_p && (__ldg(kinds + p) == TK_CONST || __ldg(kinds + p) == TK_VOLATILE || __ldg(kinds + p) == TK_RESTRICT)) p++;
-                if (p < end_p && __ldg(kinds + p) == TK_IDENT) pnt = p++;
-                if (p + 2u >= end_p || __ldg(kinds + p) != TK_RPAREN || __ldg(kinds + p + 1u) != TK_LPAREN) return false;
+                while (p < end_p && (gpu::load(kinds + p) == TK_CONST || gpu::load(kinds + p) == TK_VOLATILE || gpu::load(kinds + p) == TK_RESTRICT)) p++;
+                if (p < end_p && gpu::load(kinds + p) == TK_IDENT) pnt = p++;
+                if (p + 2u >= end_p || gpu::load(kinds + p) != TK_RPAREN || gpu::load(kinds + p + 1u) != TK_LPAREN) return false;
                 p += 2u;
                 int fpd = 1;
                 while (p < end_p && fpd > 0) {
-                    uint8_t fk = __ldg(kinds + p);
+                    uint8_t fk = gpu::load(kinds + p);
                     if (fk == TK_LPAREN) fpd++; else if (fk == TK_RPAREN) fpd--;
                     p++;
                 }
                 if (fpd != 0) return false;
                 ptid = TID_VOIDPTR;
             } else {
-                if (p < end_p && __ldg(kinds + p) == TK_IDENT) pnt = p++;
-                if (p < end_p && __ldg(kinds + p) == TK_LBRACK) {
+                if (p < end_p && gpu::load(kinds + p) == TK_IDENT) pnt = p++;
+                if (p < end_p && gpu::load(kinds + p) == TK_LBRACK) {
                     // Param array decay: `T x[]` or `T x[N]` -> `T *`
                     int brd = 1; p++;
                     while (p < end_p && brd > 0) {
-                        uint8_t bk = __ldg(kinds + p);
+                        uint8_t bk = gpu::load(kinds + p);
                         if (bk == TK_LBRACK) brd++;
                         else if (bk == TK_RBRACK) brd--;
                         p++;
@@ -2616,7 +2440,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                     ptid = tu_make_ptr(env, ptid);
                 }
             }
-            uint8_t ek = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+            uint8_t ek = (p < end_p) ? gpu::load(kinds + p) : TK_EOF;
             if (ek != TK_COMMA && ek != TK_RPAREN) return false;
             uint8_t ptk = env.types[ptid].kind;
             if (ptk == TY_ARRAY) ptid = tu_make_ptr(env, env.types[ptid].base);
@@ -2625,9 +2449,9 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
             FuncParamRec pr{};
             pr.type_id = ptid;
             if (pnt != UINT32_MAX) {
-                pr.name_hash = __ldg(tvals + pnt);
-                pr.name_off  = __ldg(ts.d_off + pnt);
-                pr.name_len  = __ldg(ts.d_len + pnt);
+                pr.name_hash = gpu::load(tvals + pnt);
+                pr.name_off  = gpu::load(ts.d_off + pnt);
+                pr.name_len  = gpu::load(ts.d_len + pnt);
             }
             fp[np++] = pr;
             if (ek == TK_COMMA) { p++; continue; }
@@ -2639,7 +2463,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     uint32_t pstart = 0u;
     if (np > 0u) {
         pstart = env.single_threaded ? (env.num_params += np, env.num_params - np)
-                                     : atomicAdd(&env.num_params, np);
+                                     : gpu::atomic_add(&env.num_params, np);
         for (uint32_t k = 0u; k < np; k++) {
             if (pstart + k < env.max_params) env.params[pstart + k] = fp[k];
         }
@@ -2663,7 +2487,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     return true;
 }
 
-static __device__ __noinline__ void parse_struct_body_fields_dev(
+static GPUCC_NOINLINE void parse_struct_body_fields_dev(
     const TokenStreamSoA& ts, const DeferredStructDef& def, TuEnv& env, DeclScratchHdr* ds)
 {
     TokCursor cur{&ts, def.lbrace + 1u, def.rbrace + 1u, ds};
@@ -2692,7 +2516,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
             uint32_t ctid = UINT32_MAX;
             bool ok = true;
             while (p < end_p) {
-                uint8_t pk = __ldg(kinds + p);
+                uint8_t pk = gpu::load(kinds + p);
                 if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) { p++; continue; }
                 if (pk == TK_VOID) { hv = true; p++; continue; }
                 if (pk == TK_BOOL) { hb = true; p++; continue; }
@@ -2704,12 +2528,12 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                 if (pk == TK_DOUBLE) { hd = true; p++; continue; }
                 if (pk == TK_SIGNED) { hsg = true; p++; continue; }
                 if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
-                if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1 < end_p && __ldg(kinds + p + 1) == TK_IDENT) {
-                    uint8_t k2 = (p + 2 < end_p) ? __ldg(kinds + p + 2) : TK_EOF;
+                if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1 < end_p && gpu::load(kinds + p + 1) == TK_IDENT) {
+                    uint8_t k2 = (p + 2 < end_p) ? gpu::load(kinds + p + 2) : TK_EOF;
                     if (k2 != TK_LBRACE && k2 != TK_ATTRIBUTE && ctid == UINT32_MAX) {
-                        uint64_t th = __ldg(cur.vals + p + 1);
-                        uint32_t to = __ldg(cur.offs + p + 1);
-                        uint32_t tl = __ldg(cur.lens + p + 1);
+                        uint64_t th = gpu::load(cur.vals + p + 1);
+                        uint32_t to = gpu::load(cur.offs + p + 1);
+                        uint32_t tl = gpu::load(cur.lens + p + 1);
                         uint32_t ttid = 0;
                         if (!tu_lookup_tag_tid(env, cur.src, th, cur.src + to, tl, ttid)) {
                             TypeRec tr{};
@@ -2730,11 +2554,11 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                     ok = false; break;
                 }
                 if (pk == TK_IDENT) {
-                    uint64_t ih = __ldg(cur.vals + p);
+                    uint64_t ih = gpu::load(cur.vals + p);
                     if (ih == decl_fnv1a_cstr("__seg_gs") || ih == decl_fnv1a_cstr("__seg_fs")) { ok = false; break; }
                     if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) {
                         uint32_t td_tid = 0;
-                        if (tu_lookup_typedef_tid(env, cur.src, ih, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p), td_tid)) {
+                        if (tu_lookup_typedef_tid(env, cur.src, ih, cur.src + gpu::load(cur.offs + p), gpu::load(cur.lens + p), td_tid)) {
                             ctid = td_tid;
                             p++;
                             continue;
@@ -2754,57 +2578,57 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                                 (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
                                 hu ? TID_U32 : TID_I32;
                 uint32_t qtid = btid;
-                while (p < end_p && __ldg(kinds + p) == TK_STAR) {
+                while (p < end_p && gpu::load(kinds + p) == TK_STAR) {
                     qtid = tu_make_ptr(env, qtid);
                     p++;
                     while (p < end_p) {
-                        uint8_t qk = __ldg(kinds + p);
+                        uint8_t qk = gpu::load(kinds + p);
                         if (qk == TK_CONST || qk == TK_VOLATILE || qk == TK_RESTRICT) p++;
                         else break;
                     }
                 }
-                if (p < end_p && __ldg(kinds + p) == TK_IDENT) {
+                if (p < end_p && gpu::load(kinds + p) == TK_IDENT) {
                     uint32_t nt = p++;
-                    uint8_t nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+                    uint8_t nk = (p < end_p) ? gpu::load(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = qtid;
-                            f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = __ldg(cur.offs + nt);
-                            f.name_len  = __ldg(cur.lens + nt);
+                            f.name_hash = gpu::load(cur.vals + nt);
+                            f.name_off  = gpu::load(cur.offs + nt);
+                            f.name_len  = gpu::load(cur.lens + nt);
                             lfields[nf++] = f;
                         }
                         cur.pos = p + 1;
                         continue;
                     }
                     if (nk == TK_LBRACK && p + 3 < end_p &&
-                        __ldg(kinds + p + 1) == TK_INT && __ldg(kinds + p + 2) == TK_RBRACK &&
-                        __ldg(kinds + p + 3) == TK_SEMI) {
-                        uint32_t alen = (uint32_t)__ldg(cur.vals + p + 1);
+                        gpu::load(kinds + p + 1) == TK_INT && gpu::load(kinds + p + 2) == TK_RBRACK &&
+                        gpu::load(kinds + p + 3) == TK_SEMI) {
+                        uint32_t alen = (uint32_t)gpu::load(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = atid;
-                            f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = __ldg(cur.offs + nt);
-                            f.name_len  = __ldg(cur.lens + nt);
+                            f.name_hash = gpu::load(cur.vals + nt);
+                            f.name_off  = gpu::load(cur.offs + nt);
+                            f.name_len  = gpu::load(cur.lens + nt);
                             lfields[nf++] = f;
                         }
                         cur.pos = p + 4;
                         continue;
                     }
-                } else if (p < end_p && __ldg(kinds + p) == TK_LPAREN) {
+                } else if (p < end_p && gpu::load(kinds + p) == TK_LPAREN) {
                     uint32_t fp_p = p;
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
-                        fp_p < end_p && __ldg(kinds + fp_p) == TK_SEMI) {
+                        fp_p < end_p && gpu::load(kinds + fp_p) == TK_SEMI) {
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = fntid;
-                            f.name_hash = __ldg(cur.vals + fnnt);
-                            f.name_off  = __ldg(cur.offs + fnnt);
-                            f.name_len  = __ldg(cur.lens + fnnt);
+                            f.name_hash = gpu::load(cur.vals + fnnt);
+                            f.name_off  = gpu::load(cur.offs + fnnt);
+                            f.name_len  = gpu::load(cur.lens + fnnt);
                             lfields[nf++] = f;
                         }
                         cur.pos = fp_p + 1u;
@@ -2850,9 +2674,9 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                 f.bit_width = is_bf ? (bw == 0 ? 255 : bw) : 0;
                 f.offset = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0;
                 if (name_tok != UINT32_MAX) {
-                    f.name_hash = __ldg(cur.vals + name_tok);
-                    f.name_off  = __ldg(cur.offs + name_tok);
-                    f.name_len  = __ldg(cur.lens + name_tok);
+                    f.name_hash = gpu::load(cur.vals + name_tok);
+                    f.name_off  = gpu::load(cur.offs + name_tok);
+                    f.name_len  = gpu::load(cur.lens + name_tok);
                 } else if (!is_bf && (env.types[ftid].kind == TY_STRUCT || env.types[ftid].kind == TY_UNION)) {
                     f.is_anon = 1;
                 }
@@ -2866,7 +2690,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
     }
 
     uint32_t fstart = env.single_threaded ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
-                                          : atomicAdd(&env.num_fields, (uint32_t)nf);
+                                          : gpu::atomic_add(&env.num_fields, (uint32_t)nf);
     for (int i = 0; i < nf; i++) {
         if (fstart + (uint32_t)i < env.max_fields) env.fields[fstart + (uint32_t)i] = lfields[i];
     }
@@ -2877,7 +2701,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
     if (ds) ds->field_sp = fmark;
 }
 
-static __device__ __noinline__ void ensure_type_complete(
+static GPUCC_NOINLINE void ensure_type_complete(
     TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth)
 {
     if (depth > 16 || tid >= env.max_types) return;
@@ -2911,12 +2735,12 @@ static __device__ __noinline__ void ensure_type_complete(
     }
 }
 
-__device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_t lim) {
-    if (p + 3u >= lim || __ldg(kinds + p + 1u) != TK_LPAREN) return false;
+GPUCC_INLINE bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_t lim) {
+    if (p + 3u >= lim || gpu::load(kinds + p + 1u) != TK_LPAREN) return false;
     bool has_b = false;
     uint32_t qlim = (p + 12u < lim) ? (p + 12u) : lim;
     for (uint32_t q = p + 2u; q < qlim; q++) {
-        uint8_t k = __ldg(kinds + q);
+        uint8_t k = gpu::load(kinds + q);
         if (k == TK_RPAREN) return has_b;
         if (k == TK_VOID || k == TK_BOOL || k == TK_CHAR_KW || k == TK_SHORT || k == TK_INT_KW ||
             k == TK_LONG || k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_INT128 || k == TK_SIGNED || k == TK_UNSIGNED) {
@@ -2928,7 +2752,7 @@ __device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint3
     return false;
 }
 
-static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env, bool is_union, uint16_t outer_flags, int depth) {
+static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env, bool is_union, uint16_t outer_flags, int depth) {
     cur.pos++; // consume 'struct' or 'union'
     uint16_t sflags = outer_flags, salign = 0;
     {
@@ -2973,13 +2797,13 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
             bool defer_ok = true;
             const uint8_t* kinds = cur.kinds;
             for (uint32_t p = lb + 1u; p < rb; p++) {
-                uint8_t k = __ldg(kinds + p);
+                uint8_t k = gpu::load(kinds + p);
                 if (k == TK_BUILTIN_OFFSETOF || k == TK_TYPEOF || k == TK_HASH) {
                     defer_ok = false; break;
                 }
                 if (k == TK_ENUM) {
-                    uint8_t k1 = (p + 1u < rb) ? __ldg(kinds + p + 1u) : TK_EOF;
-                    uint8_t k2 = (p + 2u < rb) ? __ldg(kinds + p + 2u) : TK_EOF;
+                    uint8_t k1 = (p + 1u < rb) ? gpu::load(kinds + p + 1u) : TK_EOF;
+                    uint8_t k2 = (p + 2u < rb) ? gpu::load(kinds + p + 2u) : TK_EOF;
                     if (!(k1 == TK_IDENT && (k2 == TK_IDENT || k2 == TK_STAR || k2 == TK_CONST || k2 == TK_VOLATILE))) {
                         defer_ok = false; break;
                     }
@@ -2988,12 +2812,12 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                     defer_ok = false; break;
                 }
                 if ((k == TK_STRUCT || k == TK_UNION) && p + 2u < rb &&
-                    __ldg(kinds + p + 1u) == TK_IDENT && __ldg(kinds + p + 2u) == TK_LBRACE) {
+                    gpu::load(kinds + p + 1u) == TK_IDENT && gpu::load(kinds + p + 2u) == TK_LBRACE) {
                     defer_ok = false; break; // named inner struct defines a file-scope tag
                 }
             }
             if (defer_ok) {
-                uint32_t ds_idx = atomicAdd(ds->deferred_struct_cnt, 1u);
+                uint32_t ds_idx = gpu::atomic_add(ds->deferred_struct_cnt, 1u);
                 if (ds_idx < ds->max_deferred_structs) {
                     cur.pos = rb + 1u;
                     uint8_t ak = cur.kind();
@@ -3042,7 +2866,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
             uint32_t ctid = UINT32_MAX;
             bool ok = true;
             while (p < end_p) {
-                uint8_t pk = __ldg(kinds + p);
+                uint8_t pk = gpu::load(kinds + p);
                 if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) { p++; continue; }
                 if (pk == TK_VOID) { hv = true; p++; continue; }
                 if (pk == TK_BOOL) { hb = true; p++; continue; }
@@ -3054,12 +2878,12 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 if (pk == TK_DOUBLE) { hd = true; p++; continue; }
                 if (pk == TK_SIGNED) { hsg = true; p++; continue; }
                 if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
-                if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1 < end_p && __ldg(kinds + p + 1) == TK_IDENT) {
-                    uint8_t k2 = (p + 2 < end_p) ? __ldg(kinds + p + 2) : TK_EOF;
+                if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1 < end_p && gpu::load(kinds + p + 1) == TK_IDENT) {
+                    uint8_t k2 = (p + 2 < end_p) ? gpu::load(kinds + p + 2) : TK_EOF;
                     if (k2 != TK_LBRACE && k2 != TK_ATTRIBUTE && ctid == UINT32_MAX) {
-                        uint64_t th = __ldg(cur.vals + p + 1);
-                        uint32_t to = __ldg(cur.offs + p + 1);
-                        uint32_t tl = __ldg(cur.lens + p + 1);
+                        uint64_t th = gpu::load(cur.vals + p + 1);
+                        uint32_t to = gpu::load(cur.offs + p + 1);
+                        uint32_t tl = gpu::load(cur.lens + p + 1);
                         uint32_t ttid = 0;
                         if (!tu_lookup_tag_tid(env, cur.src, th, cur.src + to, tl, ttid)) {
                             TypeRec tr{};
@@ -3080,11 +2904,11 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                     ok = false; break;
                 }
                 if (pk == TK_IDENT) {
-                    uint64_t ih = __ldg(cur.vals + p);
+                    uint64_t ih = gpu::load(cur.vals + p);
                     if (ih == decl_fnv1a_cstr("__seg_gs") || ih == decl_fnv1a_cstr("__seg_fs")) { ok = false; break; }
                     if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) {
                         uint32_t td_tid = 0;
-                        if (tu_lookup_typedef_tid(env, cur.src, ih, cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p), td_tid)) {
+                        if (tu_lookup_typedef_tid(env, cur.src, ih, cur.src + gpu::load(cur.offs + p), gpu::load(cur.lens + p), td_tid)) {
                             ctid = td_tid;
                             p++;
                             continue;
@@ -3104,57 +2928,57 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                                 (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
                                 hu ? TID_U32 : TID_I32;
                 uint32_t qtid = btid;
-                while (p < end_p && __ldg(kinds + p) == TK_STAR) {
+                while (p < end_p && gpu::load(kinds + p) == TK_STAR) {
                     qtid = tu_make_ptr(env, qtid);
                     p++;
                     while (p < end_p) {
-                        uint8_t qk = __ldg(kinds + p);
+                        uint8_t qk = gpu::load(kinds + p);
                         if (qk == TK_CONST || qk == TK_VOLATILE || qk == TK_RESTRICT) p++;
                         else break;
                     }
                 }
-                if (p < end_p && __ldg(kinds + p) == TK_IDENT) {
+                if (p < end_p && gpu::load(kinds + p) == TK_IDENT) {
                     uint32_t nt = p++;
-                    uint8_t nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+                    uint8_t nk = (p < end_p) ? gpu::load(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = qtid;
-                            f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = __ldg(cur.offs + nt);
-                            f.name_len  = __ldg(cur.lens + nt);
+                            f.name_hash = gpu::load(cur.vals + nt);
+                            f.name_off  = gpu::load(cur.offs + nt);
+                            f.name_len  = gpu::load(cur.lens + nt);
                             lfields[nf++] = f;
                         }
                         cur.pos = p + 1;
                         continue;
                     }
                     if (nk == TK_LBRACK && p + 3 < end_p &&
-                        __ldg(kinds + p + 1) == TK_INT && __ldg(kinds + p + 2) == TK_RBRACK &&
-                        __ldg(kinds + p + 3) == TK_SEMI) {
-                        uint32_t alen = (uint32_t)__ldg(cur.vals + p + 1);
+                        gpu::load(kinds + p + 1) == TK_INT && gpu::load(kinds + p + 2) == TK_RBRACK &&
+                        gpu::load(kinds + p + 3) == TK_SEMI) {
+                        uint32_t alen = (uint32_t)gpu::load(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = atid;
-                            f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = __ldg(cur.offs + nt);
-                            f.name_len  = __ldg(cur.lens + nt);
+                            f.name_hash = gpu::load(cur.vals + nt);
+                            f.name_off  = gpu::load(cur.offs + nt);
+                            f.name_len  = gpu::load(cur.lens + nt);
                             lfields[nf++] = f;
                         }
                         cur.pos = p + 4;
                         continue;
                     }
-                } else if (p < end_p && __ldg(kinds + p) == TK_LPAREN) {
+                } else if (p < end_p && gpu::load(kinds + p) == TK_LPAREN) {
                     uint32_t fp_p = p;
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(*cur.ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
-                        fp_p < end_p && __ldg(kinds + fp_p) == TK_SEMI) {
+                        fp_p < end_p && gpu::load(kinds + fp_p) == TK_SEMI) {
                         if ((uint32_t)nf < max_lf && lfields) {
                             FieldRec f{};
                             f.type_id   = fntid;
-                            f.name_hash = __ldg(cur.vals + fnnt);
-                            f.name_off  = __ldg(cur.offs + fnnt);
-                            f.name_len  = __ldg(cur.lens + fnnt);
+                            f.name_hash = gpu::load(cur.vals + fnnt);
+                            f.name_off  = gpu::load(cur.offs + fnnt);
+                            f.name_len  = gpu::load(cur.lens + fnnt);
                             lfields[nf++] = f;
                         }
                         cur.pos = fp_p + 1u;
@@ -3186,17 +3010,17 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 const uint8_t* kinds = cur.kinds;
                 uint32_t qtid = base_tid;
                 bool fast_ok = false;
-                while (p < end_p && __ldg(kinds + p) == TK_STAR) {
+                while (p < end_p && gpu::load(kinds + p) == TK_STAR) {
                     qtid = tu_make_ptr(env, qtid);
                     p++;
                     while (p < end_p) {
-                        uint8_t pk = __ldg(kinds + p);
+                        uint8_t pk = gpu::load(kinds + p);
                         if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) p++;
                         else break;
                     }
                 }
-                if (p < end_p && __ldg(kinds + p) == TK_IDENT) {
-                    uint8_t nk = (p + 1 < end_p) ? __ldg(kinds + p + 1) : TK_EOF;
+                if (p < end_p && gpu::load(kinds + p) == TK_IDENT) {
+                    uint8_t nk = (p + 1 < end_p) ? gpu::load(kinds + p + 1) : TK_EOF;
                     if (nk == TK_SEMI || nk == TK_COMMA) {
                         ftid = qtid;
                         name_tok = p;
@@ -3206,9 +3030,9 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                             FieldRec f{};
                             f.type_id   = ftid;
                             f.offset    = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0;
-                            f.name_hash = __ldg(cur.vals + name_tok);
-                            f.name_off  = __ldg(cur.offs + name_tok);
-                            f.name_len  = __ldg(cur.lens + name_tok);
+                            f.name_hash = gpu::load(cur.vals + name_tok);
+                            f.name_off  = gpu::load(cur.offs + name_tok);
+                            f.name_len  = gpu::load(cur.lens + name_tok);
                             lfields[nf++] = f;
                         }
                         if (nk == TK_COMMA) { cur.pos++; continue; }
@@ -3262,7 +3086,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
 
     // Layout struct/union fields per System V AMD64 ABI (including bitfields!)
     uint32_t fstart = env.single_threaded ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
-                                          : atomicAdd(&env.num_fields, (uint32_t)nf);
+                                          : gpu::atomic_add(&env.num_fields, (uint32_t)nf);
     for (int i = 0; i < nf; i++) {
         if (env.single_threaded) {
             uint32_t ftid = lfields[i].type_id;
@@ -3285,7 +3109,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
     } else {
         if (!layout_struct_fields_dev(env, tid, is_union, packed, salign, false, env.pack_align)) {
             if (ds && ds->deferred_structs && ds->deferred_struct_cnt) {
-                uint32_t ds_idx = atomicAdd(ds->deferred_struct_cnt, 1u);
+                uint32_t ds_idx = gpu::atomic_add(ds->deferred_struct_cnt, 1u);
                 if (ds_idx < ds->max_deferred_structs) {
                     ds->deferred_structs[ds_idx] = {
                         ds->cur_tu_id, tid, 0, 0, sflags, salign,
@@ -3307,7 +3131,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
 // ============================================================
 // Declaration Specifiers Parser
 // ============================================================
-static __device__ __noinline__ uint32_t parse_type_specifiers(
+static GPUCC_NOINLINE uint32_t parse_type_specifiers(
     TokCursor& cur, TuEnv& env, uint16_t& out_flags, uint16_t& out_align, int depth,
     const LocalTypedefTable* ltabs, DeclAttrInfo* attr)
 {
@@ -3323,7 +3147,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
     uint32_t end = cur.end;
 
     while (pos < end) {
-        uint8_t k = __ldg(kinds + pos);
+        uint8_t k = gpu::load(kinds + pos);
         switch (k) {
             case TK_EXTENSION: case TK_NORETURN: case TK_THREAD:
                 pos++; continue;
@@ -3357,12 +3181,12 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_STRUCT:
             case TK_UNION: {
                 // Inline 95% fast-path for forward `struct/union IDENT` (zero __noinline__ call, zero GDDR6 on SMEM hit!)
-                if (pos + 1 < end && __ldg(kinds + pos + 1) == TK_IDENT) {
-                    uint8_t k2 = (pos + 2 < end) ? __ldg(kinds + pos + 2) : TK_EOF;
+                if (pos + 1 < end && gpu::load(kinds + pos + 1) == TK_IDENT) {
+                    uint8_t k2 = (pos + 2 < end) ? gpu::load(kinds + pos + 2) : TK_EOF;
                     if (k2 != TK_LBRACE && k2 != TK_ATTRIBUTE) {
-                        uint64_t h   = __ldg(cur.vals + pos + 1);
-                        uint32_t off = __ldg(cur.offs + pos + 1);
-                        uint32_t len = __ldg(cur.lens + pos + 1);
+                        uint64_t h   = gpu::load(cur.vals + pos + 1);
+                        uint32_t off = gpu::load(cur.offs + pos + 1);
+                        uint32_t len = gpu::load(cur.lens + pos + 1);
                         uint32_t tid = 0;
                         if (!tu_lookup_tag_tid(env, cur.src, h, cur.src + off, len, tid)) {
                             TypeRec tr{};
@@ -3385,12 +3209,12 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                 continue;
             }
             case TK_ENUM: {
-                if (pos + 1 < end && __ldg(kinds + pos + 1) == TK_IDENT) {
-                    uint8_t k2 = (pos + 2 < end) ? __ldg(kinds + pos + 2) : TK_EOF;
+                if (pos + 1 < end && gpu::load(kinds + pos + 1) == TK_IDENT) {
+                    uint8_t k2 = (pos + 2 < end) ? gpu::load(kinds + pos + 2) : TK_EOF;
                     if (k2 != TK_LBRACE && k2 != TK_ATTRIBUTE) {
-                        uint64_t h   = __ldg(cur.vals + pos + 1);
-                        uint32_t off = __ldg(cur.offs + pos + 1);
-                        uint32_t len = __ldg(cur.lens + pos + 1);
+                        uint64_t h   = gpu::load(cur.vals + pos + 1);
+                        uint32_t off = gpu::load(cur.offs + pos + 1);
+                        uint32_t len = gpu::load(cur.lens + pos + 1);
                         uint32_t tid = 0;
                         if (!tu_lookup_tag_tid(env, cur.src, h, cur.src + off, len, tid)) {
                             TypeRec tr{};
@@ -3425,15 +3249,15 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
                 continue;
             }
             case TK_IDENT: {
-                uint64_t h = __ldg(cur.vals + pos);
+                uint64_t h = gpu::load(cur.vals + pos);
                 if (h == decl_fnv1a_cstr("__seg_gs")) { fl |= SF_SEG_GS; pos++; continue; }
                 if (h == decl_fnv1a_cstr("__seg_fs")) { fl |= SF_SEG_FS; pos++; continue; }
                 // Only treat as typedef name if we haven't already seen a type specifier!
                 if (custom_tid == UINT32_MAX && !has_void && !has_bool && !has_char &&
                     !has_short && !has_int && !has_float && !has_double && !has_signed &&
                     !has_unsigned && long_cnt == 0 && !has_int128) {
-                    uint32_t off = __ldg(cur.offs + pos);
-                    uint32_t len = __ldg(cur.lens + pos);
+                    uint32_t off = gpu::load(cur.offs + pos);
+                    uint32_t len = gpu::load(cur.lens + pos);
                     if (ltabs) {
                         int32_t ltid = ltabs->find(cur.src, h, cur.src + off, len);
                         if (ltid >= 0) {
@@ -3498,7 +3322,7 @@ struct DeclSuffix {
     uint32_t data;   // for array: array_len; for func: pstart
 };
 
-static __device__ __noinline__ uint32_t parse_declarator(
+static GPUCC_NOINLINE uint32_t parse_declarator(
     TokCursor& cur, TuEnv& env, uint32_t base_tid, uint32_t& out_name_tok, bool allow_abstract, int depth,
     const LocalTypedefTable* ltabs,
     uint16_t* io_flags, uint16_t* io_align, DeclAttrInfo* io_attr)
@@ -3606,7 +3430,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
             } else {
                 const uint8_t* kinds = cur.kinds;
                 uint32_t end_p = cur.end;
-                while (cur.pos < end_p && __ldg(kinds + cur.pos) != TK_RPAREN) {
+                while (cur.pos < end_p && gpu::load(kinds + cur.pos) != TK_RPAREN) {
                     if (cur.match(TK_ELLIPSIS)) { variadic = true; break; }
                     // Inline 85% fast-path for simple parameters (`[const|volatile] <builtin|typedef|struct tag> [*] [IDENT] [,|)]`)
                     // Eliminates 2 __noinline__ recursive calls per parameter!
@@ -3620,7 +3444,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                         uint32_t ctid = UINT32_MAX;
                         bool ok = true;
                         while (p < end_p) {
-                            uint8_t pk = __ldg(kinds + p);
+                            uint8_t pk = gpu::load(kinds + p);
                             if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_REGISTER) { p++; continue; }
                             if (pk == TK_VOID) { hv = true; p++; continue; }
                             if (pk == TK_BOOL) { hb = true; p++; continue; }
@@ -3633,12 +3457,12 @@ static __device__ __noinline__ uint32_t parse_declarator(
                             if (pk == TK_FLOAT64X) { hd = true; lc = 1; p++; continue; }
                             if (pk == TK_SIGNED) { hsg = true; p++; continue; }
                             if (pk == TK_UNSIGNED) { hu = true; p++; continue; }
-                            if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1 < end_p && __ldg(kinds + p + 1) == TK_IDENT) {
-                                uint8_t k2 = (p + 2 < end_p) ? __ldg(kinds + p + 2) : TK_EOF;
+                            if ((pk == TK_STRUCT || pk == TK_UNION || pk == TK_ENUM) && p + 1 < end_p && gpu::load(kinds + p + 1) == TK_IDENT) {
+                                uint8_t k2 = (p + 2 < end_p) ? gpu::load(kinds + p + 2) : TK_EOF;
                                 if (k2 != TK_LBRACE && k2 != TK_ATTRIBUTE && ctid == UINT32_MAX) {
-                                    uint64_t th = __ldg(cur.vals + p + 1);
-                                    uint32_t to = __ldg(cur.offs + p + 1);
-                                    uint32_t tl = __ldg(cur.lens + p + 1);
+                                    uint64_t th = gpu::load(cur.vals + p + 1);
+                                    uint32_t to = gpu::load(cur.offs + p + 1);
+                                    uint32_t tl = gpu::load(cur.lens + p + 1);
                                     uint32_t tid = 0;
                                     if (!tu_lookup_tag_tid(env, cur.src, th, cur.src + to, tl, tid)) {
                                         TypeRec tr{};
@@ -3660,7 +3484,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                             }
                             if (pk == TK_IDENT && ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) {
                                 uint32_t td_tid = 0;
-                                if (tu_lookup_typedef_tid(env, cur.src, __ldg(cur.vals + p), cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p), td_tid)) {
+                                if (tu_lookup_typedef_tid(env, cur.src, gpu::load(cur.vals + p), cur.src + gpu::load(cur.offs + p), gpu::load(cur.lens + p), td_tid)) {
                                     ctid = td_tid;
                                     p++;
                                     continue;
@@ -3678,19 +3502,19 @@ static __device__ __noinline__ uint32_t parse_declarator(
                                              hs ? (hu ? TID_U16 : TID_I16) :
                                              (lc >= 1) ? (hu ? TID_U64 : TID_I64) :
                                              hu ? TID_U32 : TID_I32;
-                            while (p < end_p && __ldg(kinds + p) == TK_STAR) {
+                            while (p < end_p && gpu::load(kinds + p) == TK_STAR) {
                                 pbase = tu_make_ptr(env, pbase);
                                 p++;
                                 while (p < end_p) {
-                                    uint8_t qk = __ldg(kinds + p);
+                                    uint8_t qk = gpu::load(kinds + p);
                                     if (qk == TK_CONST || qk == TK_VOLATILE || qk == TK_RESTRICT) p++;
                                     else break;
                                 }
                             }
-                            if (p < end_p && __ldg(kinds + p) == TK_IDENT) {
+                            if (p < end_p && gpu::load(kinds + p) == TK_IDENT) {
                                 pntok = p++;
                             }
-                            uint8_t endk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
+                            uint8_t endk = (p < end_p) ? gpu::load(kinds + p) : TK_EOF;
                             if (endk == TK_COMMA || endk == TK_RPAREN) {
                                 ptid = pbase;
                                 cur.pos = p;
@@ -3717,9 +3541,9 @@ static __device__ __noinline__ uint32_t parse_declarator(
                         FuncParamRec pr{};
                         pr.type_id = ptid;
                         if (pntok != UINT32_MAX) {
-                            pr.name_hash = __ldg(cur.vals + pntok);
-                            pr.name_off  = __ldg(cur.offs + pntok);
-                            pr.name_len  = __ldg(cur.lens + pntok);
+                            pr.name_hash = gpu::load(cur.vals + pntok);
+                            pr.name_off  = gpu::load(cur.offs + pntok);
+                            pr.name_len  = gpu::load(cur.lens + pntok);
                         }
                         lp[np++] = pr;
                     }
@@ -3728,7 +3552,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                 cur.match(TK_RPAREN);
             }
             uint32_t pstart = env.single_threaded ? (env.num_params += (uint32_t)np, env.num_params - (uint32_t)np)
-                                                  : atomicAdd(&env.num_params, (uint32_t)np);
+                                                  : gpu::atomic_add(&env.num_params, (uint32_t)np);
             for (int k = 0; k < np; k++) {
                 if (pstart + (uint32_t)k < env.max_params) env.params[pstart + (uint32_t)k] = lp[k];
             }
@@ -3772,7 +3596,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
     return wrapped;
 }
 
-static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
+static GPUCC_NOINLINE uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
     const LocalTypedefTable* ltabs) {
     uint16_t fl = 0, al = 0;
     uint32_t base = parse_type_specifiers(cur, env, fl, al, depth + 1, ltabs);
@@ -3785,14 +3609,13 @@ static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& e
 // ============================================================
 struct GlobalInitVal {
     int64_t  ival;
-    double   fval;
-    bool     is_float;
+    uint8_t  ct;  // ConstEval tag for the payload in ival
     bool     has_reloc;
     uint32_t reloc_target;
     uint8_t  reloc_tkind;
 };
 
-__device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uint32_t& out_str_len) {
+GPUCC_INLINE uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uint32_t& out_str_len) {
     // Handles adjacent C99 string literal concatenation: "hello " "world"
     uint32_t save = cur.pos;
     uint32_t total = 0;
@@ -3828,9 +3651,11 @@ __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uin
     return off;
 }
 
-static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr) {
+static GPUCC_NOINLINE GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr) {
     GlobalInitVal res{};
     if (depth > 20) return res;
+    if (gpu::constant::numeric(*cur.ts, cur.pos, cur.end, env.compile_flags, res.ival, res.ct))
+        return res;
 
     // Strip leading casts like (void*)0 or (const char*)"foo" or ((void *)&sysctl_vals[1]) AND grouping parens!
     uint32_t outer_save = cur.pos;
@@ -3993,57 +3818,28 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         }
         cur.pos = save;
     }
-    // Fast float literal (including cast-wrapped `((float)(-0.00055f))` in FFmpeg aacsbr.c Q31!)
-    if (cur.kind() == TK_FLOAT || ((cur.kind() == TK_MINUS || cur.kind() == TK_PLUS) && cur.kind(1) == TK_FLOAT)) {
-        uint32_t fsave = cur.pos;
-        bool neg = false;
-        if (cur.kind() == TK_MINUS) { neg = true; cur.pos++; }
-        else if (cur.kind() == TK_PLUS) { cur.pos++; }
-        uint64_t bits = cur.tok_val();
-        cur.pos++;
-        int rem_p = outer_parens;
-        while (rem_p > 0 && cur.match(TK_RPAREN)) rem_p--;
-        uint8_t ak = cur.kind();
-        if (rem_p == 0 && (ak == TK_COMMA || ak == TK_RBRACE || ak == TK_SEMI || ak == TK_EOF)) {
-            double dv = 0; memcpy(&dv, &bits, 8);
-            if (neg) dv = -dv;
-            res.is_float = true;
-            res.fval = dv;
-            res.ival = (int64_t)dv;
-            return res;
-        }
-        cur.pos = fsave;
-    }
-
-    // Not a string or symbol-address reloc -> rewind outer parens/casts so parse_const_expr sees full expression!
+    // Typedefs, enum values and sizeof require the general evaluator.
     cur.pos = outer_save;
-
-    // Float literal (possibly negated)
-    if (cur.kind() == TK_FLOAT || ((cur.kind() == TK_MINUS || cur.kind() == TK_PLUS) && cur.kind(1) == TK_FLOAT)) {
-        bool neg = false;
-        if (cur.kind() == TK_MINUS) { neg = true; cur.pos++; }
-        else if (cur.kind() == TK_PLUS) { cur.pos++; }
-        uint64_t bits = cur.tok_val();
-        double dv = 0; memcpy(&dv, &bits, 8);
-        if (neg) dv = -dv;
-        cur.pos++;
-        res.is_float = true;
-        res.fval = dv;
-        res.ival = (int64_t)dv;
-        return res;
-    }
-
-    res.ival = parse_const_expr(cur, env, depth + 1);
+    ConstEval ev{cur, env, depth + 1, ltabs};
+    res.ival = ev.eval_cond();
+    res.ct = ev.last_ct;
     return res;
 }
 
-__device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid, const GlobalInitVal& v, uint8_t target_sec = SEC_DATA) {
+GPUCC_INLINE void store_numeric_bits(uint8_t* data, uint32_t cap, uint32_t off, uint32_t size, uint64_t bits) {
+    if (off > cap || size > cap - off) return;
+    if (size == 4) { uint32_t v = uint32_t(bits); memcpy(data + off, &v, 4); }
+    else if (size >= 8) memcpy(data + off, &bits, 8);
+    else for (uint32_t i = 0; i < size; ++i) data[off + i] = uint8_t(bits >> (8 * i));
+}
+
+GPUCC_INLINE void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid, const GlobalInitVal& v, uint8_t target_sec = SEC_DATA) {
     const TypeRec& t = env.types[tid];
+    if (data_off > env.data_cap || t.size > env.data_cap - data_off) return;
     uint8_t* dst = env.data + data_off;
-    if (data_off + t.size > env.data_cap) return;
 
     if (v.has_reloc && (t.size == 8 || t.size == 4)) {
-        uint32_t ridx = env.single_threaded ? (env.num_data_relocs++) : atomicAdd(&env.num_data_relocs, 1u);
+        uint32_t ridx = env.single_threaded ? (env.num_data_relocs++) : gpu::atomic_add(&env.num_data_relocs, 1u);
         if (ridx < env.max_data_relocs) {
             uint8_t rtype = (t.size == 8) ? R_X86_64_64 : R_X86_64_32S;
             env.data_relocs[ridx] = {data_off, v.reloc_target, (int32_t)v.ival, rtype, v.reloc_tkind, target_sec, 0};
@@ -4051,22 +3847,11 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
         for (uint32_t i = 0; i < t.size; i++) dst[i] = 0;
         return;
     }
-    if (t.kind == TY_F32) {
-        float fv = v.is_float ? (float)v.fval : (float)v.ival;
-        uint32_t bits; memcpy(&bits, &fv, 4);
-        memcpy(dst, &bits, 4);
-    } else if (t.kind == TY_F64 || t.kind == TY_F80) {
-        double dv = v.is_float ? v.fval : (double)v.ival;
-        uint64_t bits; memcpy(&bits, &dv, 8);
-        memcpy(dst, &bits, 8);
-    } else {
-        uint64_t u = (uint64_t)v.ival;
-        if (t.kind == TY_BOOL) u = (u != 0) ? 1 : 0;
-        for (uint32_t i = 0; i < t.size && i < 8; i++) dst[i] = (uint8_t)((u >> (i * 8)) & 0xFF);
-    }
+    store_numeric_bits(env.data, env.data_cap, data_off, t.size,
+                       gpu::constant::bits(v.ival, v.ct, t.kind, t.size));
 }
 
-static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
+static GPUCC_NOINLINE void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) return;
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
     // Strip C99 compound literal prefix `(raw_spinlock_t){...}` AND parenthesized `((kernel_cap_t){...})`!
@@ -4137,7 +3922,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
         } else if (k0 == TK_MINUS && cur.kind(1) == TK_INT) {
             uint8_t k2 = cur.kind(2);
             if (k2 == TK_COMMA || k2 == TK_RBRACE) {
-                uint64_t u = (uint64_t)(-(int64_t)cur.tok_val(1));
+                uint64_t u = gpu::constant::literal_bits(cur.tok_val(1), false, cur.tok_flags(1), true, et.kind, et.size);
                 if (et.kind == TY_BOOL) u = (u != 0) ? 1 : 0;
                 if (off + et.size <= env.data_cap) {
                     uint8_t* dst = env.data + off;
@@ -4177,19 +3962,20 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                 uint8_t* dbase = env.data;
                 uint32_t dcap  = env.data_cap;
                 while (p < end_p) {
-                    uint8_t k0 = __ldg(kinds + p);
+                    uint8_t k0 = gpu::load(kinds + p);
                     if (k0 == TK_RBRACE) break;
                     uint64_t u;
                     uint32_t np;
                     if (k0 == TK_INT) {
-                        uint8_t k1 = (p + 1 < end_p) ? __ldg(kinds + p + 1) : TK_EOF;
+                        uint8_t k1 = (p + 1 < end_p) ? gpu::load(kinds + p + 1) : TK_EOF;
                         if (k1 != TK_COMMA && k1 != TK_RBRACE) break;
-                        u = __ldg(vals + p);
+                        u = gpu::load(vals + p);
                         np = (k1 == TK_COMMA) ? (p + 2) : (p + 1);
-                    } else if (k0 == TK_MINUS && p + 1 < end_p && __ldg(kinds + p + 1) == TK_INT) {
-                        uint8_t k2 = (p + 2 < end_p) ? __ldg(kinds + p + 2) : TK_EOF;
+                    } else if (k0 == TK_MINUS && p + 1 < end_p && gpu::load(kinds + p + 1) == TK_INT) {
+                        uint8_t k2 = (p + 2 < end_p) ? gpu::load(kinds + p + 2) : TK_EOF;
                         if (k2 != TK_COMMA && k2 != TK_RBRACE) break;
-                        u = (uint64_t)(-(int64_t)__ldg(vals + p + 1));
+                        uint16_t flags = cur.ts->d_flags ? gpu::load(cur.ts->d_flags + p + 1) : 0;
+                        u = gpu::constant::literal_bits(gpu::load(vals + p + 1), false, flags, true, et.kind, esz);
                         np = (k2 == TK_COMMA) ? (p + 3) : (p + 2);
                     } else {
                         break;
@@ -4216,9 +4002,8 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                 uint32_t alen = t.is_complete ? t.array_len : UINT32_MAX;
                 uint8_t* dbase = env.data;
                 uint32_t dcap  = env.data_cap;
-                bool is_f32 = (et.kind == TY_F32);
                 while (p < end_p) {
-                    uint8_t k0 = __ldg(kinds + p);
+                    uint8_t k0 = gpu::load(kinds + p);
                     if (k0 == TK_RBRACE) break;
                     bool neg = false;
                     uint32_t vp = p;
@@ -4226,28 +4011,16 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                         neg = (k0 == TK_MINUS);
                         vp = p + 1;
                         if (vp >= end_p) break;
-                        k0 = __ldg(kinds + vp);
+                        k0 = gpu::load(kinds + vp);
                     }
                     if (k0 != TK_FLOAT && k0 != TK_INT) break;
-                    uint8_t k1 = (vp + 1 < end_p) ? __ldg(kinds + vp + 1) : TK_EOF;
+                    uint8_t k1 = (vp + 1 < end_p) ? gpu::load(kinds + vp + 1) : TK_EOF;
                     if (k1 != TK_COMMA && k1 != TK_RBRACE) break;
-                    uint64_t raw = __ldg(vals + vp);
-                    double dv;
-                    if (k0 == TK_FLOAT) memcpy(&dv, &raw, 8);
-                    else dv = (double)(int64_t)raw;
-                    if (neg) dv = -dv;
                     if (idx < alen) {
-                        uint32_t eoff = data_off + idx * esz;
-                        if (eoff + esz <= dcap) {
-                            if (is_f32) {
-                                float fv = (float)dv;
-                                uint32_t b32; memcpy(&b32, &fv, 4);
-                                memcpy(dbase + eoff, &b32, 4);
-                            } else {
-                                uint64_t b64; memcpy(&b64, &dv, 8);
-                                memcpy(dbase + eoff, &b64, 8);
-                            }
-                        }
+                        uint16_t flags = cur.ts->d_flags ? gpu::load(cur.ts->d_flags + vp) : 0;
+                        uint64_t bits = gpu::constant::literal_bits(gpu::load(vals + vp), k0 == TK_FLOAT,
+                                                                    flags, neg, et.kind, esz);
+                        store_numeric_bits(dbase, dcap, data_off + idx * esz, esz, bits);
                     }
                     idx++;
                     p = (k1 == TK_COMMA) ? (vp + 2) : (vp + 1);
@@ -4392,8 +4165,9 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                         if (bw > 0) {
                             GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
                             uint64_t mask = (bw >= 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
-                            uint64_t bits = ((uint64_t)v.ival & mask) << bo;
-                            uint32_t fsz = env.types[cur_tid].size;
+                            const TypeRec& ft = env.types[cur_tid];
+                            uint64_t bits = (gpu::constant::bits(v.ival, v.ct, ft.kind, ft.size) & mask) << bo;
+                            uint32_t fsz = ft.size;
                             for (uint32_t b = 0; b < fsz && cur_off + b < env.data_cap; b++)
                                 env.data[cur_off + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
                         } else {
@@ -4409,8 +4183,9 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                     if (f.bit_width > 0) {
                         GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
                         uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
-                        uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
-                        uint32_t fsz = env.types[f.type_id].size;
+                        const TypeRec& ft = env.types[f.type_id];
+                        uint64_t bits = (gpu::constant::bits(v.ival, v.ct, ft.kind, ft.size) & mask) << f.bit_offset;
+                        uint32_t fsz = ft.size;
                         for (uint32_t b = 0; b < fsz && data_off + f.offset + b < env.data_cap; b++) {
                             env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
                         }
@@ -4446,7 +4221,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
 }
 
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
-__device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
+GPUCC_INLINE uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
     if (cur.kind() == TK_STR) {
         uint32_t len = 1;
         while (cur.kind() == TK_STR) {
@@ -4499,7 +4274,7 @@ __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
 
 // Compute extra trailing bytes needed for GNU C flexible array member initialization in a struct
 // (e.g. `struct pid init_struct_pid = { ..., .numbers = { { .nr = 0, .ns = &init_pid_ns } } };`)!
-static __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, TuEnv& env, uint32_t struct_tid) {
+static GPUCC_NOINLINE uint32_t struct_flex_extra_bytes(TokCursor ic, TuEnv& env, uint32_t struct_tid) {
     const TypeRec& vt = env.types[struct_tid];
     if (vt.kind != TY_STRUCT || vt.members_count == 0 || ic.kind() != TK_LBRACE) return 0;
     const FieldRec& last_f = env.fields[vt.members_start + vt.members_count - 1];
@@ -4550,7 +4325,7 @@ static __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, Tu
 // Fast native GPU handler for Linux 6.12 EXPORT_SYMBOL* file-scope asm(...)!
 // Matches: `.section ".export_symbol","a" ; __export_symbol_<sym>: ; .asciz "<lic>" ; .asciz "<ns>" ; .balign 8 ; .quad <sym> ; .previous`
 // Emits the byte-exact `.export_symbol` custom section + R_X86_64_64 relocation directly on GPU with ZERO GAS!
-static __device__ __noinline__ bool try_emit_export_symbol_dev(
+static GPUCC_NOINLINE bool try_emit_export_symbol_dev(
     TuEnv& env, const char* d_src, const char* txt, uint32_t len)
 {
     uint32_t p = 0;
@@ -4680,7 +4455,7 @@ static __device__ __noinline__ bool try_emit_export_symbol_dev(
 // Fast native GPU handler for Linux 6.12 initcall file-scope asm(...)!
 // Matches: `.section ".initcall<lvl>.init", "a" ; <lbl>: ; .long <sym> - . ; .previous`
 // Emits exact 4-byte R_X86_64_PC32 entry directly on GPU with ZERO GAS!
-static __device__ __noinline__ bool try_emit_initcall_dev(
+static GPUCC_NOINLINE bool try_emit_initcall_dev(
     TuEnv& env, const char* d_src, const char* txt, uint32_t len)
 {
     uint32_t p = 0;
@@ -4795,7 +4570,7 @@ static __device__ __noinline__ bool try_emit_initcall_dev(
 }
 
 // ============================================================
-__device__ inline void run_tu_decl_pass_dev(
+GPUCC_INLINE void run_tu_decl_pass_dev(
     const TokenStreamSoA& ts,
     TuDesc& td,
     TuEnv& env,
@@ -4995,7 +4770,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         // O(1) empty-body stub detection only! All multi-token body scans (is_inline_asm = 1, 2, 4)
                         // run in parallel post-BFS on ONLY the ~5% live functions (restores true O(1) body skip in Decl!).
                         bool is_empty_stub = (!(dflags & SF_WEAK) && tlen == 2 &&
-                                              __ldg(ts.d_kind + body_s) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE);
+                                              gpu::load(ts.d_kind + body_s) == TK_LBRACE && gpu::load(ts.d_kind + body_e) == TK_RBRACE);
                         if (is_empty_stub) {
                             env.syms[sid].is_inline_asm = 3;
                         }
@@ -5011,6 +4786,9 @@ __device__ inline void run_tu_decl_pass_dev(
                             fj.func_flags = (is_si ? 1u : 0u) |
                                             ((dflags & SF_USED) ? 32u : 0u) |
                                             (is_static_cand ? 128u : 0u);
+                        } else {
+                            td.error_code = -32;
+                            return;
                         }
                     }
                     goto next_top_decl;
@@ -5096,13 +4874,13 @@ __device__ inline void run_tu_decl_pass_dev(
                         uint64_t last_ref_h = 0;
                         const uint8_t* tkinds = ts.d_kind;
                         for (uint32_t gp = gi_start; gp < cur.pos; gp++) {
-                            if (__ldg(tkinds + gp) == TK_IDENT &&
-                                (gp == gi_start || (__ldg(tkinds + gp - 1) != TK_DOT && __ldg(tkinds + gp - 1) != TK_ARROW))) {
-                                uint64_t rh = __ldg(ts.d_val + gp);
+                            if (gpu::load(tkinds + gp) == TK_IDENT &&
+                                (gp == gi_start || (gpu::load(tkinds + gp - 1) != TK_DOT && gpu::load(tkinds + gp - 1) != TK_ARROW))) {
+                                uint64_t rh = gpu::load(ts.d_val + gp);
                                 if (rh == last_ref_h) continue;
                                 last_ref_h = rh;
                                 int32_t rsid = tu_find_sym(env, ts.d_src, env.sym_hash,
-                                                           rh, ts.d_src + __ldg(ts.d_off + gp), __ldg(ts.d_len + gp));
+                                                           rh, ts.d_src + gpu::load(ts.d_off + gp), gpu::load(ts.d_len + gp));
                                 if (rsid >= 0) env.syms[rsid].is_referenced = 1;
                             }
                         }
@@ -5150,6 +4928,7 @@ __device__ inline void run_tu_decl_pass_dev(
 // ============================================================
 // 32-Thread Warp-Cooperative Decl Pass + Phase 3A/3B Parallel Function Decls
 // ============================================================
+#ifndef GPUCC_SYCL
 struct WarpDeclSmem {
     uint32_t cmd; // 0=DONE, 1=FLAT_NUMERIC, 2=FLAT_STRUCT_OR_ND, 3=INT_EXPR_ARRAY, 4=REF_SCAN, 5=SCAN_BATCH, 6=GENERAL_BRACED_ARR
     uint32_t p0, p1, p2, p3, p4, p5;
@@ -5188,44 +4967,10 @@ struct WarpDeclSmem {
 
 __device__ __forceinline__ void warp_store_numeric_val(
     uint8_t* dbase, uint32_t dcap, uint32_t eoff, uint8_t kind, uint32_t esz,
-    bool is_float_tok, uint64_t raw_val, bool neg)
+    bool is_float_tok, uint64_t raw_val, bool neg, uint16_t flags)
 {
-    if (eoff + esz > dcap) return;
-    if (kind == TY_F32) {
-        double dv;
-        if (is_float_tok) memcpy(&dv, &raw_val, 8);
-        else dv = (double)(int64_t)raw_val;
-        if (neg) dv = -dv;
-        float fv = (float)dv;
-        uint32_t b32; memcpy(&b32, &fv, 4);
-        memcpy(dbase + eoff, &b32, 4);
-    } else if (kind == TY_F64 || kind == TY_F80) {
-        double dv;
-        if (is_float_tok) memcpy(&dv, &raw_val, 8);
-        else dv = (double)(int64_t)raw_val;
-        if (neg) dv = -dv;
-        uint64_t b64; memcpy(&b64, &dv, 8);
-        memcpy(dbase + eoff, &b64, 8);
-    } else {
-        uint64_t u;
-        if (is_float_tok) {
-            double dv; memcpy(&dv, &raw_val, 8);
-            if (neg) dv = -dv;
-            u = (uint64_t)(int64_t)dv;
-        } else {
-            u = neg ? (uint64_t)(-(int64_t)raw_val) : raw_val;
-        }
-        if (kind == TY_BOOL) u = (u != 0) ? 1 : 0;
-        if (esz == 1)      dbase[eoff] = (uint8_t)u;
-        else if (esz == 2) {
-            if ((eoff & 1u) == 0) *(uint16_t*)(dbase + eoff) = (uint16_t)u;
-            else { dbase[eoff] = (uint8_t)u; dbase[eoff + 1] = (uint8_t)(u >> 8); }
-        } else if (esz == 4) {
-            uint32_t v32 = (uint32_t)u; memcpy(dbase + eoff, &v32, 4);
-        } else if (esz == 8) {
-            memcpy(dbase + eoff, &u, 8);
-        }
-    }
+    uint64_t bits = gpu::constant::literal_bits(raw_val, is_float_tok, flags, neg, kind, esz);
+    store_numeric_bits(dbase, dcap, eoff, esz, bits);
 }
 
 static __device__ __noinline__ void warp_exec_flat_numeric(
@@ -5274,7 +5019,8 @@ static __device__ __noinline__ void warp_exec_flat_numeric(
             uint32_t my_idx = idx + __popc(num_mask & below);
             if (my_idx < alen) {
                 warp_store_numeric_val(dbase, dcap, doff + my_idx * esz, ekind, esz,
-                                       k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS);
+                                       k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS,
+                                       ts.d_flags ? __ldg(ts.d_flags + pos) : 0);
             }
         }
         idx += __popc(num_mask);
@@ -5372,7 +5118,8 @@ static __device__ __noinline__ void warp_exec_flat_struct_or_2d(
                 if (i0 < alen && i1 < d1_len && f_idx < nfields) {
                     uint32_t eoff = doff + i0 * esz + (i1 * nfields + f_idx) * ssz;
                     warp_store_numeric_val(dbase, dcap, eoff, skind, ssz,
-                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS);
+                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS,
+                                           ts.d_flags ? gpu::load(ts.d_flags + pos) : 0);
                 }
             } else {
                 if (i0 < alen && f_idx < nfields) {
@@ -5381,7 +5128,8 @@ static __device__ __noinline__ void warp_exec_flat_struct_or_2d(
                     uint8_t  fk   = (mode == 1u) ? skind : ws.fkind[f_idx];
                     uint32_t fz   = (mode == 1u) ? ssz   : (uint32_t)ws.fsz[f_idx];
                     warp_store_numeric_val(dbase, dcap, eoff, fk, fz,
-                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS);
+                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS,
+                                           ts.d_flags ? gpu::load(ts.d_flags + pos) : 0);
                 }
             }
         }
@@ -5528,6 +5276,7 @@ static __device__ __noinline__ void warp_exec_int_expr_array(
         __syncwarp();
         bool lane_ok = true;
         int64_t val = 0;
+        uint8_t value_ct = 0;
         if (lane < batch_n) {
             uint32_t es = ws.elem_s[lane];
             uint32_t ee = ws.elem_e[lane];
@@ -5541,12 +5290,14 @@ static __device__ __noinline__ void warp_exec_int_expr_array(
                 val = cev.eval_cond();
                 lane_ok = (ec.pos == ee);
             }
+            value_ct = cev.last_ct;
         }
         if (__ballot_sync(0xFFFFFFFFu, !lane_ok) != 0u) { ok = 0; break; }
         if (lane < batch_n) {
             uint32_t my_idx = base_idx + lane;
             if (my_idx < alen) {
-                warp_store_numeric_val(dbase, dcap, doff + my_idx * esz, ekind, esz, false, (uint64_t)val, false);
+                store_numeric_bits(dbase, dcap, doff + my_idx * esz, esz,
+                                   gpu::constant::bits(val, value_ct, ekind, esz));
             }
         }
         base_idx += batch_n;
@@ -6102,6 +5853,7 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
         uint32_t my_idx = UINT32_MAX;
         uint32_t my_vs = 0u, my_ee = 0u;
         int64_t my_val = 0;
+        uint8_t value_ct = 0;
         if (lane < batch_n) {
             uint32_t es = ws.elem_s[lane];
             uint32_t ee = ws.elem_e[lane];
@@ -6131,6 +5883,7 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                         iv = icev.eval_cond();
                         if (ic.pos != q) lane_ok = false;
                     }
+                    iv = icev.integer_value(iv);
                     if (lane_ok && (iv < 0 || iv >= 1000000LL)) lane_ok = false;
                     if (lane_ok) {
                         my_idx = (uint32_t)iv;
@@ -6143,6 +5896,7 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                                 my_val = vcev.eval_cond();
                                 if (vc.pos != ee) lane_ok = false;
                             }
+                            value_ct = vcev.last_ct;
                         } else {
                             // Verify every token in [my_vs, ee) is TK_STR (or single 0 for char* NULL)!
                             uint8_t vk0 = __ldg(kinds + my_vs);
@@ -6173,7 +5927,8 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
         // Commit writes IN PARALLEL across all 32 lanes!
         if (lane < batch_n && my_idx < alen) {
             if (submode == 0u) {
-                warp_store_numeric_val(dbase, dcap, doff + my_idx * esz, ekind, esz, false, (uint64_t)my_val, false);
+                store_numeric_bits(dbase, dcap, doff + my_idx * esz, esz,
+                                   gpu::constant::bits(my_val, value_ct, ekind, esz));
             } else if (submode == 2u) {
                 // `char[N]` inline string copy
                 uint32_t eoff = doff + my_idx * esz;
@@ -6217,7 +5972,6 @@ static __device__ __noinline__ void warp_exec_float_expr_array(
     uint32_t esz    = ws.p4;
     uint8_t  ekind  = (uint8_t)ws.p5;
     const uint8_t*  kinds = ts.d_kind;
-    const uint64_t* tvals = ts.d_val;
     uint8_t* dbase = env.data;
     uint32_t dcap  = env.data_cap;
 
@@ -6287,111 +6041,14 @@ static __device__ __noinline__ void warp_exec_float_expr_array(
         uint64_t raw = 0ULL;
         if (lane < batch_n) {
             uint32_t s = ws.elem_s[lane], e = ws.elem_e[lane];
-            double   vstk[8] = {};
-            uint8_t  ostk[8] = {}; // TK_LPAREN, TK_PLUS/TK_MINUS/TK_STAR/TK_SLASH, unary 0x80|TK_MINUS/TK_PLUS/TK_FLOAT_KW
-            int vsp = 0, osp = 0;
-            bool expect_val = true;
-            auto fprec = [](uint8_t o) -> int {
-                if (o & 0x80u) return 3;
-                if (o == TK_STAR || o == TK_SLASH) return 2;
-                if (o == TK_PLUS || o == TK_MINUS) return 1;
-                return 0;
-            };
-            auto fapply = [&]() -> bool {
-                if (osp <= 0) return false;
-                uint8_t o = ostk[--osp];
-                if (o & 0x80u) {
-                    if (vsp < 1) return false;
-                    uint8_t uo = o & 0x7Fu;
-                    if (uo == TK_MINUS) vstk[vsp - 1] = -vstk[vsp - 1];
-                    else if (uo == TK_FLOAT_KW) vstk[vsp - 1] = (double)(float)vstk[vsp - 1];
-                    return true;
-                }
-                if (vsp < 2) return false;
-                double b = vstk[--vsp];
-                double a = vstk[vsp - 1];
-                if (o == TK_PLUS) vstk[vsp - 1] = a + b;
-                else if (o == TK_MINUS) vstk[vsp - 1] = a - b;
-                else if (o == TK_STAR) vstk[vsp - 1] = a * b;
-                else if (o == TK_SLASH) { if (b == 0.0) return false; vstk[vsp - 1] = a / b; }
-                else return false;
-                return true;
-            };
-            uint32_t q = s;
-            while (q < e && lane_ok) {
-                uint8_t k = __ldg(kinds + q);
-                if (expect_val) {
-                    if (k == TK_FLOAT || k == TK_INT) {
-                        if (vsp >= 8) { lane_ok = false; break; }
-                        double dv = 0.0;
-                        uint64_t tv = __ldg(tvals + q);
-                        if (k == TK_FLOAT) memcpy(&dv, &tv, 8);
-                        else dv = (double)(int64_t)tv;
-                        vstk[vsp++] = dv;
-                        expect_val = false;
-                        q++;
-                    } else if (k == TK_MINUS || k == TK_PLUS) {
-                        if (osp >= 8) { lane_ok = false; break; }
-                        ostk[osp++] = (uint8_t)(k | 0x80u);
-                        q++;
-                    } else if (k == TK_LPAREN) {
-                        // Check `(float)` / `(double)` cast vs grouping `(`
-                        uint32_t c = q + 1u;
-                        while (c < e && (__ldg(kinds + c) == TK_CONST || __ldg(kinds + c) == TK_VOLATILE)) c++;
-                        uint8_t ck = (c < e) ? __ldg(kinds + c) : TK_EOF;
-                        if ((ck == TK_FLOAT_KW || ck == TK_DOUBLE || ck == TK_FLOAT32 || ck == TK_FLOAT64) &&
-                            c + 1u < e && __ldg(kinds + c + 1u) == TK_RPAREN) {
-                            if (ck == TK_FLOAT_KW || ck == TK_FLOAT32) {
-                                if (osp >= 8) { lane_ok = false; break; }
-                                ostk[osp++] = (uint8_t)(TK_FLOAT_KW | 0x80u);
-                            }
-                            q = c + 2u;
-                        } else {
-                            if (osp >= 8) { lane_ok = false; break; }
-                            ostk[osp++] = TK_LPAREN;
-                            q++;
-                        }
-                    } else {
-                        lane_ok = false;
-                    }
-                } else {
-                    if (k == TK_RPAREN) {
-                        while (osp > 0 && ostk[osp - 1] != TK_LPAREN) {
-                            if (!fapply()) { lane_ok = false; break; }
-                        }
-                        if (!lane_ok || osp == 0) { lane_ok = false; break; }
-                        osp--;
-                        q++;
-                    } else {
-                        int pr = fprec(k);
-                        if (pr == 0) { lane_ok = false; break; }
-                        while (osp > 0 && ostk[osp - 1] != TK_LPAREN && fprec(ostk[osp - 1]) >= pr) {
-                            if (!fapply()) { lane_ok = false; break; }
-                        }
-                        if (!lane_ok || osp >= 8) { lane_ok = false; break; }
-                        ostk[osp++] = k;
-                        expect_val = true;
-                        q++;
-                    }
-                }
-            }
-            if (lane_ok && !expect_val) {
-                while (osp > 0) {
-                    if (ostk[osp - 1] == TK_LPAREN || !fapply()) { lane_ok = false; break; }
-                }
-            } else {
-                lane_ok = false;
-            }
-            if (lane_ok && vsp == 1) {
-                double dv = vstk[0];
-                memcpy(&raw, &dv, 8);
-            } else {
-                lane_ok = false;
-            }
+            TypeRec target{};
+            target.kind = ekind;
+            target.size = esz;
+            lane_ok = eval_numeric_init_bits(ts, s, e, target, raw, env.compile_flags);
         }
         if (__ballot_sync(0xFFFFFFFFu, !lane_ok) != 0u) { ok = 0u; break; }
         if (lane < batch_n && idx + lane < alen) {
-            warp_store_numeric_val(dbase, dcap, doff + (idx + lane) * esz, ekind, esz, true, raw, false);
+            store_numeric_bits(dbase, dcap, doff + (idx + lane) * esz, esz, raw);
         }
         idx += batch_n;
         __syncwarp();
@@ -10865,3 +10522,5 @@ static __global__ void k_decl_pass(
     d_tu_func_counts[tu] = cnt;
     d_tus[tu].func_count = cnt;
 }
+
+#endif // GPUCC_SYCL

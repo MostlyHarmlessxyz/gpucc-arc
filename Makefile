@@ -63,6 +63,12 @@ $(OBJDIR)/test_%.o: tests/test_%.cu Makefile | $(OBJDIR)
 $(OBJDIR)/test_%: $(OBJDIR)/test_%.o
 	$(GPU_CXX) $(GPU_LINK) $^ -o $@
 
+$(OBJDIR)/test_frontend: $(OBJDIR)/test_frontend.o $(OBJDIR)/frontend.o
+	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+
+test-frontend: $(OBJDIR)/test_frontend
+	GPUCC_INCLUDE_DIR=$(CURDIR)/include $< tests/c99_torture.c tests/kernel_features_test.c tests/asm_torture.c
+
 test-preprocess: $(OBJDIR)/test_preprocess
 	$<
 	$< --check-overflow --check-boundary --check-recovery
@@ -75,16 +81,34 @@ test-lexer: $(OBJDIR)/test_lexer
 
 test-index: $(OBJDIR)/test_struct_index
 	$<
-.PHONY: test-lexer test-index
+.PHONY: test-lexer test-index test-frontend
 
 ifeq ($(BACKEND),sycl)
+PARSERS := $(OBJDIR)/generated
+PARSER_SRC := gpu_decl_pass.cuh gpu_func_codegen.cuh gpu_parse_lean.cuh
+PARSER_DEPS := $(PARSER_SRC) gpu_ir.cuh gpu_types.cuh gpu_x86_enc.cuh gpu_parser_stack.hpp \
+               gpu_typed_const.hpp gpu_softfloat.hpp gpu_sizes.hpp common.cuh
+$(addprefix $(PARSERS)/,$(PARSER_SRC)) &: scripts/lower_device_recursion.py $(addprefix src/,$(PARSER_DEPS))
+	uv run --no-project python -B $< --out $(PARSERS)
+
+$(OBJDIR)/sycl_decl.o: $(PARSERS)/gpu_decl_pass.cuh
+$(OBJDIR)/sycl_decl.o: GPU_COMPILE += -I$(PARSERS) -Isrc
+
+$(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend.o $(OBJDIR)/sycl_decl.o
+	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+
+test-decl: $(OBJDIR)/test_decl
+	$<
+
+.PHONY: test-decl
+
 $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -Isrc -MMD -MP -c $< -o $@
 
 test-vfs: $(OBJDIR)/test_vfs
 	$<
 
-INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack)
+INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach)
 test-infra: $(INFRA_TESTS)
 	@set -e; for t in $^; do echo "==> $$t"; "$$t"; done
 

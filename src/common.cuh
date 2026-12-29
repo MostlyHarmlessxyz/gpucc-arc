@@ -88,6 +88,14 @@ template <class T> GPUCC_INLINE int popcount(T x) {
     if constexpr (sizeof(T) == 8) return __popcll(x);
     return __popc(x);
 }
+template <class T> GPUCC_INLINE int first_set(T x) {
+    if constexpr (sizeof(T) == 8) return __ffsll(x);
+    return __ffs(x);
+}
+template <class T> GPUCC_INLINE int leading_zeros(T x) {
+    if constexpr (sizeof(T) == 8) return __clzll(x);
+    return __clz(x);
+}
 #endif
 } // namespace gpu
 

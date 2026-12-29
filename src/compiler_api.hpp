@@ -3,6 +3,7 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <memory>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/uio.h>
@@ -124,6 +125,9 @@ struct CompiledObjResult {
 };
 
 struct GpuPchContext {
+#ifdef GPUCC_SYCL
+    std::shared_ptr<void> tables;
+#endif
     uint32_t num_pchs      = 0;
     uint32_t pch_max_jobs  = 0;
     uint32_t max_pch_syms  = 0;
@@ -151,6 +155,9 @@ struct GpuPchContext {
 void gpu_arch_d_release_pool();
 void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
+#ifdef GPUCC_SYCL
+void gpu_release_stream(TokenStreamSoA& ts);
+#endif
 
 // frontend.cu
 void gpu_preprocess_batch(
