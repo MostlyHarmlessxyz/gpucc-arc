@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An experimental C99 / GNU-C compiler that runs its entire pipeline on an NVIDIA GPU.</strong>
+  <strong>An experimental C99 / GNU-C compiler for Intel Arc A750 and NVIDIA GPUs.</strong>
 </p>
 
 <p align="center">
@@ -20,9 +20,9 @@
 
 ---
 
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
+**`gpucc`** runs **preprocessing, lexing, structural indexing, type and declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** on the GPU. It uses SYCL with Level Zero on the Intel Arc A750 and CUDA on NVIDIA hardware.
 
-The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
+The host builds a deduplicated file image, schedules kernels, handles GNU assembly when needed, writes objects and invokes the system linker. The C parser and code generator run on the device.
 
 ### What It Compiles
 
@@ -44,14 +44,16 @@ Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**
 
 ## Quickstart
 
-The default build targets the Intel Arc A750 and currently supports GPU
-preprocessing with `-E`. See [Intel Arc setup and tests](docs/intel-arc.md)
-for the SYCL builds and their limits. The complete C compiler uses CUDA.
+The default build targets the Intel Arc A750 on x86-64 Linux. Install
+Intel oneAPI DPC++/C++, the Intel compute runtime, Level Zero, Clang,
+`uv`, GCC and binutils. See [Intel Arc setup and tests](docs/intel-arc.md)
+for the tested versions, build times and memory limits.
 
 ```fish
 make -j
-./build/gpucc -E --profile tests/c99_torture.c -o build/torture.i
-make test-sycl-stages
+make test
+./build/gpucc --profile tests/c99_torture.c -lm -o build/torture
+./build/torture
 ```
 
 ### CUDA compiler
@@ -121,7 +123,7 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
 - **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
 - **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **CUDA-only**: Requires an NVIDIA GPU (`sm_75`+ tested; auto-detected by `Makefile`).
+- **Supported devices** include the Intel Arc A750 over Level Zero and NVIDIA GPUs (`sm_75`+ tested). The CUDA build detects the compute capability automatically.
 
 ---
 
@@ -144,7 +146,8 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 - [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
 - [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
 - [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
-- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
+- [docs/intel-arc.md](docs/intel-arc.md) — Intel Arc setup, verification and measurements
+- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon and standalone `gpucc-client`
 
 ## License
 

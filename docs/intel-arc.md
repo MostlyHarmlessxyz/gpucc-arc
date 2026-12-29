@@ -1,43 +1,64 @@
 # Intel Arc A750
 
-The default build runs **preprocessing** on an Arc A750 through SYCL and Level
-Zero. Use `-E` to inspect the source that would enter the lexer. The Intel
-executable currently rejects requests for object code. Use `BACKEND=cuda` for
-the complete compiler, including architectures A through D and daemon mode.
+The default build targets the Intel Arc A750 through SYCL and Level Zero.
+Architecture D runs the C frontend, IR generation, register allocation,
+x86-64 encoding and ELF64 emission on the GPU. GNU assembly can use the
+in-process assembler or GNU `as`. Executable builds use the host C driver
+only to link completed objects.
 
 ## Build and run
 
-Run these commands from the repository root. The build looks for `icpx` on
-PATH and in the system and per-user oneAPI compiler installations. Set
-`ICPX=/path/to/icpx` on the make command line to select another installation.
-The SYCL loader and Level Zero adapter must be visible to the dynamic linker.
+Run these commands from the repository root on x86-64 Linux with Intel
+oneAPI DPC++/C++, the Intel compute runtime, Level Zero, Clang, Python,
+`uv`, GCC and binutils. The build looks for `icpx` on PATH, then under
+`/opt/intel/oneapi/compiler/latest` and `~/intel/oneapi/compiler/latest`.
+Override it with `ICPX=/path/to/icpx`. The SYCL and Level Zero libraries
+must be visible to the dynamic loader. Check `sycl-ls` for a Level Zero
+A750 entry.
 
 ```fish
 make -j
-./build/gpucc -E --profile tests/c99_torture.c -o build/torture.i
+make test
+./build/gpucc --profile tests/c99_torture.c -lm -o build/torture
+./build/torture
+./build/gpucc -E tests/c99_torture.c -o build/torture.i
+./build/gpucc -c tests/asm_torture.c -o build/asm.o
+readelf -hSWr build/asm.o
 
 make -j BACKEND=sycl SYCL_MODE=jit
-./build/gpucc -E -DVALUE=7 -Iinclude example.c
 make -j BACKEND=sycl SYCL_MODE=aot
 
 make -j BACKEND=cuda GPU_ARCH=sm_86
 make test BACKEND=cuda GPU_ARCH=sm_86
 ```
 
-The release target uses `-std=c++17 -O2 -fsycl -fsycl-device-code-split=per_source`
-with `-fsycl-targets=spir64_gen -Xs "-device acm-g10"`. JIT uses
-`-fsycl-targets=spir64`. Artifacts live under `build/sycl/{aot,jit}` and
+Both SYCL modes compile shared `.cu` files as C++17 with `-x c++ -O2
+-fsycl -fsycl-device-code-split=per_source`. AOT uses
+`-fsycl-targets=spir64_gen -Xs "-device acm-g10"` and a relocatable
+device image per source file. The standalone tests can reuse these images.
+JIT uses `-fsycl-targets=spir64`. It moves the expensive Intel device
+compilation to first use. Allow several minutes and several GiB of host
+memory per concurrent parser compilation. Set `SYCL_CACHE_PERSISTENT=1`
+to reuse JIT images across processes. The first build of a new parser
+image can still take minutes.
+
+Intermediates live under `build/sycl/{aot,jit}` and
 `build/cuda/<architecture>`. The active compiler at `build/gpucc` is a hard
 link so executable-relative builtin header discovery still works. Set
-`GPUCC_INCLUDE_DIR` when running a mode-specific executable outside the repo.
-The standalone `build/gpucc-client` needs only GCC and the C runtime.
+`GPUCC_INCLUDE_DIR` to an absolute path when running a mode-specific
+executable outside the repo. The standalone `build/gpucc-client` needs
+only GCC and the C runtime.
 
-`-E` accepts ordinary input, include, macro and batch options. With several
-files it writes the expanded sources to stdout in argument order. A single
-source can use `-o`. The driver keeps the VFS on the device across waves and
-retries a smaller undelivered wave on memory exhaustion. A single TU that
-does not fit fails with a diagnostic. Set `GPUCC_VRAM_BUDGET_MB` to a
-nonnegative integer to restrict the process's device USM budget in MiB.
+For a private daemon, use a separate socket for each backend and mode.
+
+```fish
+set -lx GPUCC_DAEMON_SOCK (mktemp -d)/gpucc.sock
+set -lx GPUCC_DAEMON_BIN (realpath build/gpucc)
+./build/gpucc --client --profile -c tests/asm_torture.c -o build/asm.o
+./build/gpucc-client --profile -c tests/asm_torture.c -o build/asm.o
+./build/gpucc --daemon-stop
+rmdir (dirname $GPUCC_DAEMON_SOCK)
+```
 
 ## Validated environment
 
@@ -56,12 +77,49 @@ nonnegative integer to restrict the process's device USM budget in MiB.
 | Subgroups | 8, 16 and 32 lanes |
 | Arithmetic | 64-bit atomics available, no hardware FP64 |
 
-The runtime checks the backend, vendor and PCI device ID. An unavailable
-A750 is an error even if an integrated Intel GPU or an OpenCL CPU device is
-available. It reserves the larger of 512 MiB and 15% of total memory. Peak
-USM in the profile counts live application allocations and excludes
-driver-managed resources. Device kernels use integer encodings for the
-standalone floating-point tests. FP64 driver emulation is unnecessary.
+## Execution and limits
+
+* The runtime checks the Level Zero backend, Intel vendor and PCI device ID.
+  An unavailable A750 is an error even if an integrated GPU or CPU is
+  visible. The queue is in order and profiling is enabled.
+* The host packs the file closure into one transfer. Both preprocessors
+  check allocation and output limits before gathering expanded chunks.
+  The Intel preprocessor uses the general directive interpreter and an
+  iterative expander. The lexer scans nine-state transitions in source
+  order. The structural index uses stable radix sorting and sizes the pair
+  key for the TU count and brace depth.
+* During the build, `scripts/lower_device_recursion.py` reads Clang's JSON
+  AST and rewrites 317 calls in 11 groups of mutually recursive parser
+  routines into bounded dispatch loops. A worker has a private view of its
+  token streams and a separate stack in device USM. Editing the parser can
+  change the call graph. The script rejects unrecognized cycles and changed
+  call counts. Inspect the original routines and the corresponding generated
+  headers under the mode's `generated/` directory before updating the groups.
+  This transformation concerns the compiler's implementation. Input C
+  programs can still call themselves recursively.
+* The integer IEEE routines round decimal and hexadecimal literals to nearest
+  with ties to even. Float literals round directly to binary32 before being
+  widened to the token representation. The target uses x86 SSE instructions.
+  The existing binary64 computation convention for `long double` remains.
+  No FP64 driver emulation is needed.
+* D uses the general declaration and function parsers. It follows reachable
+  functions to a fixed point and sorts jobs by length. Large eligible
+  switches run in finite skeleton, chunk, stitch and retry passes. Failed
+  speculative splits use the ordinary parser. Storage exhaustion and
+  unresolved jumps are errors. Only identical optimized IR without
+  relocations is eligible for sharing machine-code generation. Each
+  emitted function keeps its own symbol and address.
+* Architectures A, B and C are experimental direct encoders. A assigns a
+  TU to a work-item, B distributes a TU's functions over a SIMD16
+  subgroup, and C schedules functions in descending token-count order.
+  Use D for GNU inline assembly and multi-PCH.
+* The runtime reserves the larger of 512 MiB and 15% of total VRAM.
+  `--batch-size` is an upper bound. The driver discards idle workspaces,
+  can abandon cached PCH state, reduces a pending wave and, if needed,
+  rebuilds its file closure. A single TU that cannot fit fails with a
+  diagnostic. Set `GPUCC_VRAM_BUDGET_MB` before process or daemon startup to
+  cap device USM in MiB. The reported peak tracks the process's USM
+  allocations. Driver allocations can add to the physical peak.
 
 ## Verification
 
@@ -69,79 +127,191 @@ standalone floating-point tests. FP64 driver emulation is unnecessary.
 make -j BACKEND=sycl SYCL_MODE=jit all test-sycl-stages
 make -j BACKEND=sycl SYCL_MODE=aot all test-sycl-stages
 uv run --no-project python -B scripts/check_preprocess.py
-uv run --no-project python -B scripts/check_preprocess.py --benchmarks
+uv run --no-project python -B scripts/check_backend.py --experimental --budget-mb 48
+uv run --no-project python -B tests/test_switches.py
 ```
 
-The stage tests cover USM, async errors, atomic publication, subgroups,
-local memory, hierarchical scans, noncommuting nine-state DFA composition,
-stable radix sorting, integer IEEE arithmetic, bounded parser stacks, VFS
-uploads and preprocessing. The macro tests exercise two guarded header
-closures of over 96 KiB across 32 TUs, cloning and refreshing snapshots,
-source and header changes, boundary-spanning macros, error recovery and
-a forced-header expansion containing 9 MiB of payload.
+The backend checks compile real executables and compare stdout, stderr
+and exit status with GCC. They also inspect ELF symbols and relocations,
+link across compilers, compare two PCH groups against disabled PCH,
+test archive splitting, and exercise cold and resident error recovery.
+The switch test runs each generated function for every arm, compares
+objects across repeated builds and checks the trace for single-worker
+execution and forced retry.
 
-The comparison script checks the exact JIT and AOT fixture bytes and runs
-both original and preprocessed programs through GCC as a test oracle. It
-compares exit status, stdout and stderr. It passes GCC's major and minor
-versions to the preprocessor because the project's default userspace
-predefines omit them. Otherwise glibc emits compatibility typedefs for
-`_Float32` and related types that conflict with GCC's builtin types.
-The `-E` implementation itself does all C preprocessing on the GPU.
+The separate preprocessor check uses GCC to compile both the source and
+the expanded `.i` file to isolate frontend behavior. It supplies GCC's
+major and minor versions to select the same glibc definitions. Otherwise
+glibc can emit typedefs for `_Float32` and related types that conflict
+with a modern GCC's builtin types.
 
-For the original CUDA comparison, copy `tests/test_preprocess.cu` into
-a checkout of `15c7fcf`. On an idle RTX 3090 with CUDA 11.8, bind the
-selected card by UUID in `CUDA_VISIBLE_DEVICES` and run
+## CUDA differential
+
+For an independent reference, place `tests/test_preprocess.cu` and
+`tests/test_lexer.cu` in a checkout of `15c7fcf`. The fixture sources
+and all included headers are generated locally in the tests. Use an
+idle RTX 3090, with `CUDA_VISIBLE_DEVICES` set to its UUID. On the
+reference host run
 
 ```fish
 mkdir -p build
-/usr/local/cuda-11.8/bin/nvcc -O2 -std=c++17 -arch=sm_86 tests/test_preprocess.cu -o build/test_preprocess
+for stage in preprocess lexer
+    /usr/local/cuda-11.8/bin/nvcc -O2 -std=c++17 -arch=sm_86 tests/test_$stage.cu -o build/test_$stage
+end
 ./build/test_preprocess --dump-pp > build/cuda.pp
+./build/test_lexer --dump-tokens > build/cuda.tokens
 ```
 
-Copy the binary dump back and run
-`uv run --no-project python -B scripts/check_preprocess.py --cuda-dump build/cuda.pp`.
-The fixture uses private headers and preserves TU byte ranges, whitespace
-and NUL terminators. On the current CUDA tree, use
-`make test-preprocess BACKEND=cuda GPU_ARCH=sm_86` for the additional
-overflow and recovery cases.
+After copying the two dumps to the local build directory, run
 
-## Preprocessing measurements
+```fish
+uv run --no-project python -B scripts/check_preprocess.py --cuda-dump build/cuda.pp
+for mode in jit aot
+    ./build/sycl/$mode/test_lexer --dump-tokens > build/$mode.tokens
+    cmp build/cuda.tokens build/$mode.tokens
+end
+```
 
-`--benchmarks` uses the unpacked `benchmarks/zlib-1.3.1` and
-`benchmarks/sqlite-amalgamation-3470200` trees. Each row covers five
-separate processes with warm OS and driver caches. Wall time includes
-startup, output capture and shutdown. P95 uses nearest rank, the maximum
-of five samples. The kernel column sums individual device execution
-intervals for each run and reports their median. A first uncached JIT
-build can add tens of seconds of host compilation.
+The A750 modes matched the original CUDA dumps byte for byte. The
+preprocessor dump was 13,925 bytes, including whitespace and TU terminators.
+The 74,439-byte lexer dump covered 2,030 tokens across eight TUs.
+Separate regression inputs exercise changes where the original CUDA
+results were incorrect. These include a forced header expanding to 9 MiB
+of payload, a builtin macro crossing a 256-byte boundary and a TU nested
+65,537 braces deep. The standalone CUDA frontend uses the driver's
+48 KiB stack setting.
 
-| Sources | Mode | Median wall | P95 wall | Median kernels | Peak USM |
-|---|---|---:|---:|---:|---:|
-| zlib 1.3.1, 15 TUs | AOT | 211.6 ms | 224.7 ms | 62.2 ms | 2,276.2 MiB |
-| zlib 1.3.1, 15 TUs | JIT | 214.0 ms | 219.9 ms | 57.5 ms | 2,276.2 MiB |
-| SQLite 3.47.2, 2 TUs | AOT | 366.5 ms | 400.3 ms | 197.7 ms | 2,295.2 MiB |
-| SQLite 3.47.2, 2 TUs | JIT | 346.4 ms | 356.9 ms | 190.6 ms | 2,295.2 MiB |
+## Timing methodology
 
-Both modes produced identical bytes. A 16 MiB budget split zlib into five
-waves and preserved the output. The default favors more independent
-expansion workers. The directive and expansion kernels use SIMD16 and
-128 GRFs. Trials of SIMD16/32 with 128/256 GRFs all matched the fixture.
-The Intel compiler reported spills in both kernels in all four builds.
-SIMD32 increased spills, and the 256-GRF mode did not show a consistent
-enough improvement to enable it by default.
+Unpack zlib 1.3.1 and SQLite 3.47.2 under `benchmarks/zlib-1.3.1` and
+`benchmarks/sqlite-amalgamation-3470200`. Use a separate output file
+for each executable.
 
-## Remaining work
+```fish
+for mode in aot jit
+    uv run --no-project python -B scripts/bench_arc.py --gpucc build/sycl/$mode/gpucc --json build/bench-$mode.json
+end
+```
 
-CUDA runtime comparison requires an idle reference card. The SYCL lexer,
-structural index, declaration environments, native IR and x86 lowering,
-ELF generation and daemon are still pending. Only preprocessing macro
-snapshots are available on Intel. The full `make test BACKEND=sycl`
-continues to require native object generation and fails at the first C99
-compilation until that work is complete.
+Each workload has a verification run, five independent processes, an explicit
+daemon launch and first request, then 20 requests via the C client. OS and
+driver caches stay warm. The script records compile wall time including
+object output, link time, their sum, per-stage profiles and wave counts.
+The client `--help` measurement includes process startup, argument handling
+and a socket round trip. P95 is the nearest rank, so the five-process P95
+is the maximum. The generated programs must reproduce GCC's stdout, stderr
+and exit code. The zlib driver checks a 4 MiB round trip. The SQLite test
+inserts 10,000 rows and checks the query results.
 
-The floating-point routines and parser stack are independently tested.
-`uv run --no-project python -B scripts/lower_device_recursion.py --out build/parser-headers`
-uses the Clang JSON AST to transform 317 parser calls in 11 recursive
-groups into explicit continuations. Generated headers go in the build
-tree. This is a standalone source transformation. Type traversal, the
-remaining D helpers and per-worker stack integration are still required.
+The SYCL profile counts actual kernel durations. Host time spent generating
+device code can dominate a first JIT request. In one uncached D run on a
+minimal program the compiler reported 409.6 seconds of wall time and
+9.34 ms of device time. This observation is outside the warm-cache table.
+Intel's compiler reported register spills in the general parser, preprocessor
+and register allocator. SIMD16 and SIMD32 preprocessor trials with 128 and
+256 GRFs all matched the fixture. SIMD32 increased spills and the larger
+register file gave inconsistent timing improvements, so 128 GRFs remains
+the default.
+
+## Architecture D measurements
+
+Each pair is median / P95 in milliseconds. The process and client columns
+include object writes. Linking and execution are outside those columns.
+Startup and first compilation are separate single measurements. Peak
+memory is in MiB. All six workloads used one wave per request.
+
+| Build | Workload | New process | Startup + first | Warm client | Warm GPU | Peak |
+|---|---|---:|---:|---:|---:|---:|
+| A750 AOT | C99 | 345.3 / 373.1 | 127.2 + 232.2 | 120.9 / 125.3 | 113.8 / 117.4 | 435.4 |
+| A750 AOT | Kernel | 243.8 / 259.8 | 114.8 + 140.1 | 48.8 / 51.8 | 42.2 / 45.3 | 136.0 |
+| A750 AOT | Inline asm | 267.3 / 289.4 | 124.1 + 134.5 | 38.0 / 40.5 | 29.5 / 31.9 | 103.5 |
+| A750 AOT | Two PCHs | 232.3 / 265.6 | 126.9 + 103.8 | 12.4 / 13.4 | 3.6 / 4.1 | 149.1 |
+| A750 AOT | zlib | 426.6 / 431.0 | 110.0 + 304.2 | 198.2 / 201.5 | 188.2 / 191.3 | 2406.0 |
+| A750 AOT | SQLite | 1705.5 / 1755.9 | 108.5 + 1595.0 | 1437.5 / 1447.6 | 1414.0 / 1419.5 | 4077.5 |
+| A750 JIT | C99 | 311.1 / 368.0 | 111.5 + 192.7 | 113.8 / 114.6 | 107.2 / 107.7 | 435.4 |
+| A750 JIT | Kernel | 249.8 / 258.8 | 107.1 + 118.0 | 45.8 / 49.7 | 39.6 / 40.0 | 136.0 |
+| A750 JIT | Inline asm | 212.7 / 218.7 | 121.9 + 113.8 | 37.2 / 37.9 | 28.8 / 29.2 | 103.5 |
+| A750 JIT | Two PCHs | 204.5 / 217.8 | 122.4 + 98.2 | 12.1 / 12.9 | 3.5 / 3.5 | 149.1 |
+| A750 JIT | zlib | 398.7 / 429.4 | 113.7 + 289.0 | 197.0 / 200.8 | 187.4 / 190.2 | 2406.0 |
+| A750 JIT | SQLite | 1670.6 / 1700.8 | 107.5 + 1569.1 | 1425.8 / 1434.1 | 1401.7 / 1407.1 | 4077.5 |
+| 3090 original | C99 | 359.7 / 380.7 | 577.4 + 163.4 | 14.5 / 17.6 | 11.9 / 13.7 | 7697.3 |
+| 3090 original | Kernel | 355.6 / 376.8 | 548.3 + 125.3 | 6.1 / 7.2 | 4.0 / 4.2 | 7307.3 |
+| 3090 original | Inline asm | 371.2 / 380.7 | 483.2 + 158.1 | 15.8 / 16.9 | 3.2 / 3.3 | 7267.3 |
+| 3090 original | Two PCHs | 402.5 / 429.3 | 465.4 + 118.8 | 4.8 / 7.8 | 1.3 / 1.4 | 7319.3 |
+| 3090 original | zlib | 357.5 / 496.8 | 597.6 + 179.8 | 20.6 / 22.7 | 17.3 / 18.5 | 8513.3 |
+| 3090 original | SQLite | 513.3 / 525.4 | 555.7 + 250.2 | 74.1 / 76.8 | 66.8 / 68.7 | 9071.3 |
+| 3090 updated | C99 | 374.6 / 421.8 | 566.0 + 176.0 | 14.4 / 15.6 | 11.8 / 13.5 | 7701.3 |
+| 3090 updated | Kernel | 339.0 / 353.6 | 596.9 + 153.1 | 6.5 / 6.8 | 4.1 / 4.4 | 7309.3 |
+| 3090 updated | Inline asm | 345.7 / 358.2 | 530.6 + 163.9 | 14.8 / 19.7 | 3.1 / 3.2 | 7271.3 |
+| 3090 updated | Two PCHs | 358.6 / 427.3 | 452.1 + 143.7 | 4.7 / 5.4 | 1.3 / 1.4 | 7323.3 |
+| 3090 updated | zlib | 303.0 / 345.5 | 479.7 + 170.8 | 20.3 / 21.5 | 17.2 / 17.4 | 8513.3 |
+| 3090 updated | SQLite | 426.5 / 470.1 | 502.3 + 272.7 | 73.2 / 76.1 | 67.8 / 69.0 | 9073.3 |
+
+The A750 ran locally. The RTX 3090 ran on a shared host with an idle
+card selected by UUID. Both CUDA builds used CUDA 11.8 and native
+`sm_86` code. The original revision was `15c7fcf`. Host CPUs, drivers,
+filesystem caches and system headers differ. The measurements describe
+these installations and do not isolate a hardware speed ratio.
+
+For the A750, peak memory tracks application device USM. The CUDA
+column reports whole-card NVML samples, including driver memory.
+
+| Build | Range of median client help times across workloads (ms) |
+|---|---:|
+| A750 AOT | 0.59–0.69 |
+| A750 JIT | 0.56–0.64 |
+| 3090 original | 1.12–2.47 |
+| 3090 updated | 0.86–1.13 |
+
+## Validation notes
+
+* The original standalone CUDA frontend could fail with an illegal access
+  even on `int main(void) { return 42; }`. CUDA 11.8 Compute Sanitizer
+  identified a stack overflow in `k_vfs_fold_tmpl_ifs` with the default
+  stack. With only the per-thread limit changed to 49,152 bytes the same
+  executable went from six memcheck errors to zero. The standalone test
+  now sets the same stack size as the compiler. Memcheck on the updated
+  frontend with that input and the three repository programs reported
+  zero errors.
+* The original forced-header overflow case returned 8,126,464 payload
+  bytes. The updated preprocessor returns all 9,437,184 bytes. Expansion
+  storage and output lengths are checked before gather.
+* The CUDA template folder and fallback evaluator reject incomplete
+  conditional expressions such as `#if +` in active branches. The archive
+  and daemon tests verify that a failed request preserves existing output.
+* Both the initial call graph traversal and post-IR pruning must finish
+  visiting reachable functions. The former 64-round post-IR limit dropped
+  the leaf of a longer chain and produced a call to address zero. The
+  regression links and executes the chain across two translation units.
+* The JIT image check inspected 18 SPIR-V modules with 123 kernel
+  entries. No module requested Float64 or contained a double-precision
+  type. To repeat the check with `spirv-dis` from SPIRV-Tools, run
+  `uv run --no-project python -B scripts/check_backend.py --gpucc build/sycl/jit/gpucc --check-spirv`
+  after building the JIT compiler. The test unsets the FP64 emulation
+  overrides before compiling a program containing floating constants.
+* Test and benchmark sockets are private. For CUDA memory measurements,
+  select a single idle GPU by UUID through `CUDA_VISIBLE_DEVICES` and
+  pass `--nvml` to `scripts/bench_arc.py`. It records total device usage
+  at 5 ms intervals. NVML includes the driver and can miss shorter peaks.
+  Its results are distinct from the tracked SYCL allocation totals.
+
+## Limitations
+
+The A750 port uses the full scalar declaration and expression parsers
+with explicit device stacks. CUDA retains additional specialized warp
+paths and the Lean parser. The Intel scheduler currently splits eligible
+large switches. Functions with object-level side effects use ordinary
+compilation, and oversized unsplittable bodies can hit parser limits.
+The type walker falls back to the ABI memory class when an aggregate
+exceeds its traversal limit. Interoperability beyond that limit is
+untested. The host linker can warn about unused declarations such as
+`tmpnam` from system headers in generated symbol tables.
+
+The adaptive USM budget and `GPUCC_VRAM_BUDGET_MB` apply to the Intel
+backend. CUDA retains its native memory pools and device-specific
+allocation tiers. CUDA 11.8 reports several indeterminate stack sizes and
+warns about the operator and type stacks in the bounded numeric evaluator.
+The evaluator checks its stack counts before a reduction.
+
+The original NVIDIA benchmark numbers for other workloads, including
+Linux and FFmpeg, have not been reproduced on the A750.
