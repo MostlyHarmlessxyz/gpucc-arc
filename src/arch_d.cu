@@ -5649,7 +5649,9 @@ void gpu_run_backend_arch_d(
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
         k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
-        for (int iter = 0; iter < 64; iter++) {
+        // Each changing round marks at least one new job. The last frontier
+        // must still be scanned for references and inline assembly.
+        for (uint32_t iter = 0; iter < total_funcs; ++iter) {
             k_post_ir_scan<<<warp_blocks, 128>>>(
                 ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
@@ -5658,6 +5660,8 @@ void gpu_run_backend_arch_d(
             uint32_t h_chg = 0;
             CUDA_CHECK(cudaMemcpy(&h_chg, d_par_ctrl + 8, sizeof(uint32_t), cudaMemcpyDeviceToHost));
             if (!h_chg) break;
+            if (iter + 1 == total_funcs)
+                throw std::runtime_error("D1 post-IR reachability did not converge");
         }
         if (enable_icf) {
             k_icf_mark_keep<<<icf_blocks, 256>>>(d_jobs, d_icf_canon, total_funcs);
