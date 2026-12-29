@@ -112,6 +112,7 @@ $(XE_HEADERS) &: scripts/lower_device_recursion.py scripts/check_xe_stack.py $(a
 	uv run --no-project python -B $< --native --out $(XE_DIR)
 
 $(XE_PARSE): XE_FLAGS := -DGPUCC_ARCH_D_ONLY
+$(XE_DECL): src/gpu_xe_signature.hpp
 $(XE_DIR)/%.o: src/xe_worker.cpp src/xe_entry.clcpp src/gpu_xe_device.hpp src/gpu_decl_worker.hpp \
                src/gpu_parse_worker.hpp $(XE_HEADERS) Makefile
 	mkdir -p $(@D)/$*

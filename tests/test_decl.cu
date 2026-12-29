@@ -48,10 +48,10 @@ struct Project {
         check(out.good(), "writing " + name);
         return path;
     }
-    void declare(const std::vector<std::string>& paths, bool use_pch = false) {
+    void declare(const std::vector<std::string>& paths, bool use_pch = false, uint32_t flags = CF_NONE) {
         HostVfsBuilder builder;
         MultiPchPlan plan;
-        auto files = builder.build_and_upload(paths, {}, root, {}, vfs, {}, true, CF_NONE,
+        auto files = builder.build_and_upload(paths, {}, root, {}, vfs, {}, true, flags,
                                               false, &plan, use_pch ? 2 : 0);
         check(files.size() == paths.size(), "missing VFS input");
         const uint32_t n = files.size();
@@ -68,14 +68,14 @@ struct Project {
                 check(plan.tu_pch_id[t] >= 0 && plan.tu_pch_id[t] == plan.tu_pch_id[t % 2],
                       "wrong PCH group for TU " + std::to_string(t));
             double ms = 0;
-            gpu_build_multi_pch(vfs, plan.synth_fids, CF_NONE, pch, ms);
+            gpu_build_multi_pch(vfs, plan.synth_fids, flags, pch, ms);
             check(pch.num_pchs == 2 && pch.pch_ts.total_tokens, "missing PCH declarations");
             gpu::memcpy(ids.ensure(n), plan.tu_pch_id.data(), n);
             header = read_device(pch.pch_ts.d_src, pch.pch_ts.src_size);
         }
         CompileProfile prof{};
         gpu_run_frontend(vfs, tus.data(), n, ts, prof, ids.data());
-        batch.declare(ts, tus.data(), n, CF_NONE, use_pch ? &pch : nullptr, ids.data());
+        batch.declare(ts, tus.data(), n, flags, use_pch ? &pch : nullptr, ids.data());
         source = read_device(ts.d_src, ts.src_size);
         envs = read_device(batch.envs.data(), n);
         counts = read_device(batch.counts.data(), n);
@@ -208,6 +208,71 @@ int entry(int x) { return leaf(x); }
           desc[1].func_start == 2 && desc[1].func_count == 41, "live function ranges");
 }
 
+void test_signatures(uint32_t flags) {
+    Project p;
+    const auto source = p.write("signatures.c", R"(
+typedef char Row[4];
+typedef int Handler(char);
+extern char *probe(char, Row, Handler);
+static inline char **dispatch(char tag, Row line, Handler handler, long double total,
+                              int key, float ratio, _Bool ok, void *ctx, ...) { return 0; }
+extern int nine(int a, int b, int c, int d, int e, int f, int g, int h, char last);
+extern int grouped(char **p, int (*callback)(char code));
+extern char optional(char tag) __attribute__((weak));
+)");
+    p.declare({source}, false, flags);
+    Symbols s(p, 0);
+    auto params = read_device(p.envs[0].params, p.envs[0].num_params);
+    auto function = [&](const std::string& name, uint32_t count, bool variadic = false) -> const TypeRec& {
+        const auto& type = s.types.at(s.find(name, SYM_FUNC).type_id);
+        check(type.kind == TY_FUNC && type.members_count == count && type.is_variadic == variadic,
+              "function signature " + name);
+        return type;
+    };
+    auto param = [&](const TypeRec& fn, uint32_t i, const std::string& name) {
+        const auto& arg = params.at(fn.members_start + i);
+        check(i < fn.members_count && p.name(arg.name_off, arg.name_len) == name &&
+              (name.empty() ? !arg.name_hash && !arg.name_off :
+                              arg.name_hash == fnv1a_hash(name.data(), name.size())),
+              "parameter " + std::to_string(i) + " expected '" + name + "'");
+        return arg.type_id;
+    };
+    auto pointee = [&](uint32_t id) {
+        const auto& ptr = s.types.at(id);
+        check(ptr.kind == TY_PTR, "expected pointer type");
+        return ptr.base;
+    };
+
+    uint32_t ch = flags & CF_UNSIGNED_CHAR ? TID_U8 : TID_I8;
+    const auto& probe = function("probe", 3);
+    check(s.find("probe", SYM_FUNC).linkage == LINK_EXTERN && !s.find("probe", SYM_FUNC).is_defined &&
+          pointee(probe.base) == ch && param(probe, 0, "") == ch && param(probe, 1, "") == probe.base &&
+          pointee(param(probe, 2, "")) == s.find("Handler", SYM_TYPEDEF).type_id, "prototype parameter decay");
+    const auto& fn = function("dispatch", 8, true);
+    check(pointee(fn.base) == probe.base && param(fn, 0, "tag") == ch && param(fn, 1, "line") == probe.base &&
+          param(fn, 2, "handler") == param(probe, 2, "") && param(fn, 3, "total") == TID_F80 &&
+          param(fn, 4, "key") == TID_I32 && param(fn, 5, "ratio") == TID_F32 &&
+          param(fn, 6, "ok") == TID_BOOL && param(fn, 7, "ctx") == TID_VOIDPTR, "variadic signature");
+    check(p.counts[0] == 1 && s.find("dispatch", SYM_FUNC).linkage == LINK_STATIC, "static definition");
+    const auto job = read_device(p.batch.raw.data(), 1).front();
+    s.job(job, 0, "dispatch");
+    check(job.func_flags == (1u | 128u), "static inline job flags");
+
+    // Each header only becomes ineligible after a valid prefix. A rejected
+    // signature must leave all its parameters for the general parser.
+    const auto& nine = function("nine", 9);
+    check(nine.base == TID_I32 && param(nine, 7, "h") == TID_I32 && param(nine, 8, "last") == ch,
+          "ninth parameter");
+    const auto& grouped = function("grouped", 2);
+    const auto& callback = s.types.at(pointee(param(grouped, 1, "callback")));
+    check(param(grouped, 0, "p") == fn.base && callback.kind == TY_FUNC && callback.base == TID_I32 &&
+          callback.members_count == 1 && param(callback, 0, "code") == ch, "grouped callback");
+    const auto& weak = function("optional", 1);
+    check(s.find("optional", SYM_FUNC).is_weak && weak.base == ch && param(weak, 0, "tag") == ch,
+          "trailing weak attribute");
+    check(params.size() == 25, "unexpected speculative parameter allocations");
+}
+
 void test_pch() {
     Project p;
     for (int group = 0; group < 2; ++group) {
@@ -252,6 +317,8 @@ int main(int argc, char** argv) try {
     if (argc > 2 || (argc == 2 && std::string(argv[1]) != "--small"))
         throw std::runtime_error("usage: test_decl [--small]");
     test_small();
+    test_signatures(CF_NONE);
+    test_signatures(CF_UNSIGNED_CHAR);
     if (argc == 1) test_pch();
     puts("D0 declaration tests passed");
     return 0;

@@ -4579,6 +4579,10 @@ static GPUCC_NOINLINE bool try_emit_initcall_dev(
     return true;
 }
 
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+#include "gpu_xe_signature.hpp"
+#endif
+
 // ============================================================
 GPUCC_INLINE void run_tu_decl_pass_dev(
     const TokenStreamSoA& ts,
@@ -4662,7 +4666,13 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
         uint32_t start_pos = cur.pos;
         uint16_t flags = 0, align_ov = 0;
         DeclAttrInfo base_attr{};
-        uint32_t base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);
+        uint32_t base_tid = 0;
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+        gpu::d::XeSignature signature;
+        bool simple = gpu::d::try_xe_signature(cur, env, signature, flags);
+        if (!simple)
+#endif
+            base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &base_attr);
 
         // Standalone struct/union/enum definition (`struct Foo { ... };`)
         if (cur.match(TK_SEMI)) {
@@ -4675,8 +4685,18 @@ GPUCC_INLINE void run_tu_decl_pass_dev(
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags;
             uint16_t dalign = align_ov;
-            uint32_t decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
-            skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            uint32_t decl_tid;
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+            if (simple && first_decl) {
+                name_tok = signature.name_tok;
+                decl_tid = signature.type_id;
+                cur.pos = signature.end;
+            } else
+#endif
+            {
+                decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0, nullptr, &dflags, &dalign, &dattr);
+                skip_gnu_attrs(cur, env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+            }
             uint32_t asm_off = dattr.asm_off, asm_len = dattr.asm_len;
 
             // Handle K&R old-style function parameter declarations before '{' (rare, used in zlib!)
