@@ -41,17 +41,26 @@ template<class T> inline int popcount(T x) {
 
 // A limit hit discards the speculative result and retries with the USM stack.
 struct NativeStack {
-    unsigned used = 0;
+    unsigned scratch = 0, private_bytes = 0;
     bool exhausted = false;
+
+    bool failed() const { return exhausted || scratch || private_bytes; }
 };
 
 struct NativeFrame {
     NativeStack& stack;
-    const unsigned cost;
-    NativeFrame(NativeStack& s, unsigned k) : stack(s), cost(k) { stack.used += cost; }
-    ~NativeFrame() { stack.used -= cost; }
-    bool ok(unsigned limit) const {
-        if (stack.used > limit) stack.exhausted = true;
+    const unsigned scratch, private_bytes;
+    NativeFrame(NativeStack& s, unsigned a, unsigned b) : stack(s), scratch(a), private_bytes(b) {
+        stack.scratch += scratch;
+        stack.private_bytes += private_bytes;
+    }
+    ~NativeFrame() {
+        stack.scratch -= scratch;
+        stack.private_bytes -= private_bytes;
+    }
+    bool ok(unsigned scratch_limit, unsigned private_limit) const {
+        if (stack.scratch > scratch_limit || stack.private_bytes > private_limit)
+            stack.exhausted = true;
         return !stack.exhausted;
     }
 };

@@ -105,7 +105,7 @@ def replay(tmp, compilers):
     for label, decl, expr, trace in (
         ("shallow", "", "x+1", None),
         ("declarations", nested, "x+1", b"[TRACE-D0] native workers=1 retry=1"),
-        ("function", "", "~" * 64 + "(x+1)", b"[TRACE-D1] native stack limit"),
+        ("function", "", "~" * 64 + "(x+1)", b"[TRACE-D1] native stack limit, retrying 1 of 3 functions"),
     ):
         source = tmp / f"{label}.c"
         source.write_text(decl + f"""
@@ -144,7 +144,7 @@ def dispatch(tmp, compiler):
         log = result.stderr
         require(f"[TRACE-D1] functions={count} ".encode() in log, f"wrong job count: {log!r}")
         require(b"[TRACE-D0] native workers=1 retry=0" in log and
-                (b"[TRACE-D1] native workers=" in log) == (count == 32) and
+                f"[TRACE-D1] native workers={count} tasks={count}".encode() in log and
                 b"native stack limit" not in log, f"unexpected automatic parser choice: {log!r}")
         compare(exe, reference(tmp, [source]))
         print(f"PASS automatic parser selection for {count} functions")

@@ -19,6 +19,44 @@ class Parse;
 class Stitch;
 class Validate;
 
+#ifdef GPUCC_XE_MODULES
+constexpr int32_t retry_local = -101;
+
+// A failed expression-only job has written only private scratch and its IR
+// slice. Check this proof on misses, not across every token of every job.
+// In particular, block-scope prototypes can publish symbols without an
+// explicit extern, and a call can enter a different body via inlining.
+inline bool local_retry_safe(const TokenStreamSoA& stream, const FuncJob& job, const TuEnv& env) {
+    const auto& fn = env.types[job.type_id];
+    if (fn.members_start > env.max_params || fn.members_count > env.max_params - fn.members_start ||
+        fn.is_variadic || fn.base >= TID_VOIDPTR) return false;
+    for (uint32_t p = job.body_start + 1; p < job.body_end; ++p) {
+        const auto kind = stream.d_kind[p];
+        if (kind == TK_INT || kind == TK_CHAR || kind == TK_FLOAT ||
+            kind == TK_RETURN || kind == TK_IF || kind == TK_ELSE ||
+            kind == TK_LPAREN || kind == TK_RPAREN || kind == TK_LBRACE || kind == TK_RBRACE ||
+            (kind >= TK_STAR && kind <= TK_SEMI)) continue;
+        if (kind != TK_IDENT || stream.d_kind[p + 1] == TK_LPAREN) return false;
+        const auto hash = stream.d_val[p];
+        if (hash == decl_fnv1a_cstr("__func__") || hash == decl_fnv1a_cstr("__FUNCTION__") ||
+            hash == decl_fnv1a_cstr("__PRETTY_FUNCTION__")) return false;
+        bool parameter = false;
+        for (uint32_t i = 0; i < fn.members_count; ++i) {
+            const auto& arg = env.params[fn.members_start + i];
+            if (arg.type_id < TID_VOIDPTR && arg.name_hash == hash &&
+                arg.name_len == stream.d_len[p] &&
+                dev_streq(tu_str_ptr(env, stream.d_src, arg.name_off), arg.name_len,
+                          stream.d_src + stream.d_off[p], stream.d_len[p])) {
+                parameter = true;
+                break;
+            }
+        }
+        if (!parameter) return false;
+    }
+    return true;
+}
+#endif
+
 // Match once per source stream, including inline-only helpers. Cloned PCH
 // functions must not write the same cells.
 void match_pairs(TokenStreamSoA stream) {
@@ -273,16 +311,12 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     sorter.release();
     std::vector<SplitPlan> choices(functions);
     std::vector<Failure> failed(functions);
+    const size_t status_bytes = checked_bytes<Failure>(functions);
     auto check = [&] {
-        gpu::memcpy(failed.data(), status, checked_bytes<Failure>(functions));
-#ifdef GPUCC_XE_MODULES
-        if (allow_native && native_parser(true) &&
-            std::any_of(failed.begin(), failed.end(), [](auto& f) { return f.code == bad_stack; }))
-            throw RetryParse{};
-#endif
         for (uint32_t j = 0; j < functions; ++j)
             if (failed[j].code) reject(host[j], failed[j]);
     };
+    gpu::memcpy(failed.data(), status, status_bytes);
     check();
     gpu::memcpy(choices.data(), plan, checked_bytes<SplitPlan>(functions));
     // Transfer token boundaries, not the large state snapshots and patch
@@ -327,22 +361,24 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
 
     // Each phase receives only ready tasks. Queue order publishes the
     // skeleton snapshots before the first chunk reads one.
-    auto submit = [&](const std::vector<Task>& work, bool compile_chunks) {
+#ifdef GPUCC_XE_MODULES
+    const bool native = allow_native && native_parser(true);
+#else
+    constexpr bool native = false;
+#endif
+    auto submit = [&](const std::vector<Task>& work, bool compile_chunks, bool use_native) {
         if (work.empty()) return;
         const size_t count = work.size(), active = std::min(count, workers);
         gpu::memcpy(tasks, work.data(), checked_bytes<Task>(count));
         ParseWork batch_work{ts, pch_ts, envs, jobs, ir, fragments, metadata, pool, tasks, plan,
                              desc, completed, status, count, active, compile_chunks};
 #ifdef GPUCC_XE_MODULES
-        if (allow_native && native_parser(true)) {
+        if (use_native) {
             static const NativeKernel kernel(_binary_d1_bin_start, _binary_d1_bin_end - _binary_d1_bin_start,
                                              "gpucc_d1");
             kernel.run(batch_work, active);
             if (std::getenv("GPUCC_TRACE"))
                 std::fprintf(stderr, "[TRACE-D1] native workers=%zu tasks=%zu\n", active, count);
-            // Unsplit jobs publish their errors directly in status. Validate
-            // skips failed rows, so the final check covers them in one copy.
-            if (!split.empty()) check();
             return;
         }
 #endif
@@ -351,9 +387,9 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             batch_work.run(item.get_global_linear_id());
         }));
     };
-    submit(primary, false);
+    submit(primary, false, native);
     if (!chunks.empty()) {
-        submit(chunks, true);
+        submit(chunks, true, native);
         KernelTimer::record(queue().parallel_for<Stitch>(sycl::range<1>(split.size()),
                 [=](sycl::id<1> id) {
             const auto& pd = desc[id[0]];
@@ -367,27 +403,59 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             uint32_t j = split[i];
             retry.push_back({j, none, none, layout[j].ir_off, ir_bound(host[j].tok_len)});
         }
-        submit(retry, false);
+        submit(retry, false, native);
     }
-    KernelTimer::record(queue().parallel_for<Validate>(sycl::range<1>(functions), [=](sycl::id<1> id) {
-        const uint32_t j = id[0];
-        if (status[j].code) return;
-        auto& job = jobs[j];
-        const auto& e = envs[job.tu_id];
-        auto& fm = metadata[j];
-        if (e.num_types > e.max_types || e.num_fields > e.max_fields ||
-            e.num_params > e.max_params || e.num_syms > e.max_syms ||
-            e.rodata_size > e.rodata_cap || e.data_size > e.data_cap || e.bss_size > INT32_MAX ||
-            e.num_data_relocs > e.max_data_relocs || e.synth_used > e.synth_cap ||
-            e.asm_text_used > e.asm_text_cap || e.num_custom_secs > e.max_custom_secs ||
-            e.num_cdata_items > e.max_cdata_items) job.error_code = bad_capacity;
-        if (!fm.ir_len) job.error_code = bad_ir;
-        for (uint32_t i = 0; i < fm.ir_len && !job.error_code; ++i) {
-            auto op = ir[fm.ir_off + i];
-            if (is_branch(op) && op.imm >= fm.ir_len) job.error_code = bad_target;
+    auto validate = [&](bool speculative) {
+        KernelTimer::record(queue().parallel_for<Validate>(sycl::range<1>(functions), [=](sycl::id<1> id) {
+            const uint32_t j = id[0];
+            auto& job = jobs[j];
+            const auto& e = envs[job.tu_id];
+#ifdef GPUCC_XE_MODULES
+            if (speculative && status[j].code == bad_stack) {
+                const auto& stream = job.func_flags & 256u ? pch_ts : ts;
+                if (local_retry_safe(stream, job, e)) {
+                    job.error_code = 0;
+                    status[j].code = retry_local;
+                }
+            }
+#endif
+            if (status[j].code) return;
+            auto& fm = metadata[j];
+            if (e.num_types > e.max_types || e.num_fields > e.max_fields ||
+                e.num_params > e.max_params || e.num_syms > e.max_syms ||
+                e.rodata_size > e.rodata_cap || e.data_size > e.data_cap || e.bss_size > INT32_MAX ||
+                e.num_data_relocs > e.max_data_relocs || e.synth_used > e.synth_cap ||
+                e.asm_text_used > e.asm_text_cap || e.num_custom_secs > e.max_custom_secs ||
+                e.num_cdata_items > e.max_cdata_items) job.error_code = bad_capacity;
+            if (!fm.ir_len) job.error_code = bad_ir;
+            for (uint32_t i = 0; i < fm.ir_len && !job.error_code; ++i) {
+                auto op = ir[fm.ir_off + i];
+                if (is_branch(op) && op.imm >= fm.ir_len) job.error_code = bad_target;
+            }
+            if (job.error_code) status[j] = {job.error_code, job.body_start, 0};
+        }));
+        gpu::memcpy(failed.data(), status, status_bytes);
+    };
+    validate(native);
+#ifdef GPUCC_XE_MODULES
+    if (native) {
+        std::vector<Task> local;
+        for (uint32_t j : ids) {
+            if (failed[j].code == bad_stack) throw RetryParse{};
+            if (failed[j].code != retry_local) continue;
+            local.push_back({j, none, none, layout[j].ir_off, ir_bound(host[j].tok_len)});
+            failed[j] = {};
         }
-        if (job.error_code) status[j] = {job.error_code, job.body_start, 0};
-    }));
+        if (!local.empty()) {
+            if (std::getenv("GPUCC_TRACE"))
+                std::fprintf(stderr, "[TRACE-D1] native stack limit, retrying %zu of %u functions\n",
+                             local.size(), functions);
+            gpu::memcpy(status, failed.data(), status_bytes);
+            submit(local, false, false);
+            validate(false);
+        }
+    }
+#endif
     check();
     capacity = uint32_t(total);
     if (std::getenv("GPUCC_TRACE"))

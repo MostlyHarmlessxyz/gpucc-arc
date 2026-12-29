@@ -111,7 +111,7 @@ struct ParseWork {
             int32_t code = fc.err_code;
             uint32_t routine = 0;
 #ifdef GPUCC_XE_NATIVE
-            if (stack.exhausted || stack.used) code = bad_stack;
+            if (stack.failed()) code = bad_stack;
 #else
             if (stack.error() != ParserStack::Error::none || stack.used()) {
                 code = bad_stack;

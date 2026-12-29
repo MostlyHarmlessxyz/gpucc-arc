@@ -35,7 +35,7 @@ struct DeclWork {
             uint32_t count = cnt[t];
             run_tu_decl_pass_dev(stream, td, e, list + t*stride, stride, count, &w.scratch, count);
 #ifdef GPUCC_XE_NATIVE
-            if (stack.exhausted || stack.used) {
+            if (stack.failed()) {
                 td.error_code = -31;
 #else
             if (stack.error() != ParserStack::Error::none) {

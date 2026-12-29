@@ -37,13 +37,8 @@ void gpu_run_backend_arch_d(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
     prof.gpu_decl_pass_ms = declare();
     {
         gpu::KernelTimer timer;
-        // One stack miss requires replay of the entire wave. In large
-        // waves (including zlib and SQLite) even a few deep functions
-        // outweighed the native parser's savings on the other functions.
-        constexpr uint32_t speculative_limit = 32;
-        const bool speculate = functions <= speculative_limit || std::getenv("GPUCC_XE_PARSER");
         try {
-            program.parse(batch, ts, headers, n, functions, speculate);
+            program.parse(batch, ts, headers, n, functions, true);
         } catch (const RetryParse&) {
             // Parsing can append symbols, static data and assembly. Rebuild
             // those tables before replaying the wave with the larger stack.

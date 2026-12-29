@@ -614,7 +614,7 @@ def lower(module, source, methods):
 
 def guarded(module, source, methods):
     """Keep the original calls in the OpenMP image and bound each recursive entry."""
-    from check_xe_stack import LIMIT_KIB, frame_bytes
+    from check_xe_stack import LIMITS, frame_bytes
 
     file = Edits(source)
     for name, method in methods.items():
@@ -624,9 +624,10 @@ def guarded(module, source, methods):
         end = "cur.pos = cur.end; " if stack.startswith("cur.") else ""
         value = {"void": "", "uint32_t": " TID_I32"}.get(result_type(method), " {}")
         body = children(method, "CompoundStmt")[0]
+        scratch, private = frame_bytes(name)
         file.insert(start(body) + 1, f"""
-    gpu::NativeFrame frame_limit(*{stack}, {frame_bytes(module, name)});
-    if (!frame_limit.ok({LIMIT_KIB * 1024})) {{ {end}return{value}; }}
+    gpu::NativeFrame frame_limit(*{stack}, {scratch}, {private});
+    if (!frame_limit.ok({LIMITS[0]}, {LIMITS[1]})) {{ {end}return{value}; }}
 """)
     return file.render(0, len(source))
 

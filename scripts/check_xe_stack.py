@@ -3,7 +3,7 @@
 
 Run after ocloc with IGC_DumpToCurrentDir=1 IGC_VISAOptions=-output in a
 directory containing one kernel image. The two stacks grow independently.
-One charge covers both by taking the larger bound, in bytes per SIMD thread.
+Check both bounds separately, in bytes per SIMD thread.
 """
 
 import argparse
@@ -14,70 +14,68 @@ import re
 import subprocess
 
 
-LIMIT_KIB = 96
+LIMITS = (116 * 1024, 96 * 1024)
 STACK_BYTES = 128 * 1024
 CALL = re.compile(r"\bcall\s+\(.*?\)\s+(\S+)\s+(\S+)")
 
-# Leave some slack for changes in register allocation. Use quarter KiB units
-# for short, frequently repeated frames such as the expression parsers.
+# (scratch, private) bounds in KiB. Calls with many live registers mostly
+# consume scratch, whereas local arrays consume private storage.
 FRAME_KIB = {
     # IGC folds these into their callers. If it emits a separate call the
     # assembly check below also checks that frame against its own charge.
-    "eval_primary": .5,
-    "try_fast_eval_int_const": .5,
-    "skip_gnu_attrs": .5,
-    "parse_const_expr": .5,
-    "eval_const_expr_lt": .5,
-    "parse_type_name": .75,
-    "eval_prec": 1.25,
-    "check_const_p_range": 1.25,
-    "ensure_type_complete": 1.25,
-    "eval_cond": 4,
-    "parse_enum_spec": 3,
-    "parse_type_specifiers": 4,
-    "parse_declarator": 4,
-    "parse_struct_body_fields_dev": 5,
-    "parse_struct_or_union": 7,
-    "emit_global_init": 4,
-    "eval_global_scalar_init": 5,
-    "try_fast_eval_int_const_full": 7,
-    "resolve_expr_type_id": 11,
-    "emit_binary_op": 1.75,
-    "emit_cast_slow": 1.25,
-    "emit_cast": .5,
-    "skip_dead_expr": 1,
-    "skip_dead_stmt": 1,
-    "gen_expr": .5,
-    "gen_cond": .5,
-    "gen_cond_tail": 1.75,
-    "gen_primary": 1.25,
-    "gen_primary_addr": 1.75,
-    "gen_primary_builtin": 2.25,
-    "gen_primary_stmt_expr": 1.5,
-    "try_gen_primary_complit": 1.75,
-    "gen_addr": 1.5,
-    "gen_postfix_addr": 2,
-    "gen_postfix": 2.25,
-    "gen_unary": 2,
-    "gen_assign": 2.5,
-    "gen_local_init": 2.5,
-    "gen_stmt": 3.25,
-    "gen_stmt_switch": 3,
-    "is_range_const_bool": 2.75,
-    "gen_call": 5,
-    "gen_binop": 6,
-    "try_gen_call_inline": 7,
-    "gen_local_decl": 12,
-    "gen_inline_asm": 20,
+    "eval_primary": (0.5, 0.5),
+    "try_fast_eval_int_const": (0.5, 0.5),
+    "skip_gnu_attrs": (0.5, 0.5),
+    "parse_const_expr": (0.5, 0.5),
+    "eval_const_expr_lt": (0.5, 0.5),
+    "parse_type_name": (0.75, 0.75),
+    "eval_prec": (1.25, 1.25),
+    "check_const_p_range": (1.25, 1.25),
+    "ensure_type_complete": (1.25, 1.25),
+    "eval_cond": (4, 4),
+    "eval_unary": (2, 2),
+    "parse_enum_spec": (3, 3),
+    "parse_type_specifiers": (4, 4),
+    "parse_declarator": (4, 4),
+    "parse_struct_body_fields_dev": (5, 5),
+    "parse_struct_or_union": (7, 7),
+    "emit_global_init": (4, 4),
+    "eval_global_scalar_init": (5, 5),
+    "try_fast_eval_int_const_full": (7, 7),
+    "resolve_expr_type_id": (11, 11),
+    "emit_binary_op": (1.75, 1.75),
+    "emit_cast_slow": (1.25, 1.25),
+    "emit_cast": (0.5, 0.5),
+    "skip_dead_expr": (1, 1),
+    "skip_dead_stmt": (1, 1),
+    "gen_expr": (0.5, 0.5),
+    "gen_cond": (0.5, 0.5),
+    "gen_cond_tail": (1.75, 0.5),
+    "gen_primary": (1.25, 0.5),
+    "gen_primary_addr": (1.75, 1.25),
+    "gen_primary_builtin": (2.25, 2.25),
+    "gen_primary_stmt_expr": (1.5, 0.5),
+    "try_gen_primary_complit": (1.75, 1.25),
+    "gen_addr": (1.5, 0.5),
+    "gen_postfix_addr": (2, 1.25),
+    "gen_postfix": (2.25, 1.25),
+    "gen_unary": (2, 1),
+    "gen_assign": (2.5, 0.75),
+    "gen_local_init": (2.25, 2),
+    "gen_stmt": (3.25, 1.5),
+    "gen_stmt_switch": (2.75, 1),
+    "is_range_const_bool": (2.75, 2.75),
+    "is_range_pure_const": (4, 4),
+    "gen_call": (2.5, 4.5),
+    "gen_binop": (4.25, 6),
+    "try_gen_call_inline": (5, 7.25),
+    "gen_local_decl": (4.75, 12),
+    "gen_inline_asm": (5, 20),
 }
 
 
-def frame_kib(module, name):
-    return FRAME_KIB.get(name, 2 if module == "gpu_decl_pass.cuh" else 4)
-
-
-def frame_bytes(module, name):
-    return int(1024 * frame_kib(module, name))
+def frame_bytes(name):
+    return tuple(int(1024 * v) for v in FRAME_KIB[name])
 
 
 @dataclass
@@ -191,7 +189,7 @@ def guards(frames):
     for label, full_name in zip(labels, names, strict=True):
         name = full_name.split("::")[-1]
         if name in modules:
-            result[label] = (name, frame_bytes(modules[name], name))
+            result[label] = (name, frame_bytes(name))
     require(result, "no guarded stack calls found")
     return result
 
@@ -214,15 +212,15 @@ def check(kernel, frames, verbose=False):
             detail = f"{name}: scratch {scratch}, private {private}, charge {charge} bytes"
             if verbose:
                 print(detail)
-            if max(scratch, private) > charge:
+            if scratch > charge[0] or private > charge[1]:
                 errors.append(detail)
 
     # The callee prologue runs before NativeFrame can reject the call.
     for i, kind in enumerate(("scratch", "private")):
         root = sizes[kernel][i]
         extra = max(sizes[label][i] for label in guarded)
-        if root + LIMIT_KIB * 1024 + extra > STACK_BYTES:
-            errors.append(f"{kind}: root {root} + {LIMIT_KIB} KiB + unchecked {extra} exceeds 128 KiB")
+        if root + LIMITS[i] + extra > STACK_BYTES:
+            errors.append(f"{kind}: root {root} + {LIMITS[i]} + unchecked {extra} exceeds 128 KiB")
     require(not errors, f"{kernel}: native stack limit exceeded\n" + "\n".join(errors))
     print(f"{kernel}: verified {len(guarded)} native frames, root scratch/private {sizes[kernel]} bytes")
 
