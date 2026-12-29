@@ -53,13 +53,21 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
+#ifdef GPUCC_SYCL
+    const int8_t* d_tu_pch_id,
+    const std::function<bool()>& after_preprocessing)
+#else
     const int8_t* d_tu_pch_id)
+#endif
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
     prof.total_pp_bytes = ts.src_size;
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
+#ifdef GPUCC_SYCL
+    if (after_preprocessing && after_preprocessing()) return;
+#endif
     run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
     run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);

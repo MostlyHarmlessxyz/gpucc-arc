@@ -169,7 +169,15 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
+#ifdef GPUCC_SYCL
+    const int8_t* d_tu_pch_id = nullptr,
+    const std::function<bool()>& after_preprocessing = {});
+
+bool gpu_restore_parsed_wave(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, CompileProfile& prof,
+                             uint32_t flags, const GpuPchContext* pch, const int8_t* ids);
+#else
     const int8_t* d_tu_pch_id = nullptr);
+#endif
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
@@ -219,4 +227,10 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint32_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
+#ifdef GPUCC_SYCL
+    const int8_t* d_tu_pch_id = nullptr,
+    // Only a complete daemon wave can retain parsed input.
+    bool retain_ir = false);
+#else
     const int8_t* d_tu_pch_id = nullptr);
+#endif

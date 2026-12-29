@@ -1173,6 +1173,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
     uint32_t w = 0, limit = std::min(opt.batch_size, total_tus);
 #ifdef GPUCC_SYCL
     bool reclaimed = false;
+    bool reused_ir = false;
 #endif
     for (uint32_t w_start = 0; w_start < total_tus;) {
         const uint32_t w_count = std::min(limit, total_tus - w_start);
@@ -1208,18 +1209,26 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             gpu::memcpy(tus, h_tus.data(), gpu::checked_bytes<TuDesc>(w_count));
             if (mapping) gpu::memcpy(mapping, ids.data(), w_count);
             tw_s1 = std::chrono::high_resolution_clock::now();
-            gpu_run_frontend(vfs, tus, w_count, ts, wp, mapping);
+            const bool retain_ir = daemon && opt.arch == ARCH_D_IR_PIPELINE &&
+                                   w_count == total_tus && !retries && !getenv("GPUCC_NO_IR_REUSE");
+            gpu_run_frontend(vfs, tus, w_count, ts, wp, mapping, [&] {
+                reused_ir = retain_ir && gpu_restore_parsed_wave(ts, tus, w_count, wp,
+                                                                 opt.compile_flags, active_pch, mapping);
+                return reused_ir;
+            });
             tw_s2 = std::chrono::high_resolution_clock::now();
             switch (opt.arch) {
                 case ARCH_A_TU_THREAD:  gpu_run_backend_arch_a(ts, tus, w_count, wp, obj_out); break;
                 case ARCH_B_TU_WARP:    gpu_run_backend_arch_b(ts, tus, w_count, wp, obj_out); break;
                 case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, tus, w_count, wp, obj_out); break;
                 case ARCH_D_IR_PIPELINE:
-                    gpu_run_backend_arch_d(ts, tus, w_count, wp, obj_out, opt.compile_flags, active_pch, mapping);
+                    gpu_run_backend_arch_d(ts, tus, w_count, wp, obj_out, opt.compile_flags, active_pch, mapping,
+                                             retain_ir);
                     break;
             }
         } catch (const gpu::MemoryError& e) {
             // No write or archive append has happened for this wave yet.
+            reused_ir = false;
             drop_workspaces();
             active_pch = nullptr;
             if (!reclaimed) {
@@ -1447,8 +1456,9 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
         printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
 #ifdef GPUCC_SYCL
-        printf("  Device=%s | Init=%.2fms | PeakUSM=%zuB | Retries=%u\n",
-               gpu::caps().name.c_str(), init_ms, gpu::memory_budget().peak_bytes, retries);
+        printf("  Device=%s | Init=%.2fms | PeakUSM=%zuB | Retries=%u | IRHits=%u\n",
+               gpu::caps().name.c_str(), init_ms, gpu::memory_budget().peak_bytes, retries,
+               unsigned(reused_ir));
 #endif
     }
 

@@ -168,13 +168,15 @@ def ready(server, sock):
         time.sleep(.001)
 
 
-def benchmark(name, tmp, gpucc, client, xe_parser=None):
+def benchmark(name, tmp, gpucc, client, xe_parser=None, no_ir_reuse=False):
     workload = setup(name, tmp)
     sock = tmp / "daemon.sock"
     env = {**ENV, "SYCL_CACHE_PERSISTENT": "1", "GPUCC_DAEMON_BIN": str(gpucc),
            "GPUCC_DAEMON_SOCK": str(sock)}
     if xe_parser:
         env["GPUCC_XE_PARSER"] = xe_parser
+    if no_ir_reuse:
+        env["GPUCC_NO_IR_REUSE"] = "1"
     out, exe = tmp / "objects", tmp / "observed"
     out.mkdir()
     objects = [out / member for member in workload.members]
@@ -206,6 +208,10 @@ def benchmark(name, tmp, gpucc, client, xe_parser=None):
         memory = re.search(rb"PeakUSM=(\d+)B \| Retries=(\d+)", result.stdout)
         if memory:
             stats.update(peak_usm_bytes=int(memory[1]), retries=int(memory[2]))
+        hits = re.search(rb"\bIRHits=(\d+)", result.stdout)
+        if hits:
+            stats["ir_hits"] = int(hits[1])
+            require(not stats["ir_hits"] or (resident and not no_ir_reuse), "unexpected IR reuse")
         return stats
 
     sample(False, verify=True)
@@ -257,8 +263,10 @@ def display(name, report):
           f"first compile {report['first_compile']['process_ms']:.2f} ms  "
           f"client --help {pair('ipc', 'client_help_ms')} ms")
     for mode in ("cold", "warm"):
+        rows = report["samples"][mode]
+        reuse = f"  IR hits {sum(s['ir_hits'] for s in rows)}/{len(rows)}" if "ir_hits" in rows[0] else ""
         print(f"  {mode}  wall {pair(mode, 'process_ms')} ms  GPU {pair(mode, 'GPU_Total')} ms  "
-              f"compile + link {pair(mode, 'end_to_end_ms')} ms", flush=True)
+              f"compile + link {pair(mode, 'end_to_end_ms')} ms{reuse}", flush=True)
 
 
 def main():
@@ -270,15 +278,21 @@ def main():
     parser.add_argument("--xe-parser", choices=("stack", "decl", "native"),
                         help="select the A750 AOT parser for both cold and resident samples")
     parser.add_argument("--nvml", action="store_true", help="sample the UUID-bound CUDA GPU every 5 ms")
+    parser.add_argument("--no-ir-reuse", action="store_true",
+                        help="run D0 and D1 on every SYCL daemon request")
     options = parser.parse_args()
     if options.nvml and options.xe_parser:
         parser.error("--xe-parser requires the A750 AOT binary")
+    if options.nvml and options.no_ir_reuse:
+        parser.error("--no-ir-reuse is a SYCL daemon option")
     gpucc = options.gpucc.resolve(strict=True)
     client = options.client.resolve(strict=True)
     report = {"gpucc": str(gpucc), "client": str(client), "cold_runs": COLD, "warm_runs": WARM,
               "workloads": {}, "errors": {}}
     if options.xe_parser:
         report["xe_parser"] = options.xe_parser
+    if options.no_ir_reuse:
+        report["no_ir_reuse"] = True
     print("Timing pairs are median/P95 in ms. OS and driver caches are warm.", flush=True)
     for name in options.workload or NAMES:
         try:
@@ -288,7 +302,7 @@ def main():
                         result = benchmark(name, Path(tmp), gpucc, client)
                     result.update(cuda_idle_bytes=memory.idle, cuda_peak_bytes=memory.peak)
                 else:
-                    result = benchmark(name, Path(tmp), gpucc, client, options.xe_parser)
+                    result = benchmark(name, Path(tmp), gpucc, client, options.xe_parser, options.no_ir_reuse)
             report["workloads"][name] = result
             display(name, result)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
