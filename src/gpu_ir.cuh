@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "gpu_types.cuh"
 #include "gpu_x86_enc.cuh"
 
 // ============================================================
@@ -79,14 +80,14 @@ struct alignas(16) IrOp {
     uint8_t  op;
     uint8_t  r1;      // dst / base / cc / tkind
     uint8_t  r2;      // src / aux
-    uint8_t  flags;   // bit 0 = is_branch_target
+    uint8_t  flags;   // bit 0 = branch target, bit 2 = fused compare, bits 4..5 = segment prefix
     uint32_t aux;     // addend or secondary field
     uint64_t imm;     // imm64, disp32, target IR idx, or sym_id
 };
 
-// ============================================================
-// X64IrRec: Drop-in IR Recorder matching X64Asm's API for Kernel D1
-// ============================================================
+static_assert(sizeof(IrOp) == 16 && alignof(IrOp) == 16);
+
+// X64IrRec records the X64Asm operations emitted by D1.
 struct X64IrRec {
     IrOp*    ops;
     uint32_t pos;        // current IR instruction count
@@ -95,32 +96,30 @@ struct X64IrRec {
     bool     overflow;
     uint8_t  next_seg;   // 0=none, 1=%gs:, 2=%fs: (applied to next emitted IrOp!)
 
-    __device__ __forceinline__ void set_next_seg(uint8_t seg) { next_seg = seg; }
+    GPUCC_INLINE void set_next_seg(uint8_t seg) { next_seg = seg; }
 
-    __device__ __forceinline__ uint32_t emit_ir(uint8_t op, uint8_t r1 = 0, uint8_t r2 = 0, uint64_t imm = 0, uint32_t aux = 0) {
+    GPUCC_INLINE uint32_t emit_ir(uint8_t op, uint8_t r1 = 0, uint8_t r2 = 0, uint64_t imm = 0, uint32_t aux = 0) {
         uint32_t idx = pos;
         uint8_t fl = (uint8_t)((next_seg & 3u) << 4);
         next_seg = 0;
         if (pos < cap) {
-            uint64_t lo = (uint64_t)op | ((uint64_t)r1 << 8) | ((uint64_t)r2 << 16) |
-                          ((uint64_t)fl << 24) | ((uint64_t)aux << 32);
-            reinterpret_cast<ulonglong2*>(ops)[pos] = make_ulonglong2(lo, imm);
+            ops[pos] = {op, r1, r2, fl, aux, imm};
         } else {
             overflow = true;
         }
-        pos++;
+        if (pos < UINT32_MAX) ++pos;
         return idx;
     }
 
     // Special raw-byte hooks used only by prologue `sub rsp, imm32` in compile_function():
-    __device__ __forceinline__ void emit8(uint8_t) {}
-    __device__ __forceinline__ void rex(bool, uint8_t, uint8_t, uint8_t) {}
-    __device__ __forceinline__ void modrm(uint8_t, uint8_t, uint8_t) {}
-    __device__ __forceinline__ void emit32(uint32_t imm) { emit_ir(IR_PROLOGUE_SUB_RSP, RSP, 0, imm); }
-    __device__ __forceinline__ void patch32(uint32_t at, uint32_t v) {
+    GPUCC_INLINE void emit8(uint8_t) {}
+    GPUCC_INLINE void rex(bool, uint8_t, uint8_t, uint8_t) {}
+    GPUCC_INLINE void modrm(uint8_t, uint8_t, uint8_t) {}
+    GPUCC_INLINE void emit32(uint32_t imm) { emit_ir(IR_PROLOGUE_SUB_RSP, RSP, 0, imm); }
+    GPUCC_INLINE void patch32(uint32_t at, uint32_t v) {
         if (at < cap) ops[at].imm = v;
     }
-    __device__ __forceinline__ bool try_get_single_imm(uint32_t start_pos, int64_t& out_val) const {
+    GPUCC_INLINE bool try_get_single_imm(uint32_t start_pos, int64_t& out_val) const {
         if (!overflow && pos == start_pos + 1u && start_pos < cap) {
             const IrOp& o = ops[start_pos];
             if ((o.op == IR_MOV_RI64 || o.op == IR_MOV_RI32) && o.r1 == RAX) {
@@ -130,7 +129,7 @@ struct X64IrRec {
         }
         return false;
     }
-    __device__ __forceinline__ bool try_pop_rax_load(uint32_t start_pos) {
+    GPUCC_INLINE bool try_pop_rax_load(uint32_t start_pos) {
         if (!overflow && pos > start_pos && pos <= cap) {
             const IrOp& o = ops[pos - 1u];
             if (((o.op == IR_MOV_RM64 || o.op == IR_MOV_RM32 || o.op == IR_MOVSXD_RM ||
@@ -145,154 +144,154 @@ struct X64IrRec {
         return false;
     }
 
-    __device__ __forceinline__ void nop()   { emit_ir(IR_NOP); }
-    __device__ __forceinline__ void ud2()   { emit_ir(IR_UD2); }
-    __device__ __forceinline__ void asm_barrier() { emit_ir(IR_ASM_BARRIER); }
-    __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len) {
+    GPUCC_INLINE void nop()   { emit_ir(IR_NOP); }
+    GPUCC_INLINE void ud2()   { emit_ir(IR_UD2); }
+    GPUCC_INLINE void asm_barrier() { emit_ir(IR_ASM_BARRIER); }
+    GPUCC_INLINE void inline_asm(uint32_t off, uint32_t len) {
         emit_ir(IR_INLINE_ASM, 0, 0, ((uint64_t)len << 32) | (uint64_t)off);
     }
-    __device__ __forceinline__ void clabel(uint32_t off, uint32_t len, uint32_t inline_id = 0) {
+    GPUCC_INLINE void clabel(uint32_t off, uint32_t len, uint32_t inline_id = 0) {
         emit_ir(IR_CLABEL, 0, 0, ((uint64_t)len << 32) | (uint64_t)off, inline_id);
     }
-    __device__ __forceinline__ void ret()   { emit_ir(IR_RET); }
-    __device__ __forceinline__ void leave() { emit_ir(IR_LEAVE); }
-    __device__ __forceinline__ void push(uint8_t r) { emit_ir(IR_PUSH, r); }
-    __device__ __forceinline__ void pop(uint8_t r)  { emit_ir(IR_POP, r); }
+    GPUCC_INLINE void ret()   { emit_ir(IR_RET); }
+    GPUCC_INLINE void leave() { emit_ir(IR_LEAVE); }
+    GPUCC_INLINE void push(uint8_t r) { emit_ir(IR_PUSH, r); }
+    GPUCC_INLINE void pop(uint8_t r)  { emit_ir(IR_POP, r); }
 
-    __device__ __forceinline__ void mov_rr64(uint8_t d, uint8_t s) { emit_ir(IR_MOV_RR64, d, s); }
-    __device__ __forceinline__ void mov_rr32(uint8_t d, uint8_t s) { emit_ir(IR_MOV_RR32, d, s); }
-    __device__ __forceinline__ void mov_ri64(uint8_t d, uint64_t imm) { emit_ir(IR_MOV_RI64, d, 0, imm); }
-    __device__ __forceinline__ void mov_ri32(uint8_t d, uint32_t imm) { emit_ir(IR_MOV_RI32, d, 0, imm); }
+    GPUCC_INLINE void mov_rr64(uint8_t d, uint8_t s) { emit_ir(IR_MOV_RR64, d, s); }
+    GPUCC_INLINE void mov_rr32(uint8_t d, uint8_t s) { emit_ir(IR_MOV_RR32, d, s); }
+    GPUCC_INLINE void mov_ri64(uint8_t d, uint64_t imm) { emit_ir(IR_MOV_RI64, d, 0, imm); }
+    GPUCC_INLINE void mov_ri32(uint8_t d, uint32_t imm) { emit_ir(IR_MOV_RI32, d, 0, imm); }
 
-    __device__ __forceinline__ void mov_rm64(uint8_t d, uint8_t b, int32_t disp)   { emit_ir(IR_MOV_RM64, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void mov_rm32(uint8_t d, uint8_t b, int32_t disp)   { emit_ir(IR_MOV_RM32, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movsxd_rm(uint8_t d, uint8_t b, int32_t disp)  { emit_ir(IR_MOVSXD_RM, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movsx_rm8(uint8_t d, uint8_t b, int32_t disp)  { emit_ir(IR_MOVSX_RM8, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movzx_rm8(uint8_t d, uint8_t b, int32_t disp)  { emit_ir(IR_MOVZX_RM8, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movsx_rm16(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVSX_RM16, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movzx_rm16(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVZX_RM16, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void mov_rm64(uint8_t d, uint8_t b, int32_t disp)   { emit_ir(IR_MOV_RM64, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void mov_rm32(uint8_t d, uint8_t b, int32_t disp)   { emit_ir(IR_MOV_RM32, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movsxd_rm(uint8_t d, uint8_t b, int32_t disp)  { emit_ir(IR_MOVSXD_RM, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movsx_rm8(uint8_t d, uint8_t b, int32_t disp)  { emit_ir(IR_MOVSX_RM8, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movzx_rm8(uint8_t d, uint8_t b, int32_t disp)  { emit_ir(IR_MOVZX_RM8, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movsx_rm16(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVSX_RM16, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movzx_rm16(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVZX_RM16, d, b, (uint64_t)(int64_t)disp); }
 
-    __device__ __forceinline__ void mov_mr64(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOV_MR64, b, s, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void mov_mr32(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOV_MR32, b, s, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void mov_mr16(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOV_MR16, b, s, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void mov_mr8(uint8_t b, int32_t disp, uint8_t s)  { emit_ir(IR_MOV_MR8,  b, s, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void mov_mr64(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOV_MR64, b, s, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void mov_mr32(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOV_MR32, b, s, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void mov_mr16(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOV_MR16, b, s, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void mov_mr8(uint8_t b, int32_t disp, uint8_t s)  { emit_ir(IR_MOV_MR8,  b, s, (uint64_t)(int64_t)disp); }
 
-    __device__ __forceinline__ void movsx_rr8(uint8_t d, uint8_t s)  { emit_ir(IR_MOVSX_RR8, d, s); }
-    __device__ __forceinline__ void movzx_rr8(uint8_t d, uint8_t s)  { emit_ir(IR_MOVZX_RR8, d, s); }
-    __device__ __forceinline__ void movsx_rr16(uint8_t d, uint8_t s) { emit_ir(IR_MOVSX_RR16, d, s); }
-    __device__ __forceinline__ void movzx_rr16(uint8_t d, uint8_t s) { emit_ir(IR_MOVZX_RR16, d, s); }
-    __device__ __forceinline__ void movsxd_rr(uint8_t d, uint8_t s)  { emit_ir(IR_MOVSXD_RR, d, s); }
+    GPUCC_INLINE void movsx_rr8(uint8_t d, uint8_t s)  { emit_ir(IR_MOVSX_RR8, d, s); }
+    GPUCC_INLINE void movzx_rr8(uint8_t d, uint8_t s)  { emit_ir(IR_MOVZX_RR8, d, s); }
+    GPUCC_INLINE void movsx_rr16(uint8_t d, uint8_t s) { emit_ir(IR_MOVSX_RR16, d, s); }
+    GPUCC_INLINE void movzx_rr16(uint8_t d, uint8_t s) { emit_ir(IR_MOVZX_RR16, d, s); }
+    GPUCC_INLINE void movsxd_rr(uint8_t d, uint8_t s)  { emit_ir(IR_MOVSXD_RR, d, s); }
 
-    __device__ __forceinline__ void lea(uint8_t d, uint8_t b, int32_t disp, uint32_t obj_sz = 0) { emit_ir(IR_LEA, d, b, (uint64_t)(int64_t)disp, obj_sz); }
-    __device__ __forceinline__ void lea_rip_reloc(uint8_t d, uint32_t tid, int32_t addend, uint8_t tkind) {
+    GPUCC_INLINE void lea(uint8_t d, uint8_t b, int32_t disp, uint32_t obj_sz = 0) { emit_ir(IR_LEA, d, b, (uint64_t)(int64_t)disp, obj_sz); }
+    GPUCC_INLINE void lea_rip_reloc(uint8_t d, uint32_t tid, int32_t addend, uint8_t tkind) {
         emit_ir(IR_LEA_RIP_RELOC, d, tkind, tid, (uint32_t)addend);
     }
-    __device__ __forceinline__ void mov_rip_got(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_RIP_GOT, d, 0, sym_id); }
-    __device__ __forceinline__ void mov_sym_32s(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_SYM_32S, d, 0, sym_id); }
+    GPUCC_INLINE void mov_rip_got(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_RIP_GOT, d, 0, sym_id); }
+    GPUCC_INLINE void mov_sym_32s(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_SYM_32S, d, 0, sym_id); }
 
-    __device__ __forceinline__ void add_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR64, d, s); }
-    __device__ __forceinline__ void sub_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_SUB_RR64, d, s); }
-    __device__ __forceinline__ void and_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_AND_RR64, d, s); }
-    __device__ __forceinline__ void or_rr64(uint8_t d, uint8_t s)   { emit_ir(IR_OR_RR64, d, s); }
-    __device__ __forceinline__ void xor_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_XOR_RR64, d, s); }
-    __device__ __forceinline__ void cmp_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_CMP_RR64, d, s); }
-    __device__ __forceinline__ void test_rr64(uint8_t d, uint8_t s) { emit_ir(IR_TEST_RR64, d, s); }
+    GPUCC_INLINE void add_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR64, d, s); }
+    GPUCC_INLINE void sub_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_SUB_RR64, d, s); }
+    GPUCC_INLINE void and_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_AND_RR64, d, s); }
+    GPUCC_INLINE void or_rr64(uint8_t d, uint8_t s)   { emit_ir(IR_OR_RR64, d, s); }
+    GPUCC_INLINE void xor_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_XOR_RR64, d, s); }
+    GPUCC_INLINE void cmp_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_CMP_RR64, d, s); }
+    GPUCC_INLINE void test_rr64(uint8_t d, uint8_t s) { emit_ir(IR_TEST_RR64, d, s); }
 
-    __device__ __forceinline__ void add_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR32, d, s); }
-    __device__ __forceinline__ void sub_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_SUB_RR32, d, s); }
-    __device__ __forceinline__ void and_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_AND_RR32, d, s); }
-    __device__ __forceinline__ void or_rr32(uint8_t d, uint8_t s)   { emit_ir(IR_OR_RR32, d, s); }
-    __device__ __forceinline__ void xor_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_XOR_RR32, d, s); }
-    __device__ __forceinline__ void cmp_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_CMP_RR32, d, s); }
-    __device__ __forceinline__ void test_rr32(uint8_t d, uint8_t s) { emit_ir(IR_TEST_RR32, d, s); }
+    GPUCC_INLINE void add_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR32, d, s); }
+    GPUCC_INLINE void sub_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_SUB_RR32, d, s); }
+    GPUCC_INLINE void and_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_AND_RR32, d, s); }
+    GPUCC_INLINE void or_rr32(uint8_t d, uint8_t s)   { emit_ir(IR_OR_RR32, d, s); }
+    GPUCC_INLINE void xor_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_XOR_RR32, d, s); }
+    GPUCC_INLINE void cmp_rr32(uint8_t d, uint8_t s)  { emit_ir(IR_CMP_RR32, d, s); }
+    GPUCC_INLINE void test_rr32(uint8_t d, uint8_t s) { emit_ir(IR_TEST_RR32, d, s); }
 
-    __device__ __forceinline__ void add_ri64(uint8_t d, int32_t imm) { emit_ir(IR_ADD_RI64, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void or_ri64(uint8_t d, int32_t imm)  { emit_ir(IR_OR_RI64,  d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void and_ri64(uint8_t d, int32_t imm) { emit_ir(IR_AND_RI64, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void sub_ri64(uint8_t d, int32_t imm) { emit_ir(IR_SUB_RI64, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void xor_ri64(uint8_t d, int32_t imm) { emit_ir(IR_XOR_RI64, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void cmp_ri64(uint8_t d, int32_t imm) { emit_ir(IR_CMP_RI64, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void add_ri32(uint8_t d, int32_t imm) { emit_ir(IR_ADD_RI32, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void or_ri32(uint8_t d, int32_t imm)  { emit_ir(IR_OR_RI32,  d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void and_ri32(uint8_t d, int32_t imm) { emit_ir(IR_AND_RI32, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void sub_ri32(uint8_t d, int32_t imm) { emit_ir(IR_SUB_RI32, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void xor_ri32(uint8_t d, int32_t imm) { emit_ir(IR_XOR_RI32, d, 0, (uint64_t)(int64_t)imm); }
-    __device__ __forceinline__ void cmp_ri32(uint8_t d, int32_t imm) { emit_ir(IR_CMP_RI32, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void add_ri64(uint8_t d, int32_t imm) { emit_ir(IR_ADD_RI64, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void or_ri64(uint8_t d, int32_t imm)  { emit_ir(IR_OR_RI64,  d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void and_ri64(uint8_t d, int32_t imm) { emit_ir(IR_AND_RI64, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void sub_ri64(uint8_t d, int32_t imm) { emit_ir(IR_SUB_RI64, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void xor_ri64(uint8_t d, int32_t imm) { emit_ir(IR_XOR_RI64, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void cmp_ri64(uint8_t d, int32_t imm) { emit_ir(IR_CMP_RI64, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void add_ri32(uint8_t d, int32_t imm) { emit_ir(IR_ADD_RI32, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void or_ri32(uint8_t d, int32_t imm)  { emit_ir(IR_OR_RI32,  d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void and_ri32(uint8_t d, int32_t imm) { emit_ir(IR_AND_RI32, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void sub_ri32(uint8_t d, int32_t imm) { emit_ir(IR_SUB_RI32, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void xor_ri32(uint8_t d, int32_t imm) { emit_ir(IR_XOR_RI32, d, 0, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void cmp_ri32(uint8_t d, int32_t imm) { emit_ir(IR_CMP_RI32, d, 0, (uint64_t)(int64_t)imm); }
 
-    __device__ __forceinline__ void imul_rr64(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR64, d, s); }
-    __device__ __forceinline__ void imul_rr32(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR32, d, s); }
-    __device__ __forceinline__ void imul_rri64(uint8_t d, uint8_t s, int32_t imm) { emit_ir(IR_IMUL_RRI64, d, s, (uint64_t)(int64_t)imm); }
+    GPUCC_INLINE void imul_rr64(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR64, d, s); }
+    GPUCC_INLINE void imul_rr32(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR32, d, s); }
+    GPUCC_INLINE void imul_rri64(uint8_t d, uint8_t s, int32_t imm) { emit_ir(IR_IMUL_RRI64, d, s, (uint64_t)(int64_t)imm); }
 
-    __device__ __forceinline__ void cqo() { emit_ir(IR_CQO); }
-    __device__ __forceinline__ void cdq() { emit_ir(IR_CDQ); }
-    __device__ __forceinline__ void idiv64(uint8_t r) { emit_ir(IR_IDIV64, r); }
-    __device__ __forceinline__ void div64(uint8_t r)  { emit_ir(IR_DIV64, r); }
-    __device__ __forceinline__ void mul64(uint8_t r)  { emit_ir(IR_MUL64, r); }
-    __device__ __forceinline__ void idiv32(uint8_t r) { emit_ir(IR_IDIV32, r); }
-    __device__ __forceinline__ void div32(uint8_t r)  { emit_ir(IR_DIV32, r); }
-    __device__ __forceinline__ void neg64(uint8_t r)  { emit_ir(IR_NEG64, r); }
-    __device__ __forceinline__ void not64(uint8_t r)  { emit_ir(IR_NOT64, r); }
-    __device__ __forceinline__ void neg32(uint8_t r)  { emit_ir(IR_NEG32, r); }
-    __device__ __forceinline__ void not32(uint8_t r)  { emit_ir(IR_NOT32, r); }
+    GPUCC_INLINE void cqo() { emit_ir(IR_CQO); }
+    GPUCC_INLINE void cdq() { emit_ir(IR_CDQ); }
+    GPUCC_INLINE void idiv64(uint8_t r) { emit_ir(IR_IDIV64, r); }
+    GPUCC_INLINE void div64(uint8_t r)  { emit_ir(IR_DIV64, r); }
+    GPUCC_INLINE void mul64(uint8_t r)  { emit_ir(IR_MUL64, r); }
+    GPUCC_INLINE void idiv32(uint8_t r) { emit_ir(IR_IDIV32, r); }
+    GPUCC_INLINE void div32(uint8_t r)  { emit_ir(IR_DIV32, r); }
+    GPUCC_INLINE void neg64(uint8_t r)  { emit_ir(IR_NEG64, r); }
+    GPUCC_INLINE void not64(uint8_t r)  { emit_ir(IR_NOT64, r); }
+    GPUCC_INLINE void neg32(uint8_t r)  { emit_ir(IR_NEG32, r); }
+    GPUCC_INLINE void not32(uint8_t r)  { emit_ir(IR_NOT32, r); }
 
-    __device__ __forceinline__ void shl_cl64(uint8_t d) { emit_ir(IR_SHL_CL64, d); }
-    __device__ __forceinline__ void shr_cl64(uint8_t d) { emit_ir(IR_SHR_CL64, d); }
-    __device__ __forceinline__ void sar_cl64(uint8_t d) { emit_ir(IR_SAR_CL64, d); }
-    __device__ __forceinline__ void shl_cl32(uint8_t d) { emit_ir(IR_SHL_CL32, d); }
-    __device__ __forceinline__ void shr_cl32(uint8_t d) { emit_ir(IR_SHR_CL32, d); }
-    __device__ __forceinline__ void sar_cl32(uint8_t d) { emit_ir(IR_SAR_CL32, d); }
-    __device__ __forceinline__ void shl_i64(uint8_t d, uint8_t i) { emit_ir(IR_SHL_I64, d, i); }
-    __device__ __forceinline__ void shr_i64(uint8_t d, uint8_t i) { emit_ir(IR_SHR_I64, d, i); }
-    __device__ __forceinline__ void sar_i64(uint8_t d, uint8_t i) { emit_ir(IR_SAR_I64, d, i); }
+    GPUCC_INLINE void shl_cl64(uint8_t d) { emit_ir(IR_SHL_CL64, d); }
+    GPUCC_INLINE void shr_cl64(uint8_t d) { emit_ir(IR_SHR_CL64, d); }
+    GPUCC_INLINE void sar_cl64(uint8_t d) { emit_ir(IR_SAR_CL64, d); }
+    GPUCC_INLINE void shl_cl32(uint8_t d) { emit_ir(IR_SHL_CL32, d); }
+    GPUCC_INLINE void shr_cl32(uint8_t d) { emit_ir(IR_SHR_CL32, d); }
+    GPUCC_INLINE void sar_cl32(uint8_t d) { emit_ir(IR_SAR_CL32, d); }
+    GPUCC_INLINE void shl_i64(uint8_t d, uint8_t i) { emit_ir(IR_SHL_I64, d, i); }
+    GPUCC_INLINE void shr_i64(uint8_t d, uint8_t i) { emit_ir(IR_SHR_I64, d, i); }
+    GPUCC_INLINE void sar_i64(uint8_t d, uint8_t i) { emit_ir(IR_SAR_I64, d, i); }
 
-    __device__ __forceinline__ void setcc(uint8_t cc, uint8_t d) { emit_ir(IR_SETCC, cc, d); }
-    __device__ __forceinline__ uint32_t jmp_rel32(int32_t = 0) { return emit_ir(IR_JMP, 0, 0, UINT32_MAX); }
-    __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t = 0) { return emit_ir(IR_JCC, cc, 0, UINT32_MAX); }
-    __device__ __forceinline__ void patch_branch(uint32_t br_idx, uint32_t target_ir_idx) {
+    GPUCC_INLINE void setcc(uint8_t cc, uint8_t d) { emit_ir(IR_SETCC, cc, d); }
+    GPUCC_INLINE uint32_t jmp_rel32(int32_t = 0) { return emit_ir(IR_JMP, 0, 0, UINT32_MAX); }
+    GPUCC_INLINE uint32_t jcc_rel32(uint8_t cc, int32_t = 0) { return emit_ir(IR_JCC, cc, 0, UINT32_MAX); }
+    GPUCC_INLINE void patch_branch(uint32_t br_idx, uint32_t target_ir_idx) {
         if (br_idx < cap) ops[br_idx].imm = target_ir_idx;
     }
-    __device__ __forceinline__ void call_sym(uint32_t sym_id) { emit_ir(IR_CALL_SYM, 0, 0, sym_id); }
-    __device__ __forceinline__ void call_r64(uint8_t r) { emit_ir(IR_CALL_R64, r); }
-    __device__ __forceinline__ void rep_movsb() { emit_ir(IR_REP_MOVSB); }
-    __device__ __forceinline__ void rep_stosb() { emit_ir(IR_REP_STOSB); }
+    GPUCC_INLINE void call_sym(uint32_t sym_id) { emit_ir(IR_CALL_SYM, 0, 0, sym_id); }
+    GPUCC_INLINE void call_r64(uint8_t r) { emit_ir(IR_CALL_R64, r); }
+    GPUCC_INLINE void rep_movsb() { emit_ir(IR_REP_MOVSB); }
+    GPUCC_INLINE void rep_stosb() { emit_ir(IR_REP_STOSB); }
 
-    __device__ __forceinline__ void bswap32(uint8_t r) { emit_ir(IR_BSWAP32, r); }
-    __device__ __forceinline__ void bswap64(uint8_t r) { emit_ir(IR_BSWAP64, r); }
-    __device__ __forceinline__ void bsr32(uint8_t d, uint8_t s) { emit_ir(IR_BSR32, d, s); }
-    __device__ __forceinline__ void bsr64(uint8_t d, uint8_t s) { emit_ir(IR_BSR64, d, s); }
-    __device__ __forceinline__ void bsf32(uint8_t d, uint8_t s) { emit_ir(IR_BSF32, d, s); }
-    __device__ __forceinline__ void bsf64(uint8_t d, uint8_t s) { emit_ir(IR_BSF64, d, s); }
-    __device__ __forceinline__ void popcnt32(uint8_t d, uint8_t s) { emit_ir(IR_POPCNT32, d, s); }
-    __device__ __forceinline__ void popcnt64(uint8_t d, uint8_t s) { emit_ir(IR_POPCNT64, d, s); }
+    GPUCC_INLINE void bswap32(uint8_t r) { emit_ir(IR_BSWAP32, r); }
+    GPUCC_INLINE void bswap64(uint8_t r) { emit_ir(IR_BSWAP64, r); }
+    GPUCC_INLINE void bsr32(uint8_t d, uint8_t s) { emit_ir(IR_BSR32, d, s); }
+    GPUCC_INLINE void bsr64(uint8_t d, uint8_t s) { emit_ir(IR_BSR64, d, s); }
+    GPUCC_INLINE void bsf32(uint8_t d, uint8_t s) { emit_ir(IR_BSF32, d, s); }
+    GPUCC_INLINE void bsf64(uint8_t d, uint8_t s) { emit_ir(IR_BSF64, d, s); }
+    GPUCC_INLINE void popcnt32(uint8_t d, uint8_t s) { emit_ir(IR_POPCNT32, d, s); }
+    GPUCC_INLINE void popcnt64(uint8_t d, uint8_t s) { emit_ir(IR_POPCNT64, d, s); }
 
-    __device__ __forceinline__ void movsd_rr(uint8_t d, uint8_t s) { emit_ir(IR_MOVSD_RR, d, s); }
-    __device__ __forceinline__ void movss_rr(uint8_t d, uint8_t s) { emit_ir(IR_MOVSS_RR, d, s); }
-    __device__ __forceinline__ void movsd_xm(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVSD_XM, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movsd_mx(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOVSD_MX, b, s, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movss_xm(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVSS_XM, d, b, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movss_mx(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOVSS_MX, b, s, (uint64_t)(int64_t)disp); }
-    __device__ __forceinline__ void movq_xr(uint8_t d, uint8_t s) { emit_ir(IR_MOVQ_XR, d, s); }
-    __device__ __forceinline__ void movq_rx(uint8_t d, uint8_t s) { emit_ir(IR_MOVQ_RX, d, s); }
-    __device__ __forceinline__ void movd_xr(uint8_t d, uint8_t s) { emit_ir(IR_MOVD_XR, d, s); }
-    __device__ __forceinline__ void movd_rx(uint8_t d, uint8_t s) { emit_ir(IR_MOVD_RX, d, s); }
-    __device__ __forceinline__ void addsd(uint8_t d, uint8_t s) { emit_ir(IR_ADDSD, d, s); }
-    __device__ __forceinline__ void subsd(uint8_t d, uint8_t s) { emit_ir(IR_SUBSD, d, s); }
-    __device__ __forceinline__ void mulsd(uint8_t d, uint8_t s) { emit_ir(IR_MULSD, d, s); }
-    __device__ __forceinline__ void divsd(uint8_t d, uint8_t s) { emit_ir(IR_DIVSD, d, s); }
-    __device__ __forceinline__ void addss(uint8_t d, uint8_t s) { emit_ir(IR_ADDSS, d, s); }
-    __device__ __forceinline__ void subss(uint8_t d, uint8_t s) { emit_ir(IR_SUBSS, d, s); }
-    __device__ __forceinline__ void mulss(uint8_t d, uint8_t s) { emit_ir(IR_MULSS, d, s); }
-    __device__ __forceinline__ void divss(uint8_t d, uint8_t s) { emit_ir(IR_DIVSS, d, s); }
-    __device__ __forceinline__ void ucomisd(uint8_t d, uint8_t s) { emit_ir(IR_UCOMISD, d, s); }
-    __device__ __forceinline__ void ucomiss(uint8_t d, uint8_t s) { emit_ir(IR_UCOMISS, d, s); }
-    __device__ __forceinline__ void pxor_xx(uint8_t d, uint8_t s) { emit_ir(IR_PXOR_XX, d, s); }
-    __device__ __forceinline__ void cvtss2sd(uint8_t d, uint8_t s) { emit_ir(IR_CVTSS2SD, d, s); }
-    __device__ __forceinline__ void cvtsd2ss(uint8_t d, uint8_t s) { emit_ir(IR_CVTSD2SS, d, s); }
-    __device__ __forceinline__ void cvtsi2sd64(uint8_t d, uint8_t s) { emit_ir(IR_CVTSI2SD64, d, s); }
-    __device__ __forceinline__ void cvtsi2ss64(uint8_t d, uint8_t s) { emit_ir(IR_CVTSI2SS64, d, s); }
-    __device__ __forceinline__ void cvttsd2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSD2SI64, d, s); }
-    __device__ __forceinline__ void cvttss2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSS2SI64, d, s); }
-    __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n) {
+    GPUCC_INLINE void movsd_rr(uint8_t d, uint8_t s) { emit_ir(IR_MOVSD_RR, d, s); }
+    GPUCC_INLINE void movss_rr(uint8_t d, uint8_t s) { emit_ir(IR_MOVSS_RR, d, s); }
+    GPUCC_INLINE void movsd_xm(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVSD_XM, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movsd_mx(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOVSD_MX, b, s, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movss_xm(uint8_t d, uint8_t b, int32_t disp) { emit_ir(IR_MOVSS_XM, d, b, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movss_mx(uint8_t b, int32_t disp, uint8_t s) { emit_ir(IR_MOVSS_MX, b, s, (uint64_t)(int64_t)disp); }
+    GPUCC_INLINE void movq_xr(uint8_t d, uint8_t s) { emit_ir(IR_MOVQ_XR, d, s); }
+    GPUCC_INLINE void movq_rx(uint8_t d, uint8_t s) { emit_ir(IR_MOVQ_RX, d, s); }
+    GPUCC_INLINE void movd_xr(uint8_t d, uint8_t s) { emit_ir(IR_MOVD_XR, d, s); }
+    GPUCC_INLINE void movd_rx(uint8_t d, uint8_t s) { emit_ir(IR_MOVD_RX, d, s); }
+    GPUCC_INLINE void addsd(uint8_t d, uint8_t s) { emit_ir(IR_ADDSD, d, s); }
+    GPUCC_INLINE void subsd(uint8_t d, uint8_t s) { emit_ir(IR_SUBSD, d, s); }
+    GPUCC_INLINE void mulsd(uint8_t d, uint8_t s) { emit_ir(IR_MULSD, d, s); }
+    GPUCC_INLINE void divsd(uint8_t d, uint8_t s) { emit_ir(IR_DIVSD, d, s); }
+    GPUCC_INLINE void addss(uint8_t d, uint8_t s) { emit_ir(IR_ADDSS, d, s); }
+    GPUCC_INLINE void subss(uint8_t d, uint8_t s) { emit_ir(IR_SUBSS, d, s); }
+    GPUCC_INLINE void mulss(uint8_t d, uint8_t s) { emit_ir(IR_MULSS, d, s); }
+    GPUCC_INLINE void divss(uint8_t d, uint8_t s) { emit_ir(IR_DIVSS, d, s); }
+    GPUCC_INLINE void ucomisd(uint8_t d, uint8_t s) { emit_ir(IR_UCOMISD, d, s); }
+    GPUCC_INLINE void ucomiss(uint8_t d, uint8_t s) { emit_ir(IR_UCOMISS, d, s); }
+    GPUCC_INLINE void pxor_xx(uint8_t d, uint8_t s) { emit_ir(IR_PXOR_XX, d, s); }
+    GPUCC_INLINE void cvtss2sd(uint8_t d, uint8_t s) { emit_ir(IR_CVTSS2SD, d, s); }
+    GPUCC_INLINE void cvtsd2ss(uint8_t d, uint8_t s) { emit_ir(IR_CVTSD2SS, d, s); }
+    GPUCC_INLINE void cvtsi2sd64(uint8_t d, uint8_t s) { emit_ir(IR_CVTSI2SD64, d, s); }
+    GPUCC_INLINE void cvtsi2ss64(uint8_t d, uint8_t s) { emit_ir(IR_CVTSI2SS64, d, s); }
+    GPUCC_INLINE void cvttsd2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSD2SI64, d, s); }
+    GPUCC_INLINE void cvttss2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSS2SI64, d, s); }
+    GPUCC_INLINE void raw_bytes(const uint8_t* b, uint8_t n) {
         uint8_t p = 0;
         while (p < n) {
             uint8_t chunk = (n - p > 8) ? 8 : (n - p);
@@ -314,10 +313,10 @@ struct IrFuncMeta {
     int32_t  callee_save_base; // negative rbp offset where callee-saved regs are stored
 };
 
-__device__ __forceinline__ bool ir_is_load_local(uint8_t op) {
+GPUCC_INLINE bool ir_is_load_local(uint8_t op) {
     return op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM;
 }
-__device__ __forceinline__ bool ir_is_store_local(uint8_t op) {
+GPUCC_INLINE bool ir_is_store_local(uint8_t op) {
     return op == IR_MOV_MR64 || op == IR_MOV_MR32;
 }
 
@@ -344,29 +343,145 @@ struct OptWarpSmem {
     int32_t  lea_disp[128];
     int32_t  lea_span[128];
     uint32_t n_leas;
-    uint32_t lea_ovf;
-    uint32_t ht_count;
 };
 
-__device__ inline void opt_regalloc_warp(
-    uint32_t jid,
-    uint32_t lane,
-    OptWarpSmem& ws,
-    const FuncJob* __restrict__ d_jobs,
-    const TuEnv* __restrict__ d_envs,
-    const char* __restrict__ d_src,
-    IrOp* __restrict__ d_ir_arena,
-    IrFuncMeta* __restrict__ d_meta,
-    OptTraceRec* __restrict__ d_opt_tr = nullptr)
-{
-    if (d_jobs[jid].func_flags & 512u) return; // FJ_ICF_DUP: canonical representative optimizes shared IR!
+struct IrBatch {
+    FuncJob* jobs;
+    const uint32_t* order; // optional permutation of [0, count)
+    uint32_t count;
+    const TuEnv* envs;
+    uint32_t num_tus;
+    IrOp* ops;
+    IrFuncMeta* meta;
+    uint32_t op_cap;
+    uint32_t* positions; // per-op branch marks in D2, byte offsets in D3
+    uint32_t position_cap;
+};
+
+struct IrOutput {
+    uint8_t* code;
+    uint32_t* code_bump;
+    uint32_t code_cap;
+    RelocRec* relocs;
+    uint32_t* reloc_bump;
+    uint32_t reloc_cap;
+};
+
+struct IrWarp32 {
+#ifdef GPUCC_SYCL
+    sycl::sub_group sg;
+    GPUCC_INLINE uint32_t lane() const { return sg.get_local_linear_id(); }
+    GPUCC_INLINE void sync() const { gpu::barrier(sg); }
+    GPUCC_INLINE bool any(bool v) const { return sycl::any_of_group(sg, v); }
+    template <typename T> GPUCC_INLINE T read(T value, uint32_t src) const { return gpu::shuffle(sg, value, src); }
+    template <typename T> GPUCC_INLINE T up(T value, uint32_t delta) const { return gpu::shuffle_up(sg, value, delta); }
+    template <typename T> GPUCC_INLINE T shuffle_xor(T v, uint32_t mask) const { return gpu::shuffle_xor(sg, v, mask); }
+#else
+    GPUCC_INLINE uint32_t lane() const { return threadIdx.x & 31u; }
+    GPUCC_INLINE void sync() const { __syncwarp(); }
+    GPUCC_INLINE bool any(bool v) const { return __any_sync(0xffffffffu, v); }
+    template <typename T> GPUCC_INLINE T read(T value, uint32_t src) const { return __shfl_sync(0xffffffffu, value, src); }
+    template <typename T> GPUCC_INLINE T up(T value, uint32_t delta) const { return __shfl_up_sync(0xffffffffu, value, delta); }
+    template <typename T> GPUCC_INLINE T shuffle_xor(T v, uint32_t mask) const { return __shfl_xor_sync(0xffffffffu, v, mask); }
+#endif
+};
+
+template <typename T>
+GPUCC_INLINE T ir_local_cas(T& word, T expected, T desired) {
+#ifdef GPUCC_SYCL
+    gpu::local_atomic(word).compare_exchange_strong(expected, desired);
+    return expected;
+#else
+    return atomicCAS(&word, expected, desired);
+#endif
+}
+
+GPUCC_INLINE void ir_local_or(uint32_t& word, uint32_t bits) {
+#ifdef GPUCC_SYCL
+    gpu::local_atomic(word).fetch_or(bits);
+#else
+    atomicOr(&word, bits);
+#endif
+}
+
+GPUCC_INLINE void ir_local_max(int32_t& word, int32_t value) {
+#ifdef GPUCC_SYCL
+    gpu::local_atomic(word).fetch_max(value);
+#else
+    atomicMax(&word, value);
+#endif
+}
+
+GPUCC_INLINE uint32_t ir_local_next(uint32_t& word) {
+#ifdef GPUCC_SYCL
+    return gpu::local_atomic(word).fetch_add(1);
+#else
+    return atomicAdd(&word, 1u);
+#endif
+}
+
+GPUCC_INLINE void ir_fail(IrWarp32 warp, FuncJob& job, int error) {
+    if (warp.lane() == 0) {
+        if (!job.error_code) job.error_code = error;
+        job.code_len = job.reloc_count = 0;
+    }
+}
+
+GPUCC_INLINE bool ir_ready(IrWarp32 warp, const IrBatch& b, uint32_t jid) {
+    FuncJob& job = b.jobs[jid];
+    if (job.func_flags & 512u) return false;
+    int error = warp.read(warp.lane() ? 0 : job.error_code, 0);
+    if (error || ((job.func_flags & 16u) && !(job.func_flags & 1024u))) {
+        ir_fail(warp, job, error);
+        return false;
+    }
+    auto& fm = b.meta[jid];
+    if (job.tu_id >= b.num_tus || fm.ir_off > b.op_cap || fm.ir_len > b.op_cap - fm.ir_off ||
+        fm.ir_off > b.position_cap || fm.ir_len > b.position_cap - fm.ir_off ||
+        fm.ir_len > UINT32_MAX / sizeof(IrOp)) {
+        ir_fail(warp, job, -99);
+        return false;
+    }
+    if (!fm.ir_len) {
+        ir_fail(warp, job, -98);
+        return false;
+    }
+    return true;
+}
+
+// An arena failure invalidates this wave. Never wrap a cursor into an earlier function.
+GPUCC_INLINE uint32_t ir_reserve(uint32_t* cursor, uint32_t bytes, uint32_t limit, uint32_t alignment) {
+    if (!bytes) return 0;
+    uint32_t old = gpu::atomic_add(cursor, 0u);
+    for (;;) {
+        if (old > limit || bytes > limit - old) return UINT32_MAX;
+        uint64_t end = (uint64_t(old) + bytes + alignment - 1u) & ~(uint64_t(alignment) - 1);
+        uint32_t next = end > limit ? limit : (uint32_t)end;
+        uint32_t actual = gpu::atomic_cas(cursor, old, next);
+        if (actual == old) return old;
+        old = actual;
+    }
+}
+
+GPUCC_INLINE void opt_regalloc_warp(IrWarp32 warp, uint32_t jid, OptWarpSmem& ws,
+                                      IrBatch batch, OptTraceRec* d_opt_tr = nullptr) {
+    if (!ir_ready(warp, batch, jid)) return;
+    const uint32_t lane = warp.lane();
+    FuncJob* d_jobs = batch.jobs;
+    auto d_envs = batch.envs;
+    auto d_meta = batch.meta;
+    auto d_ir_arena = batch.ops;
+    uint32_t* targets = batch.positions + d_meta[jid].ir_off;
+#ifndef GPUCC_SYCL
     uint64_t t_all = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
+#endif
     IrFuncMeta& fm = d_meta[jid];
     uint32_t n = fm.ir_len;
-    if (n < 4) return;
     IrOp* ops = d_ir_arena + fm.ir_off;
 
+#ifndef GPUCC_SYCL
     uint64_t t_s0 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
+#endif
     // Clear SMEM tables cooperatively (4 stores/lane for ht, 2 stores/lane for loop_bits)
     ws.loop_bits[lane]      = 0u;
     ws.loop_bits[lane + 32] = 0u;
@@ -375,9 +490,9 @@ __device__ inline void opt_regalloc_warp(
         ws.ht_state[s]    = 0u;
         ws.ht_lea_span[s] = 0;
     }
-    if (lane == 0) { ws.n_leas = 0u; ws.lea_ovf = 0u; ws.ht_count = 0u; }
+    if (!lane) ws.n_leas = 0;
 
-    // Step 0a (32-lane coalesced): clear flags, detect inline-asm/barrier AND setjmp!
+    // Clear branch marks and detect inline assembly and setjmp.
     const TuEnv& env = d_envs[d_jobs[jid].tu_id];
     auto cexpr_fnv = [](const char* s) constexpr -> uint64_t {
         uint64_t h = 14695981039346656037ULL;
@@ -388,10 +503,10 @@ __device__ inline void opt_regalloc_warp(
     const uint64_t H__SETJMP   = cexpr_fnv("_setjmp");
     const uint64_t H_SIGSETJMP = cexpr_fnv("__sigsetjmp");
     uint32_t my_asm = 0u, my_sj = 0u;
-    uint32_t nsyms = env.num_syms;
+    uint32_t nsyms = env.num_syms < env.max_syms ? env.num_syms : env.max_syms;
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
+        targets[i] = 0;
         if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
@@ -401,32 +516,40 @@ __device__ inline void opt_regalloc_warp(
             }
         }
     }
-    bool has_asm    = (__any_sync(0xFFFFFFFFu, my_asm) != 0);
-    bool has_setjmp = (__any_sync(0xFFFFFFFFu, my_sj) != 0);
-    __syncwarp();
+    bool has_asm    = warp.any(my_asm != 0);
+    bool has_setjmp = warp.any(my_sj != 0);
+    warp.sync();
 
-    // Step 0b (32-lane coalesced): mark branch targets (bit 0) & loop-bucket bitmask in SMEM!
+    // Multiple branches can share a target. Use a separate 32-bit word for
+    // each mark so the opcode and segment prefix remain independently readable.
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         if (op == IR_JMP || op == IR_JCC) {
             uint32_t tgt = (uint32_t)ops[i].imm;
-            if (tgt < n) ops[tgt].flags |= 1u;
+            if (tgt < n) gpu::atomic_or(targets + tgt, 1u);
             if (!has_asm && !has_setjmp && tgt < i && i - tgt <= 2048u) {
                 uint32_t b0 = tgt >> 6;
                 uint32_t b1 = i >> 6;
                 if (b1 >= 2048u) b1 = 2047u;
                 for (uint32_t b = b0; b <= b1; b++) {
-                    atomicOr(&ws.loop_bits[b >> 5], 1u << (b & 31u));
+                    ir_local_or(ws.loop_bits[b >> 5], 1u << (b & 31u));
                 }
             }
         }
     }
-    __syncwarp();
-    if (has_asm) return;
+    warp.sync();
+    // The host assembler also consumes these flags for .Lir_* labels. Copy
+    // them back with one writer per instruction, even for short asm functions.
+    for (uint32_t i = lane; i < n; i += 32u)
+        ops[i].flags = (uint8_t)((ops[i].flags & 0x30u) | targets[i]);
+    warp.sync();
+    if (has_asm || (d_jobs[jid].func_flags & 64u) || n < 4) return;
 
     // Partition [0, n) into L1-friendly tiled chunks (256 ops/lane per tile = 128 KB/tile!) for Step 1 & Step 3
     auto is_tgt_c = [&](uint32_t idx) -> bool { return (ops[idx].flags & 1u) != 0; };
+#ifndef GPUCC_SYCL
     uint64_t t_s1 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
+#endif
 
     // Step 1 (32-lane L1-tiled chunk-parallel): Peephole Push/Pop & Assignment Fusion + Compare-Branch Fusion!
     uint32_t tile_stride = (n < 256u) ? n : (32u * 256u);
@@ -570,28 +693,25 @@ __device__ inline void opt_regalloc_warp(
             }
         }
     }
-    __syncwarp();
+    warp.sync();
     if (has_setjmp) return;
 
+#ifndef GPUCC_SYCL
     uint64_t t_s2cand = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
+#endif
 
     // Step 2A (32-lane coalesced + O(1) bounded-probe SMEM hash table): Collect candidates & stack LEAs!
-    auto ht_find_or_add = [&](int32_t d, bool allow_insert) -> int {
-        uint32_t h = (((uint32_t)(-d) >> 2) * 2654435761u) & 255u;
-        for (uint32_t step = 0; step < 16u; step++) {
+    // CAS owns both lookup and insertion. No ordinary reads race with updates.
+    auto ht_find_or_add = [&](int32_t d) -> int {
+        uint32_t h = (((0u - (uint32_t)d) >> 2) * 2654435761u) & 255u;
+        for (uint32_t step = 0; step < 16u; ++step) {
             uint32_t p = (h + step) & 255u;
-            int32_t cur_d = ws.ht_disp[p];
-            if (cur_d == d) return (int)p;
-            if (cur_d == 0) {
-                if (!allow_insert || ws.ht_count >= 192u) return -1;
-                int32_t prev = atomicCAS(&ws.ht_disp[p], 0, d);
-                if (prev == 0) { atomicAdd(&ws.ht_count, 1u); return (int)p; }
-                if (prev == d) return (int)p;
-            }
+            int32_t key = ir_local_cas(ws.ht_disp[p], 0, d);
+            if (!key || key == d) return (int)p;
         }
         return -1;
     };
-
+    bool fallback = false;
     for (uint32_t i = lane; i < n; i += 32u) {
         IrOp o = ops[i];
         uint8_t op = o.op;
@@ -602,6 +722,7 @@ __device__ inline void opt_regalloc_warp(
         int32_t lea_sp = 0;
         if (op == IR_LEA && o.r2 == RBP) {
             req_k = 255;
+            if (o.aux > INT32_MAX) { fallback = true; continue; }
             lea_sp = o.aux ? (int32_t)o.aux : 1024;
         } else if (op == IR_MOV_RM64 && o.r2 == RBP) req_k = 1;
         else if (op == IR_MOV_MR64 && o.r1 == RBP) req_k = 1;
@@ -614,31 +735,16 @@ __device__ inline void opt_regalloc_warp(
                  o.r1 == RBP) req_k = 255;
         else continue;
 
-        int slot = ht_find_or_add(d, lea_sp == 0);
+        int slot = ht_find_or_add(d);
+        if (slot < 0) { fallback = true; continue; }
         if (lea_sp > 0) {
-            if (slot >= 0) {
-                // Deduplicate identical LEAs directly in SMEM hash slot!
-                if (ws.ht_lea_span[slot] < lea_sp) atomicMax(&ws.ht_lea_span[slot], lea_sp);
-                if ((ws.ht_state[slot] >> 24) != 255u) atomicOr(&ws.ht_state[slot], 255u << 24);
-            } else {
-                // LEA for a slot not in candidate table: still record deduplicated in lea_disp[128]!
-                uint32_t nl = ws.n_leas;
-                bool dup = false;
-                for (uint32_t l = 0; l < nl && l < 128u; l++) {
-                    if (ws.lea_disp[l] == d && ws.lea_span[l] >= lea_sp) { dup = true; break; }
-                }
-                if (!dup) {
-                    uint32_t li = atomicAdd(&ws.n_leas, 1u);
-                    if (li < 128u) { ws.lea_disp[li] = d; ws.lea_span[li] = lea_sp; }
-                    else ws.lea_ovf = 1u;
-                }
-            }
+            ir_local_max(ws.ht_lea_span[slot], lea_sp);
+            ir_local_or(ws.ht_state[slot], 255u << 24);
             continue;
         }
-        if (slot < 0) continue;
         uint32_t b = i >> 6;
         uint32_t w = (b < 2048u && (ws.loop_bits[b >> 5] & (1u << (b & 31u)))) ? 8u : 1u;
-        uint32_t old = ws.ht_state[slot];
+        uint32_t old = ir_local_cas(ws.ht_state[slot], 0u, 0u);
         while (true) {
             uint8_t cur_k = (uint8_t)(old >> 24);
             uint32_t cur_u = old & 0x00FFFFFFu;
@@ -651,105 +757,89 @@ __device__ inline void opt_regalloc_warp(
             uint32_t new_u = (new_k == 255u) ? 0u : ((cur_u + w > 65000u) ? 65000u : (cur_u + w));
             uint32_t nv = ((uint32_t)new_k << 24) | new_u;
             if (nv == old) break;
-            uint32_t prev = atomicCAS(&ws.ht_state[slot], old, nv);
+            uint32_t prev = ir_local_cas(ws.ht_state[slot], old, nv);
             if (prev == old) break;
             old = prev;
         }
     }
-    __syncwarp();
+    warp.sync();
 
+#ifndef GPUCC_SYCL
     uint64_t t_s2lea = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
-    // Step 2B (32-lane parallel): Compact unique deduplicated LEAs from ht_lea_span[256] & check overlap!
-    if (ws.lea_ovf == 0u) {
-        for (uint32_t s = lane; s < 256u; s += 32u) {
-            int32_t sp = ws.ht_lea_span[s];
-            if (sp > 0) {
-                uint32_t li = atomicAdd(&ws.n_leas, 1u);
-                if (li < 128u) {
-                    ws.lea_disp[li] = ws.ht_disp[s];
-                    ws.lea_span[li] = sp;
-                } else {
-                    ws.lea_ovf = 1u;
-                }
+#endif
+    // A missing entry might alias a candidate. Keep the original stack
+    // accesses on table overflow, never promote a partially observed slot.
+    if (warp.any(fallback)) return;
+    for (uint32_t s = lane; s < 256; s += 32) {
+        int32_t span = ws.ht_lea_span[s];
+        if (span > 0) {
+            uint32_t index = ir_local_next(ws.n_leas);
+            if (index < 128u) {
+                ws.lea_disp[index] = ws.ht_disp[s];
+                ws.lea_span[index] = span;
             }
         }
-        __syncwarp();
-        if (ws.lea_ovf == 0u) {
-            uint32_t nleas = ws.n_leas;
-            if (nleas > 0u) {
-                for (uint32_t s = lane; s < 256u; s += 32u) {
-                    int32_t cd = ws.ht_disp[s];
-                    if (cd < 0 && (ws.ht_state[s] >> 24) != 255u) {
-                        for (uint32_t l = 0; l < nleas; l++) {
-                            if (cd < ws.lea_disp[l] + ws.lea_span[l] && cd + 8 > ws.lea_disp[l]) {
-                                ws.ht_state[s] = (255u << 24);
-                                break;
-                            }
-                        }
-                    }
+    }
+    warp.sync();
+    const uint32_t nleas = ws.n_leas;
+    if (nleas > 128u) return;
+    for (uint32_t s = lane; s < 256; s += 32) {
+        int32_t cd = ws.ht_disp[s];
+        if (cd < 0 && (ws.ht_state[s] >> 24) != 255u) {
+            for (uint32_t l = 0; l < nleas; ++l) {
+                if (cd < ws.lea_disp[l] + ws.lea_span[l] && cd + 8 > ws.lea_disp[l]) {
+                    ws.ht_state[s] = 255u << 24;
+                    break;
                 }
             }
         }
     }
-    if (ws.lea_ovf != 0u) {
-        // Rare fallback (>256 distinct stack locals or >128 unique LEAs): scan ops[] in parallel
-        for (uint32_t i = lane; i < n; i += 32u) {
-            IrOp o = ops[i];
-            if (o.op == IR_LEA && o.r2 == RBP) {
-                int32_t bd = (int32_t)(int64_t)o.imm;
-                if (bd < 0) {
-                    int32_t span = o.aux ? (int32_t)o.aux : 1024;
-                    for (uint32_t s = 0; s < 256u; s++) {
-                        int32_t cd = ws.ht_disp[s];
-                        if (cd < 0 && cd < bd + span && cd + 8 > bd) {
-                            atomicOr(&ws.ht_state[s], 255u << 24);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    __syncwarp();
+    warp.sync();
 
+#ifndef GPUCC_SYCL
     uint64_t t_s2rew = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
+#endif
     // Step 2C (32-lane warp reduction): Pick top 5 hottest eligible locals -> RBX, R12, R13, R14, R15!
-    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
+    constexpr uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     int32_t prom_disp[5];
     uint8_t prom_kind[5];
     int nprom = 0;
 
     for (int r = 0; r < 5; r++) {
-        uint32_t best_u = 1u; // require >=2 uses
+        uint64_t best_key = 0;
         int32_t  best_s = -1;
         for (uint32_t s = lane; s < 256u; s += 32u) {
             if (ws.ht_disp[s] < 0) {
                 uint32_t st = ws.ht_state[s];
                 uint8_t k = (uint8_t)(st >> 24);
                 uint32_t u = st & 0x00FFFFFFu;
-                if (k >= 1u && k <= 3u && u > best_u) {
-                    best_u = u;
+                uint64_t key = ((uint64_t)u << 32) | (uint32_t)ws.ht_disp[s];
+                if (k >= 1u && k <= 3u && u >= 2u && key > best_key) {
+                    best_key = key;
                     best_s = (int32_t)s;
                 }
             }
         }
-        // Butterfly warp max reduction (deterministic tie-break on smaller slot index!)
+        // Break score ties by frame offset, independent of concurrent hash insertion order.
         for (int off = 16; off > 0; off >>= 1) {
-            uint32_t ou = __shfl_xor_sync(0xFFFFFFFFu, best_u, off);
-            int32_t  os = __shfl_xor_sync(0xFFFFFFFFu, best_s, off);
-            if (os >= 0 && (best_s < 0 || ou > best_u || (ou == best_u && os < best_s))) {
-                best_u = ou;
+            uint64_t other = warp.shuffle_xor(best_key, off);
+            int32_t  os = warp.shuffle_xor(best_s, off);
+            if (other > best_key) {
+                best_key = other;
                 best_s = os;
             }
         }
         if (best_s < 0) break;
         prom_disp[nprom] = ws.ht_disp[best_s];
         prom_kind[nprom] = (uint8_t)(ws.ht_state[best_s] >> 24);
+        warp.sync();
         if (lane == 0) ws.ht_state[best_s] = (254u << 24);
-        __syncwarp();
+        warp.sync();
         nprom++;
     }
 
     if (nprom == 0) {
+#ifndef GPUCC_SYCL
         if (d_opt_tr && lane == 0) {
             uint64_t t_end = clock64();
             uint32_t kclk = (uint32_t)((t_end - t_all) >> 10);
@@ -763,6 +853,7 @@ __device__ inline void opt_regalloc_warp(
                 d_opt_tr->s2_rew_kclk = 0u; d_opt_tr->s3_kclk = 0u; d_opt_tr->nc = ws.n_leas;
             }
         }
+#endif
         return;
     }
 
@@ -772,6 +863,7 @@ __device__ inline void opt_regalloc_warp(
             if (ops[i].op == IR_PROLOGUE_SUB_RSP) {
                 uint32_t orig_frame = (uint32_t)ops[i].imm;
                 uint32_t save_bytes = ((uint32_t)nprom * 8u + 15u) & ~15u;
+                if (ops[i].imm > INT32_MAX - save_bytes) break;
                 ops[i].imm = orig_frame + save_bytes;
                 fm.callee_save_base = -(int32_t)(orig_frame + 8);
                 used_mask = (1u << nprom) - 1u;
@@ -780,8 +872,9 @@ __device__ inline void opt_regalloc_warp(
             }
         }
     }
-    used_mask = __shfl_sync(0xFFFFFFFFu, used_mask, 0);
+    used_mask = warp.read(used_mask, 0);
     if (used_mask == 0u) return;
+    warp.sync();
 
     // Step 2D (32-lane coalesced): Rewrite promoted local accesses using prom_disp[0..4] in REGISTERS!
     for (uint32_t i = lane; i < n; i += 32u) {
@@ -812,9 +905,11 @@ __device__ inline void opt_regalloc_warp(
             }
         }
     }
-    __syncwarp();
+    warp.sync();
 
+#ifndef GPUCC_SYCL
     uint64_t t_s3 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
+#endif
     // Step 3 (32-lane L1-tiled chunk-parallel): Post-RegAlloc Peephole Pass!
     auto is_prom_reg = [](uint8_t r) -> bool {
         return r == RBX || r == R12 || r == R13 || r == R14 || r == R15;
@@ -898,7 +993,8 @@ __device__ inline void opt_regalloc_warp(
             }
         }
     }
-    __syncwarp();
+    warp.sync();
+#ifndef GPUCC_SYCL
     if (d_opt_tr && lane == 0) {
         uint64_t t_end = clock64();
         uint32_t kclk = (uint32_t)((t_end - t_all) >> 10);
@@ -914,38 +1010,14 @@ __device__ inline void opt_regalloc_warp(
             d_opt_tr->nc = ws.n_leas;
         }
     }
-}
-
-__global__ void k_arch_d_opt_regalloc(
-    const FuncJob* __restrict__ d_jobs,
-    const uint32_t* __restrict__ d_sorted_job_idx,
-    const TuEnv* __restrict__ d_envs,
-    const char* __restrict__ d_src,
-    uint32_t num_jobs,
-    uint32_t* __restrict__ d_next_job,
-    IrOp* __restrict__ d_ir_arena,
-    IrFuncMeta* __restrict__ d_meta,
-    OptTraceRec* __restrict__ d_opt_tr = nullptr)
-{
-    __shared__ OptWarpSmem s_warps[4];
-    uint32_t warp_id = threadIdx.x >> 5;
-    uint32_t lane    = threadIdx.x & 31u;
-    OptWarpSmem& ws  = s_warps[warp_id];
-    while (true) {
-        uint32_t slot = 0u;
-        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
-        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
-        if (slot >= num_jobs) break;
-        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr);
-    }
+#endif
 }
 
 // ============================================================
 // Kernel D3: 32-Lane Warp-Cooperative x86-64 Machine Code Lowering!
 // ============================================================
-__device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, X64Asm& a) {
-    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
+GPUCC_INLINE void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, X64Asm& a) {
+    constexpr uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     switch (o.op) {
             case IR_NOP:
             case IR_ASM_BARRIER:
@@ -1104,125 +1176,156 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
     }
 }
 
-__device__ inline void lower_x86_warp(
-    uint32_t jid,
-    uint32_t lane,
-    FuncJob* __restrict__ d_jobs,
-    const IrOp* __restrict__ d_ir_arena,
-    const IrFuncMeta* __restrict__ d_meta,
-    uint32_t* __restrict__ d_ir_to_byte,
-    uint8_t* __restrict__ d_code_arena,
-    uint32_t* __restrict__ d_code_bump,
-    uint32_t code_arena_cap,
-    RelocRec* __restrict__ d_reloc_arena,
-    uint32_t* __restrict__ d_reloc_bump,
-    uint32_t reloc_arena_cap)
-{
-    FuncJob& fj = d_jobs[jid];
-    if (fj.func_flags & 512u) return; // FJ_ICF_DUP: receives code/reloc from canonical in k_icf_scatter_code!
-    if (((fj.func_flags & 16u) && !(fj.func_flags & 1024u)) || (fj.func_flags & 64u)) {
-        if (lane == 0u) { fj.code_len = 0; fj.reloc_count = 0; }
+GPUCC_INLINE void lower_x86_warp(IrWarp32 warp, uint32_t jid, IrBatch b, IrOutput output) {
+    if (!ir_ready(warp, b, jid)) return;
+    const uint32_t lane = warp.lane();
+    FuncJob& fj = b.jobs[jid];
+    if (fj.func_flags & 64u) {
+        if (!lane) fj.code_len = fj.reloc_count = 0;
         return;
     }
-    const IrFuncMeta fm = d_meta[jid];
-    uint32_t n = fm.ir_len;
-    const IrOp* ops = d_ir_arena + fm.ir_off;
-    uint32_t* ir_pos = d_ir_to_byte + fm.ir_off;
+    const IrFuncMeta fm = b.meta[jid];
+    const uint32_t n = fm.ir_len;
+    const IrOp* ops = b.ops + fm.ir_off;
+    uint32_t* ir_pos = b.positions + fm.ir_off;
 
-    // Unified 32-lane Warp-Cooperative Lowering (for n < 128 only lane 0 does work; eliminates 3rd switch copy!)
-    uint32_t c_s = 0u, c_e = 0u;
-    if (n < 128u) {
-        if (lane == 0u) { c_s = 0u; c_e = n; }
-    } else {
-        uint32_t chunk = (n + 31u) >> 5;
-        c_s = lane * chunk;
-        c_e = (c_s + chunk < n) ? (c_s + chunk) : n;
-    }
-
-    // Pass 1A: Zero-write exact sizing per chunk
+    // Every lane participates, including those with no ops in their slice.
+    uint32_t chunk = (n + 31u) / 32u;
+    uint32_t begin = lane * chunk;
+    uint32_t end = begin + chunk < n ? begin + chunk : n;
     X64Asm sizer{nullptr, 0, 0, nullptr, 0, 0, false};
-    for (uint32_t i = c_s; i < c_e; i++) emit_one_ir_op(ops[i], fm, sizer);
-    uint32_t my_cb = sizer.pos;
-    uint32_t my_rc = sizer.num_relocs;
-
-    // Warp prefix sum for exact per-lane byte & reloc offsets
-    uint32_t inc_cb = my_cb, inc_rc = my_rc;
-    for (int off = 1; off < 32; off <<= 1) {
-        uint32_t ncb = __shfl_up_sync(0xFFFFFFFFu, inc_cb, off);
-        uint32_t nrc = __shfl_up_sync(0xFFFFFFFFu, inc_rc, off);
-        if (lane >= (uint32_t)off) { inc_cb += ncb; inc_rc += nrc; }
+    bool invalid = false;
+    for (uint32_t i = begin; i < end; ++i) {
+        auto& o = ops[i];
+        if (o.op > IR_RAW_BYTES || (o.op == IR_RAW_BYTES && (o.r1 == 0 || o.r1 > 8)) ||
+            (o.op == IR_PROLOGUE_SUB_RSP && o.imm > INT32_MAX) ||
+            ((o.op == IR_JMP || o.op == IR_JCC) && o.imm > n)) {
+            invalid = true;
+            continue;
+        }
+        emit_one_ir_op(o, fm, sizer);
     }
-    uint32_t my_code_off = inc_cb - my_cb;
-    uint32_t my_rel_off  = inc_rc - my_rc;
-    uint32_t tot_code    = __shfl_sync(0xFFFFFFFFu, inc_cb, 31);
-    uint32_t tot_rel     = __shfl_sync(0xFFFFFFFFu, inc_rc, 31);
-
-    uint32_t code_off = 0u, rel_off = 0u;
-    if (lane == 0u) {
-        code_off = atomicAdd(d_code_bump, (tot_code + 15u) & ~15u);
-        rel_off  = atomicAdd(d_reloc_bump, tot_rel);
+    if (warp.any(invalid)) {
+        ir_fail(warp, fj, -98);
+        return;
     }
-    code_off = __shfl_sync(0xFFFFFFFFu, code_off, 0);
-    rel_off  = __shfl_sync(0xFFFFFFFFu, rel_off, 0);
-    if (code_off + tot_code > code_arena_cap || rel_off + tot_rel > reloc_arena_cap) {
-        if (lane == 0u) fj.error_code = -99;
+    uint64_t inc_cb = sizer.pos;
+    uint32_t inc_rc = sizer.num_relocs;
+    for (uint32_t off = 1; off < 32; off <<= 1) {
+        uint64_t cb = warp.up(inc_cb, off);
+        uint32_t rc = warp.up(inc_rc, off);
+        if (lane >= off) { inc_cb += cb; inc_rc += rc; }
+    }
+    uint64_t code_bytes = warp.read(inc_cb, 31);
+    uint32_t total_rel = warp.read(inc_rc, 31);
+    if (code_bytes > INT32_MAX || code_bytes > output.code_cap || total_rel > output.reloc_cap) {
+        ir_fail(warp, fj, -99);
+        return;
+    }
+    uint32_t total_code = (uint32_t)code_bytes;
+    uint32_t code_off = 0, rel_off = 0;
+    if (!lane) {
+        code_off = ir_reserve(output.code_bump, total_code, output.code_cap, 16u);
+        if (code_off != UINT32_MAX)
+            rel_off = ir_reserve(output.reloc_bump, total_rel, output.reloc_cap, 1u);
+    }
+    code_off = warp.read(code_off, 0);
+    rel_off = warp.read(rel_off, 0);
+    if (code_off == UINT32_MAX || rel_off == UINT32_MAX) {
+        ir_fail(warp, fj, -99);
         return;
     }
 
-    // Pass 1B: Parallel emit into exact disjoint slices!
-    X64Asm a{d_code_arena + code_off, my_code_off, tot_code, d_reloc_arena + rel_off, my_rel_off, tot_rel, false};
-    for (uint32_t i = c_s; i < c_e; i++) {
+    uint8_t* code = output.code ? output.code + code_off : nullptr;
+    RelocRec* relocs = output.relocs ? output.relocs + rel_off : nullptr;
+    X64Asm a{code, (uint32_t)inc_cb - sizer.pos, (uint32_t)inc_cb,
+             relocs, inc_rc - sizer.num_relocs, inc_rc, false};
+    for (uint32_t i = begin; i < end; ++i) {
         ir_pos[i] = a.pos;
         emit_one_ir_op(ops[i], fm, a);
     }
-    __syncwarp();
-
-    // Pass 2: Parallel JMP / JCC patching!
-    X64Asm pa{d_code_arena + code_off, tot_code, tot_code, nullptr, 0, 0, false};
+    if (warp.any(a.overflow || a.pos != inc_cb || a.num_relocs != inc_rc)) {
+        ir_fail(warp, fj, -99);
+        return;
+    }
+    warp.sync();
+    X64Asm patch{code, total_code, total_code, nullptr, 0, 0, false};
     for (uint32_t i = lane; i < n; i += 32u) {
-        uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
-            uint32_t tgt_ir = (uint32_t)ops[i].imm;
-            uint32_t tgt_byte = (tgt_ir < n) ? ir_pos[tgt_ir] : tot_code;
-            uint32_t disp_at = ir_pos[i] + ((op == IR_JMP) ? 1u : 2u);
-            pa.patch_branch(disp_at, tgt_byte);
+        const auto& op = ops[i];
+        if (op.op == IR_JMP || op.op == IR_JCC) {
+            uint32_t target = op.imm < n ? ir_pos[op.imm] : total_code;
+            uint32_t displacement = ir_pos[i] + (op.op == IR_JMP ? 1u : 2u);
+            patch.patch_branch(displacement, target);
         }
     }
-    __syncwarp();
-
-    if (lane == 0u) {
-        fj.code_off    = code_off;
-        fj.code_len    = tot_code;
-        fj.reloc_off   = rel_off;
-        fj.reloc_count = tot_rel;
-        fj.error_code  = 0;
+    warp.sync();
+    if (!lane) {
+        fj.code_off = code_off;
+        fj.code_len = total_code;
+        fj.reloc_off = rel_off;
+        fj.reloc_count = total_rel;
     }
 }
 
-__global__ void k_arch_d_lower_x86(
-    FuncJob* __restrict__ d_jobs,
-    const uint32_t* __restrict__ d_sorted_job_idx,
-    uint32_t num_jobs,
-    uint32_t* __restrict__ d_next_job,
-    const IrOp* __restrict__ d_ir_arena,
-    const IrFuncMeta* __restrict__ d_meta,
-    uint32_t* __restrict__ d_ir_to_byte,
-    uint8_t* __restrict__ d_code_arena,
-    uint32_t* __restrict__ d_code_bump,
-    uint32_t code_arena_cap,
-    RelocRec* __restrict__ d_reloc_arena,
-    uint32_t* __restrict__ d_reloc_bump,
-    uint32_t reloc_arena_cap)
-{
-    uint32_t lane = threadIdx.x & 31u;
-    while (true) {
-        uint32_t slot = 0u;
-        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
-        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
-        if (slot >= num_jobs) break;
-        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
-                       d_code_arena, d_code_bump, code_arena_cap,
-                       d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+#ifdef GPUCC_SYCL
+class IrOptimizer;
+class IrLowering;
+inline sycl::event launch_ir_opt(IrBatch batch) {
+    if (!batch.count) return gpu::mark();
+    constexpr size_t subgroups = 4;
+    if (subgroups * sizeof(OptWarpSmem) > gpu::caps().local_mem_bytes)
+        throw std::invalid_argument("IR optimizer exceeds SLM limit");
+    size_t global = gpu::align_up(batch.count, subgroups) * 32;
+    return gpu::queue().submit([&](sycl::handler& h) {
+        sycl::local_accessor<OptWarpSmem, 1> scratch(subgroups, h);
+        h.parallel_for<IrOptimizer>(sycl::nd_range<1>(global, subgroups * 32),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                auto sg = item.get_sub_group();
+                uint32_t local = sg.get_group_linear_id();
+                uint32_t slot = item.get_group_linear_id() * subgroups + local;
+                if (slot >= batch.count) return;
+                uint32_t jid = batch.order ? batch.order[slot] : slot;
+                opt_regalloc_warp(IrWarp32{sg}, jid, scratch[local], batch);
+            });
+    });
+}
+
+inline sycl::event launch_ir_lower(IrBatch batch, IrOutput output) {
+    if (!batch.count) return gpu::mark();
+    constexpr size_t subgroups = 4;
+    size_t global = gpu::align_up(batch.count, subgroups) * 32;
+    return gpu::queue().parallel_for<IrLowering>(sycl::nd_range<1>(global, subgroups * 32),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+            auto sg = item.get_sub_group();
+            uint32_t slot = item.get_group_linear_id() * subgroups + sg.get_group_linear_id();
+            if (slot >= batch.count) return;
+            uint32_t jid = batch.order ? batch.order[slot] : slot;
+            lower_x86_warp(IrWarp32{sg}, jid, batch, output);
+        });
+}
+#else
+__global__ void k_arch_d_opt_regalloc(IrBatch b, uint32_t* next, OptTraceRec* trace = nullptr) {
+    __shared__ OptWarpSmem warps[4];
+    IrWarp32 warp;
+    for (;;) {
+        uint32_t slot = warp.read(!warp.lane() ? atomicAdd(next, 1u) : 0u, 0u);
+        if (slot >= b.count) break;
+        opt_regalloc_warp(warp, b.order ? b.order[slot] : slot, warps[threadIdx.x >> 5], b, trace);
+        warp.sync();
     }
 }
+__global__ void k_arch_d_lower_x86(IrBatch b, IrOutput out, uint32_t* next) {
+    IrWarp32 warp;
+    for (;;) {
+        uint32_t slot = warp.read(!warp.lane() ? atomicAdd(next, 1u) : 0u, 0u);
+        if (slot >= b.count) break;
+        lower_x86_warp(warp, b.order ? b.order[slot] : slot, b, out);
+    }
+}
+
+__global__ void k_arch_d_ir_errors(const FuncJob* jobs, uint32_t count, uint32_t* first) {
+    uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid < count && jobs[jid].error_code && !(jobs[jid].func_flags & 16u))
+        atomicMax(first, count - jid); // zero means no error, largest value gives smallest job ID
+}
+#endif

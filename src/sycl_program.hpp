@@ -1,0 +1,24 @@
+#pragma once
+#include "sycl_d.hpp"
+#include "gpu_ir.cuh"
+
+namespace gpu::d {
+
+struct Program {
+    DeviceBuffer<IrOp> ops;
+    DeviceBuffer<IrFuncMeta> meta;
+    DeviceBuffer<uint32_t> order;
+    uint32_t capacity = 0;
+    double sort_ms = 0;
+
+    void parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
+               uint32_t n, uint32_t functions);
+};
+
+struct MachineCode {
+    DeviceBuffer<uint8_t> text;
+    DeviceBuffer<RelocRec> relocs;
+    void lower(Batch& batch, Program& program, uint32_t n, uint32_t functions, CompileProfile& prof);
+};
+
+} // namespace gpu::d
