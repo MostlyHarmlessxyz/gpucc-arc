@@ -1,5 +1,8 @@
 #include "compiler_api.hpp"
+#include "daemon_security.h"
+#include "daemon_ipc.hpp"
 #include "host_vfs.hpp"
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -327,6 +330,8 @@ struct DaemonState {
     bool              cached_pch_valid = false;
 #ifdef GPUCC_SYCL
     WaveStorage wave;
+    gpu::HostBuffer<uint8_t> h_pinned[2];
+    size_t h_pinned_cap = 0;
 #else
     TokenStreamSoA    ts{};
     TuDesc*           d_tus = nullptr;
@@ -350,6 +355,17 @@ struct DaemonState {
     void init_once() {
 #ifdef GPUCC_SYCL
         (void)gpu::queue();
+        bool high_vram = (gpu::caps().vram_bytes >= (20ULL << 30));
+        h_pinned_cap = std::min<size_t>(high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024),
+                                        gpu::caps().max_alloc_bytes);
+        try {
+            h_pinned[0].ensure(h_pinned_cap);
+            h_pinned[1].ensure(h_pinned_cap);
+        } catch (const gpu::MemoryError&) {
+            h_pinned[0].release();
+            h_pinned[1].release();
+            h_pinned_cap = 0;
+        }
 #else
         cudaFree(0);
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
@@ -637,6 +653,8 @@ struct CompileRequest {
     GpuPchContext local_pch_ctx;
 #ifdef GPUCC_SYCL
     WaveStorage local_wave;
+    gpu::HostBuffer<uint8_t> h_pinned[2];
+    size_t h_pinned_cap = 0;
     WaveStorage& wave() { return daemon ? daemon->wave : local_wave; }
 
     // This never frees the active input slab. Its offsets remain valid on
@@ -686,6 +704,8 @@ struct CompileRequest {
         if (daemon) return;
 #ifdef GPUCC_SYCL
         local_wave.release();
+        h_pinned[0].release();
+        h_pinned[1].release();
 #else
         if (local_ts.d_src) cudaFree(local_ts.d_src);
         if (local_ts.d_kind) {
@@ -979,54 +999,52 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
     }
 
-#ifndef GPUCC_SYCL
     const bool precreate = out_dir_fd >= 0 && total_tus >= 32;
     // Background --outdir 0-byte Pre-Creator:
     // On overlayfs/ext4, O_CREAT+O_TRUNC for 1,891 files takes ~120ms serially on dir inode lock,
     // while O_WRONLY into already-created 0-byte files scales to 16 threads in ~14ms!
     // Pre-create all empty `.o` files on 4 CPU threads CONCURRENTLY with the GPU compile -> 0ms critical path!
     struct OutdirPrecreator {
+        enum : unsigned { nthr = 4 };
+        struct alignas(64) Progress {
+            std::atomic<size_t> next{0};
+        };
         std::vector<std::thread> ths;
-        std::unique_ptr<std::atomic<uint32_t>[]> wave_done;
-        std::vector<uint32_t> wave_counts;
+        std::array<Progress, nthr> progress;
+        std::atomic<bool> failed{false};
+        size_t total_files = 0;
         bool active = false;
 
-        void start(int dir_fd, const std::vector<std::string>& rel_names, uint32_t batch_size, uint32_t nwaves) {
-            if (dir_fd < 0 || rel_names.size() < 32 || nwaves == 0) return;
+        void start(int dir_fd, const std::vector<std::string>& rel_names) {
+            if (dir_fd < 0 || rel_names.size() < 32) return;
             active = true;
-            wave_done.reset(new std::atomic<uint32_t>[nwaves]);
-            wave_counts.resize(nwaves, 0);
-            for (uint32_t w = 0; w < nwaves; w++) {
-                wave_done[w].store(0, std::memory_order_relaxed);
-                uint32_t ws = w * batch_size;
-                uint32_t wc = (ws + batch_size <= rel_names.size()) ? batch_size : ((uint32_t)rel_names.size() - ws);
-                wave_counts[w] = wc;
+            total_files = rel_names.size();
+            for (unsigned t = 0; t < nthr; t++) {
+                progress[t].next.store(t, std::memory_order_relaxed);
             }
-            const unsigned nthr = 4;
             ths.reserve(nthr);
             for (unsigned t = 0; t < nthr; t++) {
-                ths.emplace_back([this, dir_fd, &rel_names, batch_size, nwaves, t, nthr]() {
-                    for (uint32_t w = 0; w < nwaves; w++) {
-                        uint32_t ws = w * batch_size;
-                        uint32_t wc = wave_counts[w];
-                        uint32_t mine = 0;
-                        for (uint32_t i = t; i < wc; i += nthr) {
-                            int fd = ::openat(dir_fd, rel_names[ws + i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                            if (fd >= 0) ::close(fd);
-                            mine++;
-                        }
-                        if (mine > 0) wave_done[w].fetch_add(mine, std::memory_order_release);
+                ths.emplace_back([this, dir_fd, &rel_names, t]() {
+                    for (size_t i = t; i < total_files; i += nthr) {
+                        int fd = ::openat(dir_fd, rel_names[i].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (fd < 0 || ::close(fd) != 0)
+                            failed.store(true, std::memory_order_relaxed);
+                        progress[t].next.store(i + nthr, std::memory_order_release);
                     }
                 });
             }
         }
-        bool wait_wave(uint32_t w) {
-            if (!active || w >= wave_counts.size()) return false;
-            uint32_t target = wave_counts[w];
-            while (wave_done[w].load(std::memory_order_acquire) < target) {
-                std::this_thread::yield();
+        bool wait_range(uint32_t w_start, uint32_t w_count) {
+            if (!active || w_count == 0) return false;
+            const size_t end = size_t(w_start) + w_count;
+            if (end > total_files) return false;
+            for (unsigned t = 0; t < nthr; t++) {
+                while (progress[t].next.load(std::memory_order_acquire) < end) {
+                    std::this_thread::yield();
+                }
             }
-            return true;
+            // Keep waiting for all creators before falling back to O_TRUNC.
+            return !failed.load(std::memory_order_relaxed);
         }
         void join_all() {
             for (auto& th : ths) if (th.joinable()) th.join();
@@ -1036,8 +1054,22 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         ~OutdirPrecreator() { join_all(); }
     } precreator;
     if (precreate) {
-        precreator.start(out_dir_fd, all_rel_names, opt.batch_size, num_waves);
+        precreator.start(out_dir_fd, all_rel_names);
     }
+
+#ifdef GPUCC_SYCL
+    if (daemon) {
+        h_pinned_cap = daemon->h_pinned_cap;
+    } else if (total_tus > 1) {
+        bool high_vram = (gpu::caps().vram_bytes >= (20ULL << 30));
+        size_t cap_hi = std::min<size_t>(high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024),
+                                         gpu::caps().max_alloc_bytes);
+        size_t est = (total_tus >= 32)
+                         ? std::min(cap_hi, std::max<size_t>(16ULL * 1024 * 1024, (size_t)opt.batch_size * 240ULL * 1024ULL))
+                         : (8ULL * 1024 * 1024);
+        h_pinned_cap = std::min((est + 4095u) & ~size_t(4095u), gpu::caps().max_alloc_bytes);
+    }
+#else
 
     // Fast D2H host buffers:
     // - In daemon mode: persistent cudaMallocHost buffers stay hot -> 0ms alloc, 24.9 GB/s PCIe Gen4 D2H!
@@ -1186,6 +1218,13 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         try {
             std::vector<int32_t> fids;
             if (local_vfs) {
+                // Avoid concurrent global_vfs_pool() use between build_host() and writer_thr.
+                if (writer_thr.joinable()) {
+                    auto twj0 = std::chrono::high_resolution_clock::now();
+                    writer_thr.join();
+                    async_wait_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::high_resolution_clock::now() - twj0).count();
+                }
                 std::vector<std::string> sources;
                 for (uint32_t i = 0; i < w_count; ++i)
                     sources.push_back(opt.inputs[wave_order[w_start + i]]);
@@ -1217,6 +1256,25 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
                 return reused_ir;
             });
             tw_s2 = std::chrono::high_resolution_clock::now();
+            const int slot = int(w & 1);
+            if (daemon) {
+                obj_out.pinned_buf = daemon->h_pinned[slot].data();
+                obj_out.pinned_cap = daemon->h_pinned[slot].capacity();
+            } else if (h_pinned_cap > 0 && (w_count < total_tus || total_tus >= 16)) {
+                obj_out.ensure_pinned_ready = [this, slot](uint8_t*& pbuf, size_t& pcap) {
+                    if (!h_pinned[slot].data()) {
+                        try {
+                            h_pinned[slot].ensure(h_pinned_cap);
+                        } catch (const gpu::MemoryError&) {
+                            pbuf = nullptr;
+                            pcap = 0;
+                            return;
+                        }
+                    }
+                    pbuf = h_pinned[slot].data();
+                    pcap = h_pinned[slot].capacity();
+                };
+            }
             switch (opt.arch) {
                 case ARCH_A_TU_THREAD:  gpu_run_backend_arch_a(ts, tus, w_count, wp, obj_out); break;
                 case ARCH_B_TU_WARP:    gpu_run_backend_arch_b(ts, tus, w_count, wp, obj_out); break;
@@ -1317,13 +1375,8 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
 
         auto tw0 = std::chrono::high_resolution_clock::now();
-#ifdef GPUCC_SYCL
-        const bool wave_precreated = false;
-        const bool async_output = false;
-#else
-        bool wave_precreated = precreator.wait_wave(w);
-        bool async_output = num_waves > 1;
-#endif
+        const bool wave_precreated = precreator.wait_range(w_start, w_count);
+        const bool async_output = (num_waves > 1) || (w_start + w_count < total_tus);
         OutputSink sink;
         sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
         if (!pack_once) sink.archive_path = archive_path;
@@ -1335,8 +1388,18 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             sink.rel_names[i] = all_rel_names[w_start + i];
         }
         bool append_ar = (w > 0);
+        const bool has_finalizer = static_cast<bool>(obj_out.async_finalize_and_write);
+        const bool used_pinned = (obj_out.pinned_buf && obj_out.total_bytes > 0 &&
+                                  obj_out.total_bytes <= obj_out.pinned_cap && obj_out.elf_buf.empty());
+        if (do_trace) {
+            const bool fast_notrunc = (!has_finalizer && wave_precreated &&
+                                       sink.dir_fd >= 0 && sink.archive_path.empty());
+            fprintf(stderr, "[TRACE-OUT %u] tus=%u async=%d precreated=%d fast_notrunc=%d pinned=%d\n",
+                    w, w_count, int(async_output), int(wave_precreated), int(fast_notrunc), int(used_pinned));
+            fflush(stderr);
+        }
 
-        if (obj_out.async_finalize_and_write) {
+        if (has_finalizer) {
             auto fn = std::move(obj_out.async_finalize_and_write);
             if (async_output) {
                 start_writer([this, fn = std::move(fn), sink = std::move(sink), append_ar]() {
@@ -1347,7 +1410,6 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             }
         } else {
             WriteJob job;
-            bool used_pinned = (obj_out.pinned_buf && obj_out.total_bytes > 0 && obj_out.total_bytes <= obj_out.pinned_cap && obj_out.elf_buf.empty());
             if (used_pinned) {
                 job.base_ptr = obj_out.pinned_buf;
             } else {
@@ -1407,9 +1469,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         auto tw1 = std::chrono::high_resolution_clock::now();
         async_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     }
-#ifndef GPUCC_SYCL
     precreator.join_all();
-#endif
     if (writer_err) return 1;
     auto publish_start = std::chrono::high_resolution_clock::now();
     if (pack_once) {
@@ -1477,115 +1537,12 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
 // Resident GPU Compiler Daemon & Ultra-Fast Unix-Socket Client
 // Route requests over the same socket protocol for both backends.
 // ============================================================
-static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
-static constexpr uint32_t DCMD_COMPILE = 1u;
-static constexpr uint32_t DCMD_STOP    = 2u;
-
 static std::string default_daemon_sock() {
-    if (const char* e = getenv("GPUCC_DAEMON_SOCK")) {
-        if (e[0]) return std::string(e);
+    char buf[256];
+    if (!gpucc_resolve_default_daemon_sock(buf, sizeof(buf))) {
+        return std::string();
     }
-    char buf[128];
-    snprintf(buf, sizeof(buf), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
     return std::string(buf);
-}
-
-static bool write_all_fd(int fd, const void* buf, size_t n) {
-    const uint8_t* p = (const uint8_t*)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = ::write(fd, p + done, n - done);
-        if (w < 0) { if (errno == EINTR) continue; return false; }
-        if (w == 0) return false;
-        done += (size_t)w;
-    }
-    return true;
-}
-
-static bool read_all_fd(int fd, void* buf, size_t n) {
-    uint8_t* p = (uint8_t*)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::read(fd, p + done, n - done);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        done += (size_t)r;
-    }
-    return true;
-}
-
-static void write_u32(std::vector<uint8_t>& b, uint32_t v) {
-    uint8_t t[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
-    b.insert(b.end(), t, t + 4);
-}
-static void write_str(std::vector<uint8_t>& b, const std::string& s) {
-    write_u32(b, (uint32_t)s.size());
-    b.insert(b.end(), s.begin(), s.end());
-}
-
-static bool read_u32_fd(int fd, uint32_t& out) {
-    uint8_t t[4];
-    if (!read_all_fd(fd, t, 4)) return false;
-    out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
-    return true;
-}
-static bool read_str_fd(int fd, std::string& out) {
-    uint32_t len = 0;
-    if (!read_u32_fd(fd, len) || len > (64u << 20)) return false;
-    out.resize(len);
-    if (len > 0 && !read_all_fd(fd, &out[0], len)) return false;
-    return true;
-}
-
-// Requests carry small arguments. A response can contain an entire -E
-// batch, so relay the full wire length without allocating a second copy.
-static bool relay_bytes(int src, int dst, uint32_t len) {
-    uint8_t buf[16384];
-    while (len) {
-        uint32_t n = std::min<uint32_t>(len, sizeof(buf));
-        if (!read_all_fd(src, buf, n) || !write_all_fd(dst, buf, n)) return false;
-        len -= n;
-    }
-    return true;
-}
-
-static bool relay_response(int fd, int dst) {
-    uint32_t len = 0;
-    return read_u32_fd(fd, len) && relay_bytes(fd, dst, len);
-}
-
-static void send_response(int fd, int rc, int out, int err) {
-    off_t out_len = ::lseek(out, 0, SEEK_END);
-    off_t err_len = ::lseek(err, 0, SEEK_END);
-    std::vector<uint8_t> header;
-    if (out_len < 0 || err_len < 0 || out_len > UINT32_MAX || err_len > UINT32_MAX ||
-        ::lseek(out, 0, SEEK_SET) < 0 || ::lseek(err, 0, SEEK_SET) < 0) {
-        write_u32(header, 1);
-        write_str(header, "");
-        write_str(header, "gpucc: cannot send captured output within the daemon's 32-bit length limit\n");
-        write_all_fd(fd, header.data(), header.size());
-        return;
-    }
-    write_u32(header, (uint32_t)rc);
-    write_u32(header, (uint32_t)out_len);
-    if (!write_all_fd(fd, header.data(), header.size()) || !relay_bytes(out, fd, (uint32_t)out_len)) return;
-    header.clear();
-    write_u32(header, (uint32_t)err_len);
-    if (write_all_fd(fd, header.data(), header.size())) relay_bytes(err, fd, (uint32_t)err_len);
-}
-
-static int connect_daemon_sock(const std::string& sock_path) {
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) { ::close(fd); return -1; }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
 }
 
 static int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool stop_cmd) {
@@ -1635,12 +1592,9 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
         std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
         write_str(req, cwd);
 
-        static const char* ENV_KEYS[] = {
-            "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-            "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
-        };
         std::vector<std::pair<std::string, std::string>> envs;
-        for (const char* k : ENV_KEYS) {
+        for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) {
+            const char* k = GPUCC_DAEMON_ENV_KEYS[i];
             if (const char* v = getenv(k)) envs.emplace_back(k, v);
         }
         write_u32(req, (uint32_t)envs.size());
@@ -1676,25 +1630,13 @@ static int run_daemon_server(const std::string& sock_path) {
     DaemonState daemon;
     daemon.init_once();
 
-    ::unlink(sock_path.c_str());
-    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0) { perror("gpucc --daemon socket"); return 1; }
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "gpucc --daemon: socket path too long\n");
-        ::close(srv);
-        return 1;
-    }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        perror("gpucc --daemon bind");
-        ::close(srv);
-        return 1;
-    }
-    if (::listen(srv, 64) != 0) {
-        perror("gpucc --daemon listen");
-        ::close(srv);
+    int srv = gpucc_bind_private_unix_sock(sock_path.c_str());
+    if (srv < 0) {
+        if (errno == ENAMETOOLONG) {
+            fprintf(stderr, "gpucc --daemon: socket path too long\n");
+        } else {
+            perror("gpucc --daemon bind/listen");
+        }
         return 1;
     }
 
@@ -1703,79 +1645,95 @@ static int run_daemon_server(const std::string& sock_path) {
     int mf_out = (int)::syscall(SYS_memfd_create, "gpucc_out", 0);
     int mf_err = (int)::syscall(SYS_memfd_create, "gpucc_err", 0);
 
-    static const char* ENV_KEYS[] = {
-        "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-        "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
-    };
-
     while (true) {
         int cfd = ::accept(srv, nullptr, nullptr);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        uint32_t magic = 0, cmd = 0;
-        if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
-            ::close(cfd);
+        struct FdGuard {
+            int fd;
+            ~FdGuard() { if (fd >= 0) ::close(fd); }
+        } cfd_guard{cfd};
+
+        if (!gpucc_verify_peer_euid(cfd) || !configure_daemon_client_socket(cfd)) {
             continue;
         }
-        if (cmd == DCMD_STOP) {
-            std::vector<uint8_t> resp;
-            write_u32(resp, 0);
-            write_str(resp, "");
-            write_str(resp, "");
-            write_all_fd(cfd, resp.data(), resp.size());
-            ::close(cfd);
-            break;
-        }
-        if (cmd != DCMD_COMPILE) { ::close(cfd); continue; }
 
-        std::string cwd;
-        uint32_t nenv = 0, rargc = 0;
-        if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
-        std::vector<std::pair<std::string, std::string>> envs(nenv);
-        bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
-        if (ok) ok = read_u32_fd(cfd, rargc);
-        std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
-        if (!ok) { ::close(cfd); continue; }
-
-        // Apply client env & cwd
-        for (const char* k : ENV_KEYS) ::unsetenv(k);
-        for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
-
-        // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
-        if (::ftruncate(mf_out, 0) != 0) {}
-        ::lseek(mf_out, 0, SEEK_SET);
-        if (::ftruncate(mf_err, 0) != 0) {}
-        ::lseek(mf_err, 0, SEEK_SET);
-        fflush(stdout); fflush(stderr);
-        ::dup2(mf_out, STDOUT_FILENO);
-        if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
-
-        std::vector<char*> cargv(rargc);
-        for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
-        int rc = 1;
+        bool should_stop = false;
         try {
-            CliOpts opt;
-            if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-                print_usage(opt.show_help ? stdout : stderr);
-                rc = opt.show_help ? 0 : 1;
-            } else {
-                rc = run_compile_and_link(opt, &daemon);
+            uint32_t magic = 0, cmd = 0;
+            if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
+                continue;
             }
-        } catch (const std::exception& e) {
-            fprintf(stderr, "gpucc: daemon request failed: %s\n", e.what());
+            if (cmd == DCMD_STOP) {
+                std::vector<uint8_t> resp;
+                write_u32(resp, 0);
+                write_str(resp, "");
+                write_str(resp, "");
+                write_all_fd(cfd, resp.data(), resp.size());
+                should_stop = true;
+            } else if (cmd == DCMD_COMPILE) {
+                DaemonCompileRequest req;
+                if (!read_daemon_compile_request(cfd, req)) {
+                    continue;
+                }
+
+                if (!std::all_of(req.envs.begin(), req.envs.end(), [](const auto& kv) {
+                        return gpucc_daemon_env_key_allowed(kv.first.data(), kv.first.size());
+                    })) {
+                    send_error_response(cfd, "gpucc: daemon rejected request: disallowed environment variable\n");
+                    continue;
+                }
+
+                // Apply client env & cwd
+                for (const char* k : GPUCC_DAEMON_ENV_KEYS) ::unsetenv(k);
+                for (const auto& kv : req.envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+                if (!req.cwd.empty()) { int cr = ::chdir(req.cwd.c_str()); (void)cr; }
+
+                // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
+                if (::ftruncate(mf_out, 0) != 0) {}
+                ::lseek(mf_out, 0, SEEK_SET);
+                if (::ftruncate(mf_err, 0) != 0) {}
+                ::lseek(mf_err, 0, SEEK_SET);
+                fflush(stdout); fflush(stderr);
+
+                int rc = 1;
+                {
+                    struct StdioRestoreGuard {
+                        int out_fd, err_fd;
+                        ~StdioRestoreGuard() {
+                            fflush(stdout); fflush(stderr);
+                            ::dup2(out_fd, STDOUT_FILENO);
+                            ::dup2(err_fd, STDERR_FILENO);
+                        }
+                    } stdio_guard{orig_out, orig_err};
+
+                    ::dup2(mf_out, STDOUT_FILENO);
+                    if (!getenv("GPUCC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
+
+                    std::vector<char*> cargv;
+                    cargv.reserve(req.args.size());
+                    for (auto& arg : req.args) cargv.push_back(&arg[0]);
+                    try {
+                        CliOpts opt;
+                        if (!parse_cli_opts((int)cargv.size(), cargv.data(), opt)) {
+                            print_usage(opt.show_help ? stdout : stderr);
+                            rc = opt.show_help ? 0 : 1;
+                        } else {
+                            rc = run_compile_and_link(opt, &daemon);
+                        }
+                    } catch (const std::exception& e) {
+                        fprintf(stderr, "gpucc: daemon request failed: %s\n", e.what());
+                    }
+                }
+
+                send_response(cfd, rc, mf_out, mf_err);
+            }
+        } catch (const std::bad_alloc&) {
+            continue;
         }
-
-        fflush(stdout); fflush(stderr);
-        ::dup2(orig_out, STDOUT_FILENO);
-        ::dup2(orig_err, STDERR_FILENO);
-
-        send_response(cfd, rc, mf_out, mf_err);
-        ::close(cfd);
+        if (should_stop) break;
     }
 
     ::close(srv);
@@ -1883,7 +1841,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 int main(int argc, char** argv) try {
     // Handle IPC before initializing the device.
     bool is_daemon = false, is_client = false, is_stop = false;
-    std::string sock_path = default_daemon_sock();
+    std::string sock_path;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--daemon") is_daemon = true;
@@ -1896,9 +1854,18 @@ int main(int argc, char** argv) try {
         if (env_d && env_d[0] && env_d[0] != '0') is_client = true;
     }
 
-    if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
-    if (is_client) return run_daemon_client(argc, argv, sock_path, false);
-    if (is_daemon) return run_daemon_server(sock_path);
+    if (is_stop || is_client || is_daemon) {
+        if (sock_path.empty()) {
+            sock_path = default_daemon_sock();
+            if (sock_path.empty()) {
+                fprintf(stderr, "gpucc: cannot establish private daemon socket directory\n");
+                return 1;
+            }
+        }
+        if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
+        if (is_client) return run_daemon_client(argc, argv, sock_path, false);
+        return run_daemon_server(sock_path);
+    }
 
 #ifndef GPUCC_SYCL
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!

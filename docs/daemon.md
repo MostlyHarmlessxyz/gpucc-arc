@@ -49,7 +49,7 @@ The daemon maintains a sound `mtime` + `size` + `inode` + directory-validated sn
 | Variable | Effect |
 |---|---|
 | `GPUCC_DAEMON=1` | Route `gpucc` invocations through the resident daemon |
-| `GPUCC_DAEMON_SOCK=<path>` | Override default Unix socket (`/tmp/gpucc_daemon_<uid>.sock`) |
+| `GPUCC_DAEMON_SOCK=<path>` | Override default Unix socket (`$XDG_RUNTIME_DIR/gpucc/daemon.sock`, fallback `/tmp/gpucc-<uid>/daemon.sock`) |
 | `GPUCC_INCLUDE_DIR=<dir>` | Override built-in C99/C11 header directory |
 | `GPUCC_NO_PCH=1` | Disable automatic Multi-PCH |
 | `GPUCC_MAX_PCHS=<N>` | Cap the number of Multi-PCH anchors (`0–32`) |
