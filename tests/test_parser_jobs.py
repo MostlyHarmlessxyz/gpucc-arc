@@ -194,6 +194,27 @@ def empty_statements(tmp, gpucc):
 extern int printf(const char *, ...);
 static int calls;
 int mark(int digit) { calls = 10 * calls + digit; return digit; }
+int alternate(int digit) { return mark(digit + 1); }
+static int cells[] = {10, 20};
+int *slots(void) { return cells; }
+void call_statements(void) {
+    int x = 1;
+    calls = 0;
+    mark(x++);
+    {
+        int (*mark)(int) = alternate;
+        mark(x++);
+    }
+    mark(mark(++x) + 1);
+    mark(6), mark(7);
+    slots()[x++ & 1]++;
+    x++;
+    goto target;
+    mark(8);
+target:
+    mark(x);
+    printf("%d %d %d %d\n", calls, x, cells[0], cells[1]);
+}
 int main(void) {
     int x = 3;
     ;;; (void)0; (void)mark(1);
@@ -202,6 +223,7 @@ int main(void) {
     ((void)(0)); ((void)(0)), mark(3);
     (((void)((0)))); (void)(0, ++x);
     printf("%d %d\n", x, calls);
+    call_statements();
     (void)0;
 }
 """)
@@ -212,9 +234,9 @@ int main(void) {
         log = run([gpucc, "--arch=D", source, "-o", exe], env).stderr
         require((b"[TRACE-D1] native workers=" in log) == (mode == "native") and
                 b"native stack limit" not in log and b"replaying wave" not in log,
-                f"unexpected {mode} dispatch for empty statements: {log!r}")
+                f"unexpected {mode} dispatch for empty and call statements: {log!r}")
         compare(exe, expected)
-    print("PASS empty statements and side effects next to discarded literals")
+    print("PASS empty statements, direct and shadowed calls, postfix and comma side effects")
 
 
 def delimiter_order(tmp, gpucc):

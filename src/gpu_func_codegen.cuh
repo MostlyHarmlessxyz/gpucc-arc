@@ -7478,6 +7478,21 @@ struct FuncCompilerT {
     }
 
 #ifdef GPUCC_XE_NATIVE
+    // At a block boundary, a standalone call needs no assignment or
+    // precedence parser. Leave shadowed and indirect calls to gen_expr.
+    GPUCC_INLINE int32_t direct_statement_callee() const {
+        if (cur.kind(1) != TK_LPAREN || !cur.ts->d_match) return -1;
+        const uint32_t rp = gpu::load(cur.ts->d_match + cur.pos + 1u);
+        if (rp <= cur.pos + 1u || rp >= cur.end - 1u || gpu::load(cur.kinds + rp + 1u) != TK_SEMI)
+            return -1;
+        const uint64_t hash = cur.tok_val();
+        const auto* name = cur.tok_str();
+        const uint32_t len = cur.tok_len();
+        if (find_local(hash, name, len) >= 0) return -1;
+        const int32_t sid = find_global_sym_cached(hash, name, len);
+        return sid >= 0 && env->syms[sid].kind == SYM_FUNC ? sid : -1;
+    }
+
     // NDEBUG and disabled trace macros commonly leave discarded integer
     // literals in a block. Avoid a recursive statement and expression walk.
     GPUCC_INLINE bool consume_empty_statement() {
@@ -7614,6 +7629,22 @@ struct FuncCompilerT {
                 if (is_local_or_global_type_start()) {
                     gen_local_decl(depth + 1);
                     stmt_terminated = false;
+#ifdef GPUCC_XE_NATIVE
+                } else if (cur.kind() == TK_IDENT && cur.kind(1) != TK_COLON &&
+                           cur.kind(1) != TK_INC && cur.kind(1) != TK_DEC && !too_deep(depth + 1)) {
+                    // Preserve logical depth even when bypassing gen_stmt
+                    // and, for a complete direct call, gen_expr/assign/binop.
+                    stmt_terminated = false;
+                    const int32_t sid = direct_statement_callee();
+                    if (sid >= 0) {
+                        ++cur.pos;
+                        gen_call(env->syms[sid].type_id, sid, depth + 5);
+                    } else {
+                        gen_expr(depth + 2);
+                    }
+                    cur.match(TK_SEMI);
+                    stmt_terminated = false;
+#endif
                 } else {
                     gen_stmt(depth + 1);
                     if (stmt_terminated) block_dead = true;
