@@ -270,6 +270,25 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
+
+    // The two native images have distinct ownership rules. The declaration
+    // kernel alone owns its TU. All function workers publish through atomics.
+    GPUCC_INLINE bool serial() const {
+#if defined(GPUCC_XE_NATIVE) && defined(GPUCC_ARCH_D_ONLY)
+        return false;
+#elif defined(GPUCC_XE_NATIVE)
+        return true;
+#else
+        return single_threaded != 0;
+#endif
+    }
+    GPUCC_INLINE DeclHotCache* decl_cache() const {
+#ifdef GPUCC_XE_NATIVE
+        return nullptr;
+#else
+        return hot_cache;
+#endif
+    }
 };
 
 // ============================================================
@@ -307,7 +326,7 @@ GPUCC_INLINE void tu_init_builtin_types(TuEnv& env) {
 
 GPUCC_INLINE uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {
     tr.ptr_tid = UINT32_MAX;
-    uint32_t id = env.single_threaded ? (env.num_types++) : gpu::atomic_add(&env.num_types, 1u);
+    uint32_t id = env.serial() ? (env.num_types++) : gpu::atomic_add(&env.num_types, 1u);
     if (id < env.max_types) {
         env.types[id] = tr;
         return id;
@@ -319,7 +338,7 @@ GPUCC_INLINE uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     if (base == TID_VOID) return TID_VOIDPTR;
     if (base == TID_I8)   return TID_CHARPTR;
     if (base < env.max_types) {
-        uint32_t cached = env.single_threaded ? env.types[base].ptr_tid
+        uint32_t cached = env.serial() ? env.types[base].ptr_tid
 #ifdef GPUCC_SYCL
                                               : gpu::load_acquire(env.types[base].ptr_tid);
 #else
@@ -331,7 +350,7 @@ GPUCC_INLINE uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     t.kind = TY_PTR; t.is_unsigned = 1; t.is_complete = 1; t.size = 8; t.align = 8; t.base = base;
     uint32_t id = tu_alloc_type(env, t);
     if (base < env.max_types && id != TID_I32) {
-        if (env.single_threaded) {
+        if (env.serial()) {
             env.types[base].ptr_tid = id;
         } else {
 #ifdef GPUCC_SYCL
@@ -540,7 +559,7 @@ GPUCC_INLINE bool tu_find_field(
 // ============================================================
 GPUCC_INLINE uint32_t tu_symbol_count(const TuEnv& env) {
 #ifdef GPUCC_SYCL
-    uint32_t count = env.single_threaded ? env.num_syms : gpu::load_acquire(env.num_syms);
+    uint32_t count = env.serial() ? env.num_syms : gpu::load_acquire(env.num_syms);
     // A failed reservation increments num_syms past the end of the pool.
     return count < env.max_syms ? count : env.max_syms;
 #else
@@ -556,7 +575,7 @@ GPUCC_INLINE int32_t tu_find_sym_ro(
 {
     const int32_t& head = htab[(uint32_t)(h & (TU_SYM_HASH_CAP - 1))];
 #ifdef GPUCC_SYCL
-    int32_t idx = env.single_threaded || (env.sym_hash_ro && htab == env.sym_hash)
+    int32_t idx = env.serial() || (env.sym_hash_ro && htab == env.sym_hash)
                     ? head : gpu::load_acquire(head);
 #else
     int32_t idx = head;
@@ -576,8 +595,8 @@ GPUCC_INLINE int32_t tu_find_sym_ro(
 GPUCC_INLINE void tu_hot_update_sym(
     TuEnv& env, uint64_t h, uint32_t len, int32_t sid, uint8_t kind, uint32_t tid)
 {
-    DeclHotCache* hc = env.hot_cache;
-    if (env.single_threaded && hc && len > 0) {
+    DeclHotCache* hc = env.decl_cache();
+    if (env.serial() && hc && len > 0) {
         uint32_t cs = (uint32_t)(h & (DHC_SYM_CAP - 1u));
         hc->sym_h[cs]    = h;
         hc->sym_meta[cs] = (len << 8) | (uint32_t)kind;
@@ -590,8 +609,8 @@ GPUCC_INLINE int32_t tu_find_sym(
     const TuEnv& env, const char* src, const int32_t* htab,
     uint64_t h, const char* name, uint32_t len)
 {
-    if (env.single_threaded) {
-        DeclHotCache* hc = env.hot_cache;
+    if (env.serial()) {
+        DeclHotCache* hc = env.decl_cache();
         if (hc && len > 0) {
             if (htab == env.sym_hash) {
                 uint32_t cs = (uint32_t)(h & (DHC_SYM_CAP - 1u));
@@ -644,8 +663,8 @@ GPUCC_INLINE int32_t tu_find_sym(
 GPUCC_INLINE bool tu_lookup_typedef_tid(
     const TuEnv& env, const char* src, uint64_t h, const char* name, uint32_t len, uint32_t& out_tid)
 {
-    if (env.single_threaded) {
-        DeclHotCache* hc = env.hot_cache;
+    if (env.serial()) {
+        DeclHotCache* hc = env.decl_cache();
         if (hc && len > 0) {
             uint32_t cs = (uint32_t)(h & (DHC_SYM_CAP - 1u));
             uint32_t meta = hc->sym_meta[cs];
@@ -679,8 +698,8 @@ GPUCC_INLINE bool tu_lookup_typedef_tid(
 GPUCC_INLINE bool tu_lookup_tag_tid(
     const TuEnv& env, const char* src, uint64_t h, const char* name, uint32_t len, uint32_t& out_tid)
 {
-    if (env.single_threaded) {
-        DeclHotCache* hc = env.hot_cache;
+    if (env.serial()) {
+        DeclHotCache* hc = env.decl_cache();
         if (hc && len > 0) {
             uint32_t cs = (uint32_t)(h & (DHC_TAG_CAP - 1u));
             if (hc->tag_h[cs] == h && hc->tag_len[cs] == len) {
@@ -711,14 +730,14 @@ GPUCC_INLINE bool tu_lookup_tag_tid(
 GPUCC_INLINE int32_t tu_add_sym(
     TuEnv& env, int32_t* htab, const SymRec& rec)
 {
-    if (env.single_threaded) {
+    if (env.serial()) {
         uint32_t idx = env.num_syms++;
         if (idx >= env.max_syms) return -1;
         uint32_t slot = (uint32_t)(rec.name_hash & (TU_SYM_HASH_CAP - 1));
         env.syms[idx] = rec;
         env.syms[idx].next_hash = htab[slot];
         htab[slot] = (int32_t)idx;
-        DeclHotCache* hc = env.hot_cache;
+        DeclHotCache* hc = env.decl_cache();
         if (hc && rec.name_len > 0) {
             if (htab == env.sym_hash) {
                 uint32_t cs = (uint32_t)(rec.name_hash & (DHC_SYM_CAP - 1u));
@@ -813,25 +832,25 @@ GPUCC_INLINE uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_
 }
 
 GPUCC_INLINE uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.serial());
 }
 
 GPUCC_INLINE uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.serial());
 }
 
 GPUCC_INLINE uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.serial());
 }
 
 GPUCC_INLINE uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {
 #ifdef GPUCC_SYCL
     if (!bytes) return UINT32_MAX;
     return tu_alloc_aligned(&env.asm_text_used, env.asm_text ? env.asm_text_cap : 0,
-                            bytes, 1, env.single_threaded != 0);
+                            bytes, 1, env.serial());
 #else
     if (!env.asm_text || bytes == 0) return UINT32_MAX;
-    uint32_t off = env.single_threaded ? (env.asm_text_used += bytes, env.asm_text_used - bytes)
+    uint32_t off = env.serial() ? (env.asm_text_used += bytes, env.asm_text_used - bytes)
                                        : gpu::atomic_add(&env.asm_text_used, bytes);
     if (off + bytes > env.asm_text_cap) return UINT32_MAX;
     return off;
@@ -842,10 +861,10 @@ GPUCC_INLINE uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {
 #ifdef GPUCC_SYCL
     if (!bytes) return UINT32_MAX;
     return tu_alloc_aligned(&env.synth_used, env.synth_names ? env.synth_cap : 0,
-                            bytes, 1, env.single_threaded != 0);
+                            bytes, 1, env.serial());
 #else
     if (!env.synth_names || bytes == 0) return UINT32_MAX;
-    uint32_t off = env.single_threaded ? (env.synth_used += bytes, env.synth_used - bytes)
+    uint32_t off = env.serial() ? (env.synth_used += bytes, env.synth_used - bytes)
                                        : gpu::atomic_add(&env.synth_used, bytes);
     if (off + bytes > env.synth_cap) return UINT32_MAX;
     return off;
@@ -917,7 +936,7 @@ GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
     if (name_len == 4 && dev_streq_cstr(nm, 4, ".bss")) return SEC_BSS;
     if (!env.custom_secs || env.max_custom_secs == 0) {
 #ifdef GPUCC_SYCL
-        if (env.single_threaded) env.num_custom_secs = env.max_custom_secs + 1;
+        if (env.serial()) env.num_custom_secs = env.max_custom_secs + 1;
         else gpu::atomic_max(&env.num_custom_secs, env.max_custom_secs + 1);
 #endif
         return is_exec ? SEC_TEXT : SEC_DATA;
@@ -933,11 +952,11 @@ GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
     bool want_write = !is_exec && (force_write || !is_const);
 
 #ifdef GPUCC_SYCL
-    if (!env.single_threaded)
+    if (!env.serial())
         return tu_publish_custom_section(env, src, name_off, name_len, is_exec, want_write, force_nobits, align);
     uint32_t cur_n = env.num_custom_secs;
 #else
-    uint32_t cur_n = env.single_threaded ? env.num_custom_secs : *((volatile uint32_t*)&env.num_custom_secs);
+    uint32_t cur_n = env.serial() ? env.num_custom_secs : *((volatile uint32_t*)&env.num_custom_secs);
 #endif
     uint64_t h = fnv1a_hash(nm, name_len);
     for (uint32_t i = 0; i < cur_n && i < env.max_custom_secs; i++) {
@@ -951,7 +970,7 @@ GPUCC_INLINE uint8_t tu_get_or_add_custom_sec(
             return (uint8_t)(SEC_FIRST_CUSTOM + i);
         }
     }
-    uint32_t idx = env.single_threaded ? (env.num_custom_secs++) : gpu::atomic_add(&env.num_custom_secs, 1u);
+    uint32_t idx = env.serial() ? (env.num_custom_secs++) : gpu::atomic_add(&env.num_custom_secs, 1u);
     if (idx >= env.max_custom_secs) return is_exec ? SEC_TEXT : SEC_DATA;
     CustomSecRec& cs = env.custom_secs[idx];
     cs.name_hash = h;

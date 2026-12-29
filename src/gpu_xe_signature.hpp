@@ -108,7 +108,7 @@ inline bool try_xe_signature(TokCursor cur, TuEnv& env, XeSignature& result, uin
     const uint32_t count = (head >> 8) & 15;
     const uint32_t end = cur.pos + (head & 255);
     const uint32_t max_types = (count + 1) * max_stars + 1;
-    if (count > max_params || end >= cur.end || !cur.dscr || !env.single_threaded || env.hot_cache ||
+    if (count > max_params || end >= cur.end || !cur.dscr || !env.serial() || env.decl_cache() ||
         env.num_types > env.max_types || env.max_types - env.num_types < max_types ||
         env.num_params > env.max_params || env.max_params - env.num_params < count)
         return false;

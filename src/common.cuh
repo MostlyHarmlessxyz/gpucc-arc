@@ -136,6 +136,21 @@ GPUCC_HD uint64_t fnv1a_hash(const char* s, uint32_t len) {
 
 GPUCC_HD bool dev_streq(const char* a, uint32_t alen, const char* b, uint32_t blen) {
     if (alen != blen) return false;
+#if defined(GPUCC_XE_NATIVE) && !defined(GPUCC_ARCH_D_ONLY)
+    // Identifiers follow a hash and length check. Compare unaligned words
+    // and overlap the last word for a short tail, always inside the name.
+    if (alen >= 4) {
+        uint32_t i = 0;
+        for (;;) {
+            uint32_t x, y;
+            memcpy(&x, a + i, sizeof(x));
+            memcpy(&y, b + i, sizeof(y));
+            if (x != y) return false;
+            if (i == alen - 4) return true;
+            i = i + 4 < alen - 4 ? i + 4 : alen - 4;
+        }
+    }
+#endif
     for (uint32_t i = 0; i < alen; i++) {
         if (a[i] != b[i]) return false;
     }

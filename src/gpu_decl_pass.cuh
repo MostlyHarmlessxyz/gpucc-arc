@@ -1437,10 +1437,10 @@ struct ConstEval {
         int64_t  vals_loc[64];
         uint8_t  ops_loc[64];
         uint8_t  vct_loc[64];
-        bool     use_smem = allow_smem && env.single_threaded && (env.hot_cache != nullptr);
-        int64_t* vals = use_smem ? env.hot_cache->ce_vals : vals_loc;
-        uint8_t* ops  = use_smem ? env.hot_cache->ce_ops  : ops_loc;
-        uint8_t* vct  = use_smem ? env.hot_cache->ce_vct  : vct_loc;
+        bool     use_smem = allow_smem && env.serial() && (env.decl_cache() != nullptr);
+        int64_t* vals = use_smem ? env.decl_cache()->ce_vals : vals_loc;
+        uint8_t* ops  = use_smem ? env.decl_cache()->ce_ops  : ops_loc;
+        uint8_t* vct  = use_smem ? env.decl_cache()->ce_vct  : vct_loc;
         int      vsp = 0, osp = 0;
         int      pdepth = 0;
         bool     expect_val = true;
@@ -2471,7 +2471,7 @@ static GPUCC_NOINLINE bool try_parse_fast_fnptr_field_dev(
 
     uint32_t pstart = 0u;
     if (np > 0u) {
-        pstart = env.single_threaded ? (env.num_params += np, env.num_params - np)
+        pstart = env.serial() ? (env.num_params += np, env.num_params - np)
                                      : gpu::atomic_add(&env.num_params, np);
         for (uint32_t k = 0u; k < np; k++) {
             if (pstart + k < env.max_params) env.params[pstart + k] = fp[k];
@@ -2698,7 +2698,7 @@ static GPUCC_NOINLINE void parse_struct_body_fields_dev(
         if (cur.pos == f_before) cur.pos++;
     }
 
-    uint32_t fstart = env.single_threaded ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
+    uint32_t fstart = env.serial() ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
                                           : gpu::atomic_add(&env.num_fields, (uint32_t)nf);
     for (int i = 0; i < nf; i++) {
         if (fstart + (uint32_t)i < env.max_fields) env.fields[fstart + (uint32_t)i] = lfields[i];
@@ -2797,7 +2797,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
 
     // Defer top-level struct/union definitions (including anonymous nested structs/unions & builtin sizeof!) to parallel Phase 3B-Struct!
     DeclScratchHdr* ds = (DeclScratchHdr*)cur.dscr;
-    if (depth <= 1 && env.single_threaded && ds && ds->deferred_structs && ds->deferred_struct_cnt &&
+    if (depth <= 1 && env.serial() && ds && ds->deferred_structs && ds->deferred_struct_cnt &&
         !env.types[tid].is_complete && env.types[tid].base == 0) {
         uint32_t lb = cur.pos;
         uint32_t rb = (cur.ts->d_match && cur.ts->d_match[lb] != UINT32_MAX && cur.ts->d_match[lb] < cur.end)
@@ -3094,10 +3094,10 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
     bool packed = (sflags & SF_PACKED) != 0;
 
     // Layout struct/union fields per System V AMD64 ABI (including bitfields!)
-    uint32_t fstart = env.single_threaded ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
+    uint32_t fstart = env.serial() ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
                                           : gpu::atomic_add(&env.num_fields, (uint32_t)nf);
     for (int i = 0; i < nf; i++) {
-        if (env.single_threaded) {
+        if (env.serial()) {
             uint32_t ftid = lfields[i].type_id;
             if (ftid < env.max_types) {
                 const TypeRec& ft0 = env.types[ftid];
@@ -3113,7 +3113,7 @@ static GPUCC_NOINLINE uint32_t parse_struct_or_union(TokCursor& cur, TuEnv& env,
     TypeRec& st = env.types[tid];
     st.members_start = (stored_nf > 0) ? fstart : 0;
     st.members_count = stored_nf;
-    if (env.single_threaded) {
+    if (env.serial()) {
         layout_struct_fields_dev(env, tid, is_union, packed, salign, true, env.pack_align);
     } else {
         if (!layout_struct_fields_dev(env, tid, is_union, packed, salign, false, env.pack_align)) {
@@ -3413,7 +3413,7 @@ static GPUCC_NOINLINE uint32_t parse_declarator(
                                     : parse_const_expr(cur, env, depth + 1);
 #if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
                 // D0 array lengths and byte sizes must both fit TypeRec.
-                if (env.single_threaded && cur.dscr && len > UINT32_MAX)
+                if (env.serial() && cur.dscr && len > UINT32_MAX)
                     static_cast<DeclScratchHdr*>(cur.dscr)->array_overflow = true;
 #endif
                 if (len < 0) len = 0;
@@ -3565,7 +3565,7 @@ static GPUCC_NOINLINE uint32_t parse_declarator(
                 }
                 cur.match(TK_RPAREN);
             }
-            uint32_t pstart = env.single_threaded ? (env.num_params += (uint32_t)np, env.num_params - (uint32_t)np)
+            uint32_t pstart = env.serial() ? (env.num_params += (uint32_t)np, env.num_params - (uint32_t)np)
                                                   : gpu::atomic_add(&env.num_params, (uint32_t)np);
             for (int k = 0; k < np; k++) {
                 if (pstart + (uint32_t)k < env.max_params) env.params[pstart + (uint32_t)k] = lp[k];
@@ -3585,14 +3585,14 @@ static GPUCC_NOINLINE uint32_t parse_declarator(
     uint32_t wrapped = cur_tid;
     for (int i = nsuf - 1; i >= 0; i--) {
         if (sufs[i].kind == 1) {
-            if (env.single_threaded && (sufs[i].flags & 1) != 0) {
+            if (env.serial() && (sufs[i].flags & 1) != 0) {
                 uint8_t wk = env.types[wrapped].kind;
                 if ((wk == TY_STRUCT || wk == TY_UNION) && !env.types[wrapped].is_complete && env.types[wrapped].base > 0) {
                     ensure_type_complete(env, cur.ts, wrapped, (DeclScratchHdr*)cur.dscr, 0);
                 }
             }
 #if defined(GPUCC_SYCL) || defined(GPUCC_LOWERED_PARSER)
-            if (env.single_threaded && cur.dscr &&
+            if (env.serial() && cur.dscr &&
                 uint64_t(env.types[wrapped].size) * sufs[i].data > UINT32_MAX)
                 static_cast<DeclScratchHdr*>(cur.dscr)->array_overflow = true;
 #endif
@@ -3864,7 +3864,7 @@ GPUCC_INLINE void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid,
     uint8_t* dst = env.data + data_off;
 
     if (v.has_reloc && (t.size == 8 || t.size == 4)) {
-        uint32_t ridx = env.single_threaded ? (env.num_data_relocs++) : gpu::atomic_add(&env.num_data_relocs, 1u);
+        uint32_t ridx = env.serial() ? (env.num_data_relocs++) : gpu::atomic_add(&env.num_data_relocs, 1u);
         if (ridx < env.max_data_relocs) {
             uint8_t rtype = (t.size == 8) ? R_X86_64_64 : R_X86_64_32S;
             env.data_relocs[ridx] = {data_off, v.reloc_target, (int32_t)v.ival, rtype, v.reloc_tkind, target_sec, 0};
