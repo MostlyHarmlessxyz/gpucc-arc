@@ -1,4 +1,5 @@
 #include "compiler_api.hpp"
+#include "daemon_security.h"
 #include "host_vfs.hpp"
 #include <chrono>
 #include <filesystem>
@@ -1481,11 +1482,10 @@ static constexpr uint32_t DCMD_COMPILE = 1u;
 static constexpr uint32_t DCMD_STOP    = 2u;
 
 static std::string default_daemon_sock() {
-    if (const char* e = getenv("GPUCC_DAEMON_SOCK")) {
-        if (e[0]) return std::string(e);
+    char buf[256];
+    if (!gpucc_resolve_default_daemon_sock(buf, sizeof(buf))) {
+        return std::string();
     }
-    char buf[128];
-    snprintf(buf, sizeof(buf), "/tmp/gpucc_daemon_%u.sock", (unsigned)getuid());
     return std::string(buf);
 }
 
@@ -1573,6 +1573,14 @@ static void send_response(int fd, int rc, int out, int err) {
     if (write_all_fd(fd, header.data(), header.size())) relay_bytes(err, fd, (uint32_t)err_len);
 }
 
+static void send_error_response(int fd, const std::string& msg) {
+    std::vector<uint8_t> resp;
+    write_u32(resp, 1u);
+    write_str(resp, "");
+    write_str(resp, msg);
+    write_all_fd(fd, resp.data(), resp.size());
+}
+
 static int connect_daemon_sock(const std::string& sock_path) {
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -1634,12 +1642,9 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
         std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
         write_str(req, cwd);
 
-        static const char* ENV_KEYS[] = {
-            "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-            "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
-        };
         std::vector<std::pair<std::string, std::string>> envs;
-        for (const char* k : ENV_KEYS) {
+        for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) {
+            const char* k = GPUCC_DAEMON_ENV_KEYS[i];
             if (const char* v = getenv(k)) envs.emplace_back(k, v);
         }
         write_u32(req, (uint32_t)envs.size());
@@ -1675,25 +1680,13 @@ static int run_daemon_server(const std::string& sock_path) {
     DaemonState daemon;
     daemon.init_once();
 
-    ::unlink(sock_path.c_str());
-    int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (srv < 0) { perror("gpucc --daemon socket"); return 1; }
-    struct sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "gpucc --daemon: socket path too long\n");
-        ::close(srv);
-        return 1;
-    }
-    memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-    if (::bind(srv, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        perror("gpucc --daemon bind");
-        ::close(srv);
-        return 1;
-    }
-    if (::listen(srv, 64) != 0) {
-        perror("gpucc --daemon listen");
-        ::close(srv);
+    int srv = gpucc_bind_private_unix_sock(sock_path.c_str());
+    if (srv < 0) {
+        if (errno == ENAMETOOLONG) {
+            fprintf(stderr, "gpucc --daemon: socket path too long\n");
+        } else {
+            perror("gpucc --daemon bind/listen");
+        }
         return 1;
     }
 
@@ -1702,16 +1695,15 @@ static int run_daemon_server(const std::string& sock_path) {
     int mf_out = (int)::syscall(SYS_memfd_create, "gpucc_out", 0);
     int mf_err = (int)::syscall(SYS_memfd_create, "gpucc_err", 0);
 
-    static const char* ENV_KEYS[] = {
-        "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-        "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
-    };
-
     while (true) {
         int cfd = ::accept(srv, nullptr, nullptr);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (!gpucc_verify_peer_euid(cfd)) {
+            ::close(cfd);
+            continue;
         }
         uint32_t magic = 0, cmd = 0;
         if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
@@ -1732,6 +1724,11 @@ static int run_daemon_server(const std::string& sock_path) {
         std::string cwd;
         uint32_t nenv = 0, rargc = 0;
         if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
+        if (nenv > GPUCC_DAEMON_ENV_KEY_COUNT) {
+            send_error_response(cfd, "gpucc: daemon rejected request: too many environment variables\n");
+            ::close(cfd);
+            continue;
+        }
         std::vector<std::pair<std::string, std::string>> envs(nenv);
         bool ok = true;
         for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
@@ -1740,8 +1737,21 @@ static int run_daemon_server(const std::string& sock_path) {
         for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
         if (!ok) { ::close(cfd); continue; }
 
+        bool env_allowed = true;
+        for (const auto& kv : envs) {
+            if (!gpucc_daemon_env_key_allowed(kv.first.data(), kv.first.size())) {
+                env_allowed = false;
+                break;
+            }
+        }
+        if (!env_allowed) {
+            send_error_response(cfd, "gpucc: daemon rejected request: disallowed environment variable\n");
+            ::close(cfd);
+            continue;
+        }
+
         // Apply client env & cwd
-        for (const char* k : ENV_KEYS) ::unsetenv(k);
+        for (size_t i = 0; i < GPUCC_DAEMON_ENV_KEY_COUNT; i++) ::unsetenv(GPUCC_DAEMON_ENV_KEYS[i]);
         for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
         if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
 
@@ -1882,7 +1892,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 int main(int argc, char** argv) try {
     // Handle IPC before initializing the device.
     bool is_daemon = false, is_client = false, is_stop = false;
-    std::string sock_path = default_daemon_sock();
+    std::string sock_path;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--daemon") is_daemon = true;
@@ -1895,9 +1905,18 @@ int main(int argc, char** argv) try {
         if (env_d && env_d[0] && env_d[0] != '0') is_client = true;
     }
 
-    if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
-    if (is_client) return run_daemon_client(argc, argv, sock_path, false);
-    if (is_daemon) return run_daemon_server(sock_path);
+    if (is_stop || is_client || is_daemon) {
+        if (sock_path.empty()) {
+            sock_path = default_daemon_sock();
+            if (sock_path.empty()) {
+                fprintf(stderr, "gpucc: cannot establish private daemon socket directory\n");
+                return 1;
+            }
+        }
+        if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
+        if (is_client) return run_daemon_client(argc, argv, sock_path, false);
+        return run_daemon_server(sock_path);
+    }
 
 #ifndef GPUCC_SYCL
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!
