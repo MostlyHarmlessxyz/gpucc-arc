@@ -1,32 +1,79 @@
 CC := gcc
-NVCC := nvcc
-GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '.' | sed 's/^/sm_/' | grep -E '^sm_[0-9]+$$' || echo sm_75)
-NVCC_FLAGS := -O2 --ptxas-options=-O1 -arch=$(GPU_ARCH) -std=c++17
+BACKEND ?= sycl
+SYCL_MODE ?= aot
 
-OBJS := build/frontend.o build/arch_abc.o build/arch_d.o build/main.o
+.DEFAULT_GOAL := all
+
+ifeq ($(BACKEND),sycl)
+ICPX ?= $(or $(shell command -v icpx 2>/dev/null),$(firstword $(wildcard /opt/intel/oneapi/compiler/latest/bin/icpx $(HOME)/intel/oneapi/compiler/latest/bin/icpx)),icpx)
+OBJDIR := build/sycl/$(SYCL_MODE)
+SYCL_FLAGS := -std=c++17 -O2 -fsycl -fsycl-device-code-split=per_source
+ifeq ($(SYCL_MODE),aot)
+SYCL_FLAGS += -fsycl-targets=spir64_gen
+SYCL_LINK := -Xs "-device acm-g10"
+else ifeq ($(SYCL_MODE),jit)
+SYCL_FLAGS += -fsycl-targets=spir64
+else
+$(error SYCL_MODE must be aot or jit)
+endif
+GPU_CXX := $(ICPX)
+GPU_COMPILE = $(SYCL_FLAGS) -DGPUCC_SYCL -x c++
+GPU_LINK := $(SYCL_FLAGS) $(SYCL_LINK)
+else ifeq ($(BACKEND),cuda)
+NVCC ?= nvcc
+GPU_ARCH ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '.' | sed 's/^/sm_/' | grep -E '^sm_[0-9]+$$' || echo sm_75)
+OBJDIR := build/cuda/$(GPU_ARCH)
+GPU_CXX := $(NVCC)
+CUDA_FLAGS := -arch=$(GPU_ARCH) -std=c++17
+GPU_LINK := $(CUDA_FLAGS) -O2 --ptxas-options=-O1
+GPU_COMPILE = $(GPU_LINK)
+$(OBJDIR)/frontend.o: GPU_COMPILE := $(CUDA_FLAGS) -O3 --ptxas-options=-O3
+$(OBJDIR)/arch_d.o: GPU_COMPILE := $(CUDA_FLAGS) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O2
+$(OBJDIR)/main.o: GPU_COMPILE := $(CUDA_FLAGS) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O1
+else
+$(error BACKEND must be sycl or cuda)
+endif
+
+OBJS := $(addprefix $(OBJDIR)/,frontend.o arch_abc.o arch_d.o main.o)
 
 all: build/gpucc build/gpucc-client
 
-build:
-	mkdir -p build
+build $(OBJDIR):
+	mkdir -p $@
 
 build/gpucc-client: src/gpucc_client.c | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
-build/frontend.o: src/frontend.cu src/common.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh | build
-	$(NVCC) -O3 --ptxas-options=-O3 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
+$(OBJDIR)/%.o: src/%.cu Makefile | $(OBJDIR)
+	$(GPU_CXX) $(GPU_COMPILE) -MMD -MP -c $< -o $@
 
-build/arch_abc.o: src/arch_abc.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_elf.cuh | build
-	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
+$(OBJDIR)/gpucc: $(OBJS)
+	$(GPU_CXX) $(GPU_LINK) $^ -o $@
 
-build/arch_d.o: src/arch_d.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_ir.cuh src/gpu_parse_lean.cuh src/gpu_elf.cuh src/host_asm_emit.hpp src/host_mini_x86_asm.hpp src/host_elf_merge.hpp | build
-	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O2 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
+# Keep /proc/self/exe next to ../include for builtin header lookup.
+build/gpucc: $(OBJDIR)/gpucc FORCE
+	ln -f $< $@
 
-build/main.o: src/main.cu src/common.cuh src/compiler_api.hpp src/host_vfs.hpp | build
-	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O1 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
+ifeq ($(BACKEND),sycl)
+$(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
+	$(GPU_CXX) $(GPU_COMPILE) -Isrc -MMD -MP -c $< -o $@
 
-build/gpucc: $(OBJS)
-	$(NVCC) $(NVCC_FLAGS) $(OBJS) -o $@
+$(OBJDIR)/test_%: $(OBJDIR)/test_%.o
+	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+
+INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms)
+test-infra: $(INFRA_TESTS)
+	@set -e; for t in $^; do echo "==> $$t"; "$$t"; done
+
+test-softfloat: $(OBJDIR)/test_softfloat
+	$<
+
+test: test-infra test-softfloat
+.PHONY: test-infra test-softfloat
+endif
+
+.SECONDARY:
+-include $(wildcard $(OBJDIR)/*.d)
 
 test: all
 	@echo "==> Running C99 torture suite (Arch D)..."
@@ -38,6 +85,7 @@ test: all
 	@echo "==> All test suites passed!"
 
 clean:
+	rm -rf build/sycl build/cuda
 	rm -f build/*.o build/gpucc build/gpucc-client build/test_*
 
-.PHONY: all test clean
+.PHONY: all test clean FORCE

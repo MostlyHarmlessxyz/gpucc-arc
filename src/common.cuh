@@ -1,10 +1,20 @@
 #pragma once
-#include <cuda_runtime.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef GPUCC_SYCL
+#include "gpu_runtime.hpp"
+#define GPUCC_HD inline
+#define GPUCC_INLINE inline
+#define GPUCC_NOINLINE __attribute__((noinline)) inline
+#else
+#include <cuda_runtime.h>
+#define GPUCC_HD __host__ __device__ __forceinline__
+#define GPUCC_INLINE __device__ __forceinline__
+#define GPUCC_NOINLINE __device__ __noinline__
 
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
@@ -45,6 +55,7 @@ inline void gpu_prefer_max_l1(KernelT kernel) {
             cudaSharedmemCarveoutMaxL1);
     }
 }
+#endif
 
 // ============================================================
 // Architecture Selection
@@ -67,7 +78,7 @@ enum CompileFlags : uint32_t {
 // ============================================================
 // Device utility functions
 // ============================================================
-__host__ __device__ __forceinline__ uint64_t fnv1a_hash(const char* s, uint32_t len) {
+GPUCC_HD uint64_t fnv1a_hash(const char* s, uint32_t len) {
     uint64_t h = 14695981039346656037ULL;
     for (uint32_t i = 0; i < len; i++) {
         h ^= (uint8_t)s[i];
@@ -76,7 +87,7 @@ __host__ __device__ __forceinline__ uint64_t fnv1a_hash(const char* s, uint32_t 
     return h ? h : 1ULL;
 }
 
-__host__ __device__ __forceinline__ bool dev_streq(const char* a, uint32_t alen, const char* b, uint32_t blen) {
+GPUCC_HD bool dev_streq(const char* a, uint32_t alen, const char* b, uint32_t blen) {
     if (alen != blen) return false;
     for (uint32_t i = 0; i < alen; i++) {
         if (a[i] != b[i]) return false;
@@ -84,7 +95,7 @@ __host__ __device__ __forceinline__ bool dev_streq(const char* a, uint32_t alen,
     return true;
 }
 
-__host__ __device__ __forceinline__ bool dev_streq_cstr(const char* a, uint32_t alen, const char* cstr) {
+GPUCC_HD bool dev_streq_cstr(const char* a, uint32_t alen, const char* cstr) {
     uint32_t i = 0;
     for (; i < alen; i++) {
         if (cstr[i] == '\0' || a[i] != cstr[i]) return false;
@@ -92,33 +103,33 @@ __host__ __device__ __forceinline__ bool dev_streq_cstr(const char* a, uint32_t 
     return cstr[i] == '\0';
 }
 
-__host__ __device__ __forceinline__ uint32_t dev_strlen(const char* s) {
+GPUCC_HD uint32_t dev_strlen(const char* s) {
     uint32_t n = 0;
     while (s[n]) n++;
     return n;
 }
 
-__host__ __device__ __forceinline__ bool is_ident_start_ch(unsigned char c) {
+GPUCC_HD bool is_ident_start_ch(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
 }
 
-__host__ __device__ __forceinline__ bool is_ident_cont_ch(unsigned char c) {
+GPUCC_HD bool is_ident_cont_ch(unsigned char c) {
     return is_ident_start_ch(c) || (c >= '0' && c <= '9');
 }
 
-__host__ __device__ __forceinline__ bool is_digit_ch(unsigned char c) {
+GPUCC_HD bool is_digit_ch(unsigned char c) {
     return (c >= '0' && c <= '9');
 }
 
-__host__ __device__ __forceinline__ bool is_xdigit_ch(unsigned char c) {
+GPUCC_HD bool is_xdigit_ch(unsigned char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-__host__ __device__ __forceinline__ bool is_space_ch(unsigned char c) {
+GPUCC_HD bool is_space_ch(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
 }
 
-__host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32_t& i, uint32_t end) {
+GPUCC_HD int decode_escape_char(const char* s, uint32_t& i, uint32_t end) {
     if (i >= end) return 0;
     char c = s[i++];
     switch (c) {
@@ -473,14 +484,14 @@ enum LexDfaState : uint8_t {
 
 static constexpr uint64_t DFA_IDENTITY = 0x0876543210ULL;
 
-__device__ __forceinline__ uint64_t dfa_pack(
+GPUCC_INLINE uint64_t dfa_pack(
     uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3,
     uint64_t s4, uint64_t s5, uint64_t s6, uint64_t s7, uint64_t s8)
 {
     return (s0) | (s1<<4) | (s2<<8) | (s3<<12) | (s4<<16) | (s5<<20) | (s6<<24) | (s7<<28) | (s8<<32);
 }
 
-__device__ __forceinline__ uint64_t dfa_char_trans(unsigned char c) {
+GPUCC_INLINE uint64_t dfa_char_trans(unsigned char c) {
     switch (c) {
         case '/':  return dfa_pack(S_SLASH, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR, S_LCOM, S_CODE);
         case '*':  return dfa_pack(S_CODE,  S_LCOM, S_BSTAR, S_STR, S_STR, S_CHR, S_CHR, S_BCOM, S_BSTAR);
@@ -494,7 +505,7 @@ __device__ __forceinline__ uint64_t dfa_char_trans(unsigned char c) {
 }
 
 struct DfaComposeOp {
-    __device__ __forceinline__ uint64_t operator()(const uint64_t& f, const uint64_t& g) const {
+    GPUCC_INLINE uint64_t operator()(const uint64_t& f, const uint64_t& g) const {
         uint64_t r = 0;
         #pragma unroll
         for (int s = 0; s < 9; s++) {
@@ -506,6 +517,6 @@ struct DfaComposeOp {
     }
 };
 
-__device__ __forceinline__ uint8_t dfa_apply(uint64_t f, uint8_t st) {
+GPUCC_INLINE uint8_t dfa_apply(uint64_t f, uint8_t st) {
     return (uint8_t)((f >> (st * 4)) & 0xFULL);
 }
