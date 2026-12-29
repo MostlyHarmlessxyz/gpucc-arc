@@ -1,155 +1,116 @@
-<p align="center">
-  <img src="assets/banner.png" alt="gpucc — compiling C at shader speed" width="100%">
-</p>
+# gpucc-arc
 
-<p align="center">
-  <strong>An experimental C99 / GNU-C compiler for Intel Arc A750 and NVIDIA GPUs.</strong>
-</p>
+**An experimental C compiler that runs on the Intel Arc A750 and emits
+x86-64 Linux object files.** The default build uses Intel oneAPI SYCL and
+Level Zero. The CUDA backend remains available for NVIDIA GPUs.
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
-</p>
+This is a fork of Kristian Klemon's [gpucc](https://github.com/kklemon/gpucc)
+at [`15c7fcf`](https://github.com/kklemon/gpucc/commit/15c7fcf6ddff818b627531815f4acb3fce88c94c).
+The original project provides the CUDA compiler, C frontend, intermediate
+representation (IR), x86-64 encoder and ELF emitter. This fork adds an
+Intel GPU backend and tunes the compiler for the A750's 8 GiB of memory.
+The executables keep their original names, `gpucc` and `gpucc-client`.
 
-<p align="center">
-  <a href="docs/architecture.md">Architecture</a> &middot;
-  <a href="docs/intel-arc.md">Intel Arc A750</a> &middot;
-  <a href="docs/benchmarks.md">Benchmarks</a> &middot;
-  <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
-  <a href="docs/daemon.md">Daemon Mode</a>
-</p>
+[Arc setup and tests](docs/intel-arc.md) · [Performance](#full-parse-performance) · [Upstream RFC](https://github.com/kklemon/gpucc/issues/9) · [MIT license](LICENSE)
 
----
+## Try it on an Arc A750
 
-**`gpucc`** runs **preprocessing, lexing, structural indexing, type and declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** on the GPU. It uses SYCL with Level Zero on the Intel Arc A750 and CUDA on NVIDIA hardware.
-
-The host builds a deduplicated file image, schedules kernels, handles GNU assembly when needed, writes objects and invokes the system linker. The C parser and code generator run on the device.
-
-### What It Compiles
-
-Measured on an **NVIDIA RTX 3090** (warm daemon via `gpucc-client`) vs. **31-vCPU AMD EPYC 7H12** (`-j32`):
-
-| Codebase | Files | LOC | `gpucc` (RTX 3090) | `gcc -j32` (EPYC) | Speedup | Verification |
-|---|---:|---:|---:|---:|---:|---|
-| **SQLite 3.47** (amalgamation) | 2 | 294K | **~0.06 s** | ~3.8 s (`-O0`) | **~61×** | Bit-identical SQL output |
-| **FFmpeg 7.1** (pure C99) | 1,891 | 905K | **~0.21 s** | ~7.5 s (`-O0`) | **~35×** | Bit-exact `libavutil` / `swscale` |
-| **Linux 6.12.6 UP** (`x86_64`) | 695 | 614K | **~0.24 s** | ~11.6 s (`-O2`) | **~47×** | Boots live in QEMU |
-| **Linux 6.12.6 SMP** (`x86_64`) | 1,648 | 1.46M | **~0.56 s** | ~27.6 s (`-O2`) | **~49×** | Boots live in QEMU (`-smp 2`) |
-
-Also verified bit-identical against `gcc -O2` on **zlib**, **Lua 5.4**, **zstd**, and **mbedTLS**. See [docs/benchmarks.md](docs/benchmarks.md) for cold-start numbers, per-stage timings, and generated binary performance.
-
-> [!WARNING]
-> **`gpucc` is an experimental, very early-stage implementation.** It was built as a proof of concept to explore compiling real-world C codebases on a GPU. Expect rough edges, incomplete language coverage, and breaking changes. Do not use it for production builds (unless you're in a hurry and need to compile a bootable Linux kernel within a second for whatever reason; who am I to judge).
-
----
-
-## Quickstart
-
-The default build targets the Intel Arc A750 on x86-64 Linux. Install
-Intel oneAPI DPC++/C++ with GPU offload tools, the Intel compute runtime,
-`ocloc`, Level Zero development files, Clang,
-`uv`, GCC and binutils. See [Intel Arc setup and tests](docs/intel-arc.md)
-for the tested versions, build times and memory limits.
+Use x86-64 Linux with Intel oneAPI DPC++/C++ and its OpenMP GPU offload
+tools, the Intel compute runtime, `ocloc`, Level Zero headers and loader,
+Clang, Python 3.10+, `uv`, GNU Make 4.3+, GCC and binutils. Check that
+`sycl-ls` lists the A750 under Level Zero. The compiler checks for PCI ID
+`8086:56a1` and stops if the device is unavailable.
 
 ```fish
-make -j
-make test
+git clone https://github.com/MostlyHarmlessxyz/gpucc-arc.git
+cd gpucc-arc
+make -j4
 ./build/gpucc --profile tests/c99_torture.c -lm -o build/torture
 ./build/torture
 ```
 
-### CUDA compiler
+The last command should report `C99 TORTURE SUITE: 39 PASSED, 0 FAILED`.
+Run `make test` for the standard suites and `make test-sycl-stages` for
+individual GPU stages. The first build can take several minutes and
+several GiB of RAM per concurrent parser compilation. See the
+[tested toolchain](docs/intel-arc.md#validated-environment) for versions.
 
-**Requirements**: Linux (`x86_64`), NVIDIA GPU, CUDA Toolkit (`nvcc`), and a host C compiler (`cc`/`gcc`) for linking.
+## What runs on the GPU
 
-```bash
-# Build gpucc (auto-detects your GPU architecture via nvidia-smi)
-make -j$(nproc) BACKEND=cuda
+With the default Architecture D pipeline, the A750 preprocesses and
+tokenizes C, indexes braces, resolves declarations, parses function
+bodies and generates IR. It also optimizes IR, allocates registers,
+encodes x86-64 instructions and emits ELF64 objects. The host collects
+source files, schedules work, handles assembly that needs a host
+assembler, writes the objects and runs the system linker.
 
-# Run the C99, kernel-features, and inline-asm torture suites
-make test BACKEND=cuda
+- **Parsing.** The ahead-of-time (AOT) build uses bounded native GPU
+  recursion for declaration analysis (D0) and function parsing (D1).
+  The SYCL stack implementation runs on the GPU as well. Independent
+  declarations and parts of large functions can run in parallel.
+- **Floating point.** Integer arithmetic implements binary32 and binary64
+  literal conversion and constant folding on a device without hardware FP64.
+- **Memory.** The Intel backend budgets device allocations and can retry
+  smaller batches. A single translation unit must still fit in memory.
+- **Repeat builds.** The daemon can reuse IR for an unchanged preprocessed
+  input after checking the compilation settings. The measurements below
+  disable that optimization.
 
-# Compile and link a C program directly
-./build/gpucc hello.c -o hello && ./hello
+## Full-parse performance
 
-# Compile a multi-file project into .o files with per-stage GPU profiling
-./build/gpucc --profile --outdir /tmp/objs -Iinclude src/*.c
+Median warm client time in milliseconds, including object writes and
+excluding linking. Lower is better.
+
+| Workload | Arc A750 · AOT | RTX 3090 · CUDA 11.8 |
+|---|---:|---:|
+| [C99 torture](tests/c99_torture.c) | 24.13 | 13.77 |
+| [Kernel features](tests/kernel_features_test.c) | 13.62 | 6.38 |
+| [Inline assembly](tests/asm_torture.c) | 12.16 | 14.31 |
+| Two precompiled headers | 10.07 | 4.72 |
+| zlib 1.3.1 | 33.44 | 20.33 |
+| SQLite 3.47.2 | 117.65 | 72.70 |
+
+Each row covers 40 A750 requests and 20 RTX 3090 requests. The hosts used
+different CPUs and system headers. All 240 A750 requests reran lexing,
+D0 and D1 with zero IR hits. File data, directive plans and configured
+precompiled headers stayed warm. Only inline assembly finished faster
+on the A750.
+
+For context, the [first complete A750 measurements](docs/intel-arc.md#architecture-d-measurements-before-the-parser-refactor)
+recorded 1,437.5 ms for SQLite and 198.2 ms for zlib using AOT. Those
+historical results predate the parser and code generation changes.
+
+To run the C99 benchmark on the A750, use the harness from the repository
+root. It checks the generated program against GCC.
+
+```fish
+uv run --no-project python -B scripts/bench_arc.py --no-ir-reuse --workload c99
 ```
 
-For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](docs/daemon.md).
+See [full results and P95 timings](docs/intel-arc.md#full-parsing-on-the-a750-and-rtx-3090)
+and [daemon reuse rules](docs/intel-arc.md#resident-arch-d-requests).
 
----
+## Other builds
 
-## How It Works
+For the SYCL just-in-time build, run `make -j4 BACKEND=sycl SYCL_MODE=jit`.
+For an RTX 3090 with the CUDA toolkit installed, run
 
-```mermaid
-flowchart LR
-    VFS["Host VFS<br/>(1x H2D copy)"] --> PP["GPU Preprocessor<br/>+ Multi-PCH"]
-    PP --> LEX["9-State DFA<br/>Monoid Lexer"]
-    LEX --> IDX["Radix-Sort<br/>Brace Indexer"]
-    IDX --> DECL["GPU Decl Pass<br/>+ Dead-Code BFS"]
-    DECL --> CG["GPU Parse → IR<br/>→ RegAlloc → x86-64"]
-    CG --> ELF["Parallel GPU<br/>ELF64 Emitter"]
+```fish
+make -j4 BACKEND=cuda GPU_ARCH=sm_86
+make test BACKEND=cuda GPU_ARCH=sm_86
 ```
 
-- **9-State DFA Monoid Lexing**: C lexical states are packed into a 64-bit finite transformation monoid and resolved across raw source bytes via parallel prefix scan, followed by shared-memory coalesced tokenization.
-- **Parallel Structural Indexing**: Brace nesting depth is computed via prefix sum and matched with a radix sort, giving every thread $O(1)$ `{` ↔ `}` jumps to skip function bodies during declaration analysis.
-- **Automatic Multi-PCH in VRAM**: Common header closures (like Linux kernel headers) are preprocessed and declaration-parsed once and cloned across translation units on GPU.
-- **Function- & Intra-Function Parallelism**: Live functions are work-stolen across SMs, and giant functions (such as SQLite's `sqlite3VdbeExec`) split `switch` arms across parallel GPU workers.
+The last build selects the executable at `build/gpucc`. Run
+`make -j4 BACKEND=sycl SYCL_MODE=aot` to switch back to the A750.
 
-For the full pipeline breakdown and the four explored GPU architectures (`--arch=A|B|C|D`), see [docs/architecture.md](docs/architecture.md).
+## Scope and limitations
 
----
+C99 and GNU C support is incomplete. Diagnostics are limited, some flags
+are ignored, and large or deeply nested inputs can hit parser limits.
+See [known limitations](docs/intel-arc.md#limitations) before trying a new
+codebase. The A750 is the only Intel GPU validated here.
 
-## Booting Linux 6.12.6 in QEMU
-
-All **1,648 C files** of an expanded `x86_64` SMP Linux 6.12.6 kernel (SMP, PCI, ACPI, VirtIO, TCP/IP, ext4, overlayfs, cgroups, io_uring, 40 crypto drivers) compile on GPU and boot cleanly in QEMU (`-smp 2`):
-
-```text
-Linux (none) 6.12.6 #2 SMP x86_64 GNU/Linux
-nproc: 2 | online: 0-1
-PCI devices: 8 | VirtIO devices: 2
-PING 127.0.0.1: 2 packets transmitted, 2 received, 0% packet loss
-crypto drivers: 40
-cgroups: cpu cpuacct blkio devices freezer pids
-GPUCC_VM_BOOT_OK
-```
-
-Full kernel ABI details, inline-assembly handling, and object accounting are in [docs/linux-kernel.md](docs/linux-kernel.md).
-
----
-
-## Current Limitations
-
-- **Experimental research compiler**: Built to test how far full-GPU compilation can go, not a drop-in production replacement for GCC or Clang.
-- **`-O0` / `-O1` codegen tier**: Optimizes for compile speed (peepholes + loop-weighted register allocation), not `-O2`/`-O3` runtime throughput. Generated code is competitive with `gcc -O0` (and up to 50% smaller on `zstd`), but trails `gcc -O2` by ~2–7× on compute-heavy loops.
-- **Minimal diagnostics**: Targets valid C99 / GNU-C codebases and does not yet produce rich human-readable syntax error messages.
-- **Inline assembly**: ~92% of kernel functions emit x86-64 machine code and ELF64 directly on the GPU; the ~8% with complex directive/label GNU inline `asm` are lowered to compact slices, assembled in-process on the host CPU (`host_mini_x86_asm.hpp`), and merged in memory with zero `/usr/bin/as` forks.
-- **Supported devices** include the Intel Arc A750 over Level Zero and NVIDIA GPUs (`sm_75`+ tested). The CUDA build detects the compute capability automatically.
-
----
-
-## Roadmap
-
-- [ ] **Full C99 compliance**. Close remaining edge cases in preprocessor, types, and ABI lowering
-- [ ] **Broader C standards**. Fuller C11, C17, and C23 support
-- [ ] **Optimization levels**. `-O1` / `-O2` GPU IR passes, broader inlining, and improved register allocation
-- [ ] **GPU-native linking**. Move symbol resolution and ELF linking onto the GPU alongside compilation
-- [ ] **Debug symbols**. DWARF (`-g`) emission for `gdb` / profiling
-- [ ] **Better diagnostics**. Source-mapped error messages, warnings, and recovery
-- [ ] **Wider GPU support & tuning**. Optimize across more NVIDIA architectures, and explore AMD GPU support (HIP / ROCm)
-- [ ] **Expanded test suite**. Broader C conformance tests, fuzzing, and automated regression checks
-- [ ] **C++ support**. Exploratory frontend/IR work for a practical C++ subset
-
----
-
-## Documentation
-
-- [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
-- [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
-- [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
-- [docs/intel-arc.md](docs/intel-arc.md) — Intel Arc setup, verification and measurements
-- [docs/daemon.md](docs/daemon.md) — Resident GPU daemon and standalone `gpucc-client`
-
-## License
-
-[MIT](LICENSE)
+The original [architecture](docs/architecture.md), [benchmark](docs/benchmarks.md),
+[Linux boot](docs/linux-kernel.md) and [daemon](docs/daemon.md) documents
+describe the upstream CUDA implementation. The Linux boot and FFmpeg
+results have yet to be reproduced on Arc.
