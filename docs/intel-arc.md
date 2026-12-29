@@ -10,27 +10,29 @@ only to link completed objects.
 
 Run these commands from the repository root on x86-64 Linux with Intel
 oneAPI DPC++/C++ including its OpenMP GPU offload tools, the Intel compute
-runtime, `ocloc`, the Level Zero headers and loader, Clang, Python,
-`uv`, GCC and binutils. The build looks for `icpx` on PATH, then under
+runtime, `ocloc`, the Level Zero headers and loader, Clang, Python 3.10+,
+`uv`, GNU Make 4.3+, GCC and binutils. The build looks for `icpx` on PATH,
+then in
 `/opt/intel/oneapi/compiler/latest` and `~/intel/oneapi/compiler/latest`.
 Override it with `ICPX=/path/to/icpx`. The SYCL and Level Zero libraries
 must be visible to the dynamic loader. Check `sycl-ls` for a Level Zero
 A750 entry.
 
 ```fish
-make -j
+make -j4
 make test
 ./build/gpucc --profile tests/c99_torture.c -lm -o build/torture
 ./build/torture
 ./build/gpucc -E tests/c99_torture.c -o build/torture.i
 ./build/gpucc -c tests/asm_torture.c -o build/asm.o
 readelf -hSWr build/asm.o
+```
 
-make -j BACKEND=sycl SYCL_MODE=jit
-make -j BACKEND=sycl SYCL_MODE=aot
+To try JIT and then restore the default AOT build, run
 
-make -j BACKEND=cuda GPU_ARCH=sm_86
-make test BACKEND=cuda GPU_ARCH=sm_86
+```fish
+make -j4 BACKEND=sycl SYCL_MODE=jit
+make -j4 BACKEND=sycl SYCL_MODE=aot
 ```
 
 Both SYCL modes compile shared `.cu` files as C++17 with `-x c++ -O2
@@ -60,6 +62,18 @@ set -lx GPUCC_DAEMON_BIN (realpath build/gpucc)
 ./build/gpucc --daemon-stop
 rmdir (dirname $GPUCC_DAEMON_SOCK)
 ```
+
+### Optional CUDA build
+
+On an RTX 3090 host with the CUDA toolkit installed, use
+
+```fish
+make -j4 BACKEND=cuda GPU_ARCH=sm_86
+make test BACKEND=cuda GPU_ARCH=sm_86
+```
+
+This selects the CUDA compiler at `build/gpucc`. If both backends share
+a build directory, run `make -j4` to select the default AOT compiler again.
 
 ## Validated environment
 
@@ -930,6 +944,10 @@ the same GCC comparisons, including requests that required replay.
 
 ## Architecture D measurements before the parser refactor
 
+These are the first complete measurements recorded in `c357c66`.
+The [full-parse comparison](#full-parsing-on-the-a750-and-rtx-3090)
+uses a later baseline (`2a74b2e`) to isolate the latest parser changes.
+
 Each pair is median / P95 in milliseconds. The process and client columns
 include object writes. Linking and execution are outside those columns.
 Startup and first compilation are separate single measurements. Peak
@@ -999,10 +1017,10 @@ column reports whole-card NVML samples, including driver memory.
   the leaf of a longer chain and produced a call to address zero. The
   regression links and executes the chain across two translation units.
 * Offline extraction of the JIT executable with `clang-offload-extract`
-  yielded 20 SPIR-V modules with 134 kernel entries, including the
-  new sizing, emission and IR snapshot kernels. Neither these modules nor the two native
-  workers' SPIR-V inputs requested Float64
-  or contained a double-precision type. To check the images at runtime
+  yielded 20 SPIR-V modules with 135 kernel entries, including the
+  sizing, emission and IR snapshot kernels. Neither these modules nor
+  the two native workers' SPIR-V inputs requested Float64 or contained
+  a double-precision type. To check the images at runtime
   with `spirv-dis` from SPIRV-Tools, run
   `uv run --no-project python -B scripts/check_backend.py --gpucc build/sycl/jit/gpucc --check-spirv`
   after building the JIT compiler. The test unsets the FP64 emulation
@@ -1023,11 +1041,14 @@ target is missing from the host-discovered file closure.
 The A750 port retains scalar type resolution and expression parsing.
 CUDA retains additional specialized warp paths and an optional Lean
 parser. The benchmark harness leaves the CUDA Lean parser disabled.
-Extended splitting requires a region covering at least half the function
-and a body of at least 2,400 tokens. Kernel-model code, inline assembly,
-packing pragmas, computed jumps, `__builtin_constant_p` and other
-unsupported constructs stay on the conservative path. Oversized
-unsplittable bodies can hit parser limits.
+Extended splitting normally requires at least 2,400 tokens in the
+function and a region covering at least half of it. An `if` chain
+directly inside a braced `for` loop can qualify at 1,200 tokens if
+the function contains no `switch` and the chain covers at least half
+the function. Simple `switch` regions have a separate 650-token minimum.
+Kernel-model code, inline assembly, packing pragmas, computed jumps,
+`__builtin_constant_p` and other unsupported constructs stay on the
+conservative path. Oversized unsplittable bodies can hit parser limits.
 The type walker falls back to the ABI memory class when an aggregate
 exceeds its traversal limit. Interoperability beyond that limit is
 untested. The host linker can warn about unused declarations such as

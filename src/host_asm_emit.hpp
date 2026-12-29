@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <atomic>
@@ -753,22 +754,78 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
     return out;
 }
 
-// Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
-static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
-    static std::atomic<uint32_t> seq_gen{0};
-    uint32_t seq = seq_gen.fetch_add(1);
-    pid_t pid = getpid();
-    bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
+namespace detail {
 
-    char opath[128];
-    snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
+static inline bool make_private_temp_dir(
+    const char* primary_base, const char* fallback_base, std::string& out_dir)
+{
+    auto try_base = [&](const char* base) -> bool {
+        if (!base || !base[0]) return false;
+        std::string tmpl(base);
+        if (tmpl.back() != '/') tmpl.push_back('/');
+        tmpl.append("gpucc_as_XXXXXX");
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        if (!mkdtemp(buf.data())) return false;
+        out_dir.assign(buf.data());
+        return true;
+    };
+    return try_base(primary_base) || try_base(fallback_base);
+}
+
+struct TempObjDirGuard {
+    std::string dir;
+    std::string obj_path;
+
+    ~TempObjDirGuard() {
+        if (!obj_path.empty()) unlink(obj_path.c_str());
+        if (!dir.empty()) rmdir(dir.c_str());
+    }
+};
+
+static inline bool assemble_gas_to_obj_in_dir(
+    const std::string& asm_src,
+    uint32_t uid,
+    std::vector<uint8_t>& out_obj,
+    const char* primary_tmp_dir,
+    const char* fallback_tmp_dir)
+{
+    bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
 
     if (keep_s) {
         char spath[128];
-        snprintf(spath, sizeof(spath), "/tmp/gpucc_as_%d_%u_%u.s", (int)pid, uid, seq);
-        FILE* fp = fopen(spath, "wb");
-        if (fp) { fwrite(asm_src.data(), 1, asm_src.size(), fp); fclose(fp); }
+        snprintf(spath, sizeof(spath), "/tmp/gpucc_as_%u_XXXXXX.s", uid);
+        int sfd = mkstemps(spath, 2);
+        if (sfd >= 0) {
+            const char* sptr = asm_src.data();
+            size_t srem = asm_src.size();
+            while (srem > 0) {
+                ssize_t nw = write(sfd, sptr, srem);
+                if (nw < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (nw == 0) break;
+                sptr += nw;
+                srem -= (size_t)nw;
+            }
+            int close_rc = close(sfd);
+            if (srem == 0 && close_rc == 0) {
+                fprintf(stderr, "gpucc: kept assembly for uid=%u at %s\n", uid, spath);
+            } else {
+                unlink(spath);
+                fprintf(stderr, "gpucc: warning: failed to save assembly for uid=%u at %s\n", uid, spath);
+            }
+        } else {
+            fprintf(stderr, "gpucc: warning: failed to create kept assembly file for uid=%u\n", uid);
+        }
     }
+
+    TempObjDirGuard tmp;
+    if (!make_private_temp_dir(primary_tmp_dir, fallback_tmp_dir, tmp.dir)) {
+        return false;
+    }
+    tmp.obj_path = tmp.dir + "/out.o";
 
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) != 0) return false;
@@ -779,7 +836,14 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     posix_spawn_file_actions_addclose(&fa, pfd[0]);
     posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
-    char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
+    char* argv[] = {
+        const_cast<char*>("as"),
+        const_cast<char*>("--64"),
+        const_cast<char*>("-o"),
+        const_cast<char*>(tmp.obj_path.c_str()),
+        const_cast<char*>("--"),
+        nullptr
+    };
     pid_t cpid = -1;
     int rc = posix_spawn(&cpid, "/usr/bin/as", &fa, nullptr, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
@@ -795,35 +859,55 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     size_t rem = asm_src.size();
     while (rem > 0) {
         ssize_t nw = write(pfd[1], ptr, rem);
-        if (nw <= 0) break;
+        if (nw < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (nw == 0) break;
         ptr += nw; rem -= (size_t)nw;
     }
     close(pfd[1]);
 
     int status = 0;
-    waitpid(cpid, &status, 0);
+    while (waitpid(cpid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "gpucc: /usr/bin/as failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect)\n",
                 WEXITSTATUS(status), uid);
-        unlink(opath);
         return false;
     }
 
-    int fd = open(opath, O_RDONLY);
-    if (fd < 0) { unlink(opath); return false; }
-    off_t sz = lseek(fd, 0, SEEK_END);
-    lseek(fd, 0, SEEK_SET);
-    out_obj.resize((size_t)(sz > 0 ? sz : 0));
+    int fd = open(tmp.obj_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    out_obj.resize((size_t)(st.st_size > 0 ? st.st_size : 0));
     size_t got = 0;
-    while (sz > 0 && got < (size_t)sz) {
-        ssize_t nr = read(fd, out_obj.data() + got, (size_t)sz - got);
-        if (nr <= 0) break;
+    while (st.st_size > 0 && got < (size_t)st.st_size) {
+        ssize_t nr = read(fd, out_obj.data() + got, (size_t)st.st_size - got);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            out_obj.clear();
+            return false;
+        }
+        if (nr == 0) break;
         got += (size_t)nr;
     }
     out_obj.resize(got);
     close(fd);
-    unlink(opath);
     return true;
+}
+
+} // namespace detail
+
+// Fast posix_spawn + pipe stdin + private /dev/shm tmpfs driver (eliminates CUDA UVA fork() & predictable temp paths)
+static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
+    return detail::assemble_gas_to_obj_in_dir(asm_src, uid, out_obj, "/dev/shm", "/tmp");
 }
 
 // ============================================================
