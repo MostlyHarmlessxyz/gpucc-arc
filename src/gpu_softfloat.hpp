@@ -246,11 +246,13 @@ struct Big {
             while (i > 0 && limb[i] == b.limb[i]) --i;
             if (limb[i] < b.limb[i]) return false;
         }
-        uint64_t borrow = 0;
+        // Propagate the borrow in limb width. Extracting bit 63 of a
+        // widened subtraction miscompiles in unoptimized Xe device code.
+        uint32_t borrow = 0;
         for (int i = 0; i < n; ++i) {
-            uint64_t t = uint64_t(limb[i]) - (i < b.n ? b.limb[i] : 0) - borrow;
-            limb[i] = uint32_t(t);
-            borrow = t >> 63;
+            uint32_t x = limb[i], y = i < b.n ? b.limb[i] : 0u;
+            limb[i] = x - y - borrow;
+            borrow = x < y || (x == y && borrow);
         }
         while (n > 1 && !limb[n - 1]) --n;
         return true;

@@ -11,6 +11,8 @@ SYCL_FLAGS := -std=c++17 -O2 -fsycl -fsycl-device-code-split=per_source
 ifeq ($(SYCL_MODE),aot)
 SYCL_FLAGS += -fsycl-targets=spir64_gen
 SYCL_LINK := -Xs "-device acm-g10"
+# Cache AOT images for reuse by the compiler and standalone stage tests.
+IMAGE := .image
 else ifeq ($(SYCL_MODE),jit)
 SYCL_FLAGS += -fsycl-targets=spir64
 else
@@ -34,9 +36,12 @@ else
 $(error BACKEND must be sycl or cuda)
 endif
 
-OBJS := $(addprefix $(OBJDIR)/,frontend.o main.o)
+OBJS := $(addprefix $(OBJDIR)/,frontend$(IMAGE).o main.o)
 ifeq ($(BACKEND),cuda)
 OBJS += $(addprefix $(OBJDIR)/,arch_abc.o arch_d.o)
+else
+DEVICE_UNITS := sycl_decl sycl_parse sycl_lower sycl_elf sycl_assembly sycl_abc
+OBJS += $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,$(DEVICE_UNITS)) sycl_backend.o)
 endif
 
 all: build/gpucc build/gpucc-client
@@ -63,7 +68,7 @@ $(OBJDIR)/test_%.o: tests/test_%.cu Makefile | $(OBJDIR)
 $(OBJDIR)/test_%: $(OBJDIR)/test_%.o
 	$(GPU_CXX) $(GPU_LINK) $^ -o $@
 
-$(OBJDIR)/test_frontend: $(OBJDIR)/test_frontend.o $(OBJDIR)/frontend.o
+$(OBJDIR)/test_frontend: $(OBJDIR)/test_frontend.o $(OBJDIR)/frontend$(IMAGE).o
 	$(GPU_CXX) $(GPU_LINK) $^ -o $@
 
 test-frontend: $(OBJDIR)/test_frontend
@@ -84,6 +89,9 @@ test-index: $(OBJDIR)/test_struct_index
 .PHONY: test-lexer test-index test-frontend
 
 ifeq ($(BACKEND),sycl)
+$(OBJDIR)/%.image.o: $(OBJDIR)/%.o
+	$(GPU_CXX) $(GPU_LINK) -r $< -o $@
+
 PARSERS := $(OBJDIR)/generated
 PARSER_SRC := gpu_decl_pass.cuh gpu_func_codegen.cuh gpu_parse_lean.cuh
 PARSER_DEPS := $(PARSER_SRC) gpu_ir.cuh gpu_types.cuh gpu_x86_enc.cuh gpu_parser_stack.hpp \
@@ -92,15 +100,30 @@ $(addprefix $(PARSERS)/,$(PARSER_SRC)) &: scripts/lower_device_recursion.py $(ad
 	uv run --no-project python -B $< --out $(PARSERS)
 
 $(OBJDIR)/sycl_decl.o: $(PARSERS)/gpu_decl_pass.cuh
-$(OBJDIR)/sycl_decl.o: GPU_COMPILE += -I$(PARSERS) -Isrc
+$(OBJDIR)/sycl_parse.o: $(PARSERS)/gpu_func_codegen.cuh $(PARSERS)/gpu_parse_lean.cuh
+$(OBJDIR)/sycl_abc.o: $(PARSERS)/gpu_func_codegen.cuh
+$(OBJDIR)/sycl_decl.o $(OBJDIR)/sycl_parse.o $(OBJDIR)/sycl_abc.o: GPU_COMPILE += -I$(PARSERS) -Isrc
+CODEGEN := $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,frontend sycl_decl sycl_parse sycl_lower))
 
-$(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend.o $(OBJDIR)/sycl_decl.o
+$(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend$(IMAGE).o $(OBJDIR)/sycl_decl$(IMAGE).o
 	$(GPU_CXX) $(GPU_LINK) $^ -o $@
 
 test-decl: $(OBJDIR)/test_decl
 	$<
 
-.PHONY: test-decl
+$(OBJDIR)/test_codegen: $(OBJDIR)/test_codegen.o $(CODEGEN)
+	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+
+$(OBJDIR)/test_elf: $(OBJDIR)/test_elf.o $(OBJDIR)/sycl_elf$(IMAGE).o
+	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+
+test-elf: $(OBJDIR)/test_elf
+	$<
+
+test-codegen: $(OBJDIR)/test_codegen
+	$<
+
+.PHONY: test-decl test-codegen test-elf
 
 $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -Isrc -MMD -MP -c $< -o $@
@@ -108,15 +131,15 @@ $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
 test-vfs: $(OBJDIR)/test_vfs
 	$<
 
-INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach)
+INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach ir post_ir)
 test-infra: $(INFRA_TESTS)
 	@set -e; for t in $^; do echo "==> $$t"; "$$t"; done
 
 test-softfloat: $(OBJDIR)/test_softfloat
 	$<
 
-test-sycl-stages: test-infra test-softfloat test-vfs test-preprocess test-lexer test-index
-test: test-sycl-stages
+test-sycl-stages: test-infra test-softfloat test-vfs test-preprocess test-lexer test-index test-frontend test-decl test-codegen test-elf
+test: test-infra test-softfloat test-vfs test-preprocess test-lexer test-index
 .PHONY: test-infra test-softfloat test-vfs test-sycl-stages
 endif
 

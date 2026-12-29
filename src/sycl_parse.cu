@@ -210,6 +210,7 @@ void reject(const FuncJob& job, const Failure& failure) {
         case bad_ir: throw MemoryError(msg + " exhausted IR storage");
         case FC_ERR_CAPACITY: throw MemoryError(msg + " exhausted a function parser table");
         case FC_ERR_DEPTH: throw MemoryError(msg + " exceeded the parser depth limit");
+        case FC_ERR_JUMP: throw std::runtime_error(msg + " unresolved jump target");
         case bad_cursor: throw std::runtime_error(msg + " incomplete function parse");
         case bad_target: throw std::runtime_error(msg + " unresolved IR branch");
         case bad_delimiter: throw std::runtime_error(msg + " unmatched delimiter");

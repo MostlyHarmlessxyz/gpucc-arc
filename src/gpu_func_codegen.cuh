@@ -15,6 +15,7 @@
 
 static constexpr int32_t FC_ERR_CAPACITY = -96;
 static constexpr int32_t FC_ERR_DEPTH    = -97;
+static constexpr int32_t FC_ERR_JUMP     = -100;
 
 static constexpr uint32_t FC_MAX_LOCALS   = 2048;
 static constexpr uint32_t FC_MAX_SCOPES   = 64;
@@ -8225,17 +8226,26 @@ struct FuncCompilerT {
         gen_stmt(0);
 
         // Patch all goto statements to their target labels (scoped by inline_id so multiple inlined helpers don't collide!)
+        bool unpatched = num_breaks != 0 || num_conts != 0;
         for (uint32_t g = 0; g < num_gotos; g++) {
             const GotoPatch& gp = sc->gotos[g];
+            bool resolved = false;
             for (uint32_t l = 0; l < num_labels; l++) {
                 const LabelRec& lr = sc->labels[l];
                 if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
                     dev_streq(tu_str_ptr(*env, cur.ts->d_src, lr.off), lr.len, tu_str_ptr(*env, cur.ts->d_src, gp.off), gp.len)) {
                     a.patch_branch(gp.jmp_disp_at, lr.code_pos);
+                    resolved = true;
                     break;
                 }
             }
+            if (!resolved) unpatched = true;
         }
+#ifdef GPUCC_ARCH_D_ONLY
+        // A skeleton may jump into a chunk. Stitching resolves those labels.
+        if (par_desc) unpatched = false;
+#endif
+        if (unpatched && !err_code) err_code = FC_ERR_JUMP;
 
         // Epilogue (all return statements jump here!)
         uint32_t epi_pos = a.pos;

@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -100,17 +101,6 @@ static inline void make_obj_names(
 }
 
 static void print_usage(FILE* fp) {
-#ifdef GPUCC_SYCL
-    fprintf(fp,
-        "Usage: gpucc -E [options] file.c [file2.c ...]\n"
-        "  -E                     Preprocess on the Intel Arc A750\n"
-        "  -o <file>              Output for a single source (default stdout)\n"
-        "  -I<dir>, -isystem <d>  Add header search path\n"
-        "  -D<name[=val]>         Define a preprocessor macro\n"
-        "  -include <header>      Force-include a header\n"
-        "  --batch-size <N>       Maximum translation units per wave\n"
-        "  --profile              Print timings and peak device allocation\n");
-#else
     fprintf(fp,
         "Usage: gpucc [options] file1.c [file2.c ...] [@filelist.txt]\n"
         "\n"
@@ -135,7 +125,6 @@ static void print_usage(FILE* fp) {
         "  --daemon-stop          Stop running daemon\n"
         "  --daemon-sock <path>   Custom Unix socket path for daemon\n"
     );
-#endif
 }
 
 static bool has_suffix(const std::string& s, const char* suf) {
@@ -155,7 +144,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
         else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
-        else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
+        else if (a == "--batch-size") {
+            if (++i == argc) return false;
+            char* end = nullptr;
+            unsigned long n = strtoul(argv[i], &end, 10);
+            if (argv[i][0] == '-' || !n || *end || n > UINT32_MAX) {
+                fprintf(stderr, "gpucc: invalid batch size %s\n", argv[i]);
+                return false;
+            }
+            opt.batch_size = uint32_t(n);
+        }
         else if (a == "--profile") { opt.profile = true; }
         else if (a == "--arch=A" || a == "--arch=a") { opt.arch = ARCH_A_TU_THREAD; }
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
@@ -196,8 +194,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     return !opt.inputs.empty();
 }
 
-// -E runs the GPU preprocessor independently of the lexer and backend.
-// A failed wave is never written. Retry smaller batches against the same VFS.
+static void write_preprocessed(const std::string& dest, const std::vector<char>& bytes);
+
+// Keep one input image when possible. If it crowds out a single TU, rebuild
+// the image for each remaining batch without replaying any published bytes.
 static int preprocess_only(const CliOpts& opt) {
     if (!opt.emit_archive.empty() || !opt.out_dir.empty() || !opt.link_inputs.empty() ||
         (opt.inputs.size() > 1 && !opt.out_file.empty() && opt.out_file != "-")) {
@@ -205,47 +205,71 @@ static int preprocess_only(const CliOpts& opt) {
         return 1;
     }
     using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
     auto start = Clock::now();
     GpuVfs vfs{};
     try {
-        HostVfsBuilder builder;
-        auto ids = builder.build_host(opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
-                                      opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11);
-        if (ids.size() != opt.inputs.size()) return 1;
-        auto built = Clock::now();
 #ifdef GPUCC_SYCL
         (void)gpu::queue();
 #else
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
 #endif
-        auto initialized = Clock::now();
-        builder.upload_to_gpu(vfs);
-        auto uploaded = Clock::now();
-
+        const double init_ms = Ms(Clock::now() - start).count();
+        double host_ms = 0, upload_ms = 0;
         double device_ms = 0;
         size_t batches = 0, total = 0;
         uint32_t limit = opt.batch_size;
+        bool local_vfs = false;
+        std::vector<int32_t> ids;
         std::vector<char> data;
-        for (size_t first = 0; first < ids.size();) {
-            uint32_t count = std::min<size_t>(limit, ids.size() - first);
+        for (size_t first = 0; first < opt.inputs.size();) {
+            uint32_t count = std::min<size_t>(limit, opt.inputs.size() - first);
             double ms = 0;
             try {
-                gpu_preprocess_batch(vfs, ids.data() + first, count, data, ms);
+                if (local_vfs || !vfs.d_data) {
+                    if (vfs.d_data) {
+                        gpu_frontend_release_cache();
+                        HostVfsBuilder::free_gpu(vfs);
+                    }
+                    auto begin = Clock::now();
+                    std::vector<std::string> subset;
+                    if (local_vfs)
+                        subset.assign(opt.inputs.begin() + first, opt.inputs.begin() + first + count);
+                    const auto& sources = local_vfs ? subset : opt.inputs;
+                    HostVfsBuilder builder;
+                    try {
+                        ids = builder.build_host(sources, opt.inc_dirs, opt.builtin_inc, opt.defines,
+                                                 opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11);
+                    } catch (const std::overflow_error& e) {
+                        // Several inputs can exceed the VFS offset range even
+                        // though each file is individually representable.
+                        if (sources.size() == 1) throw;
+                        throw gpu::MemoryError(e.what());
+                    }
+                    if (ids.size() != sources.size()) return 1;
+                    auto built = Clock::now();
+                    host_ms += Ms(built - begin).count();
+                    builder.upload_to_gpu(vfs);
+                    upload_ms += Ms(Clock::now() - built).count();
+                }
+                gpu_preprocess_batch(vfs, ids.data() + (local_vfs ? 0 : first), count, data, ms);
             } catch (const gpu::MemoryError& error) {
                 gpu_frontend_release_cache();
-                if (count == 1)
+                if (!local_vfs && opt.inputs.size() > 1 && (!vfs.d_data || count == 1)) {
+                    local_vfs = true;
+                    if (count == opt.inputs.size()) limit = count / 2;
+                } else if (count > 1) {
+                    limit = count / 2;
+                } else {
                     throw gpu::MemoryError(opt.inputs[first] + " cannot fit a single TU: " + error.what());
-                limit = count / 2;
+                }
                 continue;
             }
             if (data.empty() || data.back() || std::count(data.begin(), data.end(), '\0') != count)
                 throw std::runtime_error("preprocessor returned invalid TU boundaries");
             data.erase(std::remove(data.begin(), data.end(), '\0'), data.end());
             if (!opt.out_file.empty() && opt.out_file != "-") {
-                std::ofstream out(opt.out_file, std::ios::binary);
-                out.write(data.data(), data.size());
-                out.close();
-                if (!out) throw std::runtime_error("cannot write " + opt.out_file);
+                write_preprocessed(opt.out_file, data);
             } else if (fwrite(data.data(), 1, data.size(), stdout) != data.size() || fflush(stdout)) {
                 throw std::runtime_error("cannot write preprocessed source");
             }
@@ -255,12 +279,11 @@ static int preprocess_only(const CliOpts& opt) {
             total += data.size();
         }
         if (opt.profile) {
-            using Ms = std::chrono::duration<double, std::milli>;
             fprintf(stderr, "gpucc: %zu TUs in %zu batches, %zu bytes\n"
                     "  Host VFS %.3f ms, GPU init %.3f ms, H2D %.3f ms\n"
                     "  GPU preprocess %.3f ms, total wall %.3f ms\n",
-                    ids.size(), batches, total, Ms(built - start).count(), Ms(initialized - built).count(),
-                    Ms(uploaded - initialized).count(), device_ms, Ms(Clock::now() - start).count());
+                    opt.inputs.size(), batches, total, host_ms, init_ms, upload_ms, device_ms,
+                    Ms(Clock::now() - start).count());
 #ifdef GPUCC_SYCL
             fprintf(stderr, "  %s, peak device USM %zu bytes\n", gpu::caps().name.c_str(),
                     gpu::memory_budget().peak_bytes);
@@ -277,7 +300,20 @@ static int preprocess_only(const CliOpts& opt) {
     return 0;
 }
 
-#ifndef GPUCC_SYCL
+#ifdef GPUCC_SYCL
+struct WaveStorage {
+    TokenStreamSoA ts{};
+    gpu::DeviceBuffer<TuDesc> tus;
+    gpu::DeviceBuffer<int8_t> pch_ids;
+
+    void release() {
+        gpu_release_stream(ts);
+        tus.release();
+        pch_ids.release();
+    }
+};
+#endif
+
 // ============================================================
 // Persistent GPU + Host State for Resident Daemon Mode
 // ============================================================
@@ -289,6 +325,9 @@ struct DaemonState {
     uint64_t          cached_pch_sig_lo = 0;
     uint64_t          cached_pch_sig_hi = 0;
     bool              cached_pch_valid = false;
+#ifdef GPUCC_SYCL
+    WaveStorage wave;
+#else
     TokenStreamSoA    ts{};
     TuDesc*           d_tus = nullptr;
     size_t            d_tus_cap = 0;
@@ -297,6 +336,7 @@ struct DaemonState {
     uint8_t*          h_pinned[2] = {nullptr, nullptr};
     size_t            h_pinned_cap = 0;
     size_t            last_big_tus = 0;
+#endif
 
     void invalidate_vram_caches() {
         vfs_snap.invalidate();
@@ -308,6 +348,9 @@ struct DaemonState {
     }
 
     void init_once() {
+#ifdef GPUCC_SYCL
+        (void)gpu::queue();
+#else
         cudaFree(0);
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
         (void)gpu_dev_info();
@@ -317,10 +360,20 @@ struct DaemonState {
         CUDA_CHECK(cudaMallocHost(&h_pinned[1], h_pinned_cap));
         // Pre-allocate pinned host upload buffer (64MB) for 24 GB/s VFS H2D!
         vfs_cache.ensure_pinned_upload(64ULL * 1024 * 1024);
+#endif
         // Pre-warm host VFS thread pool
         global_vfs_pool().parallel_for(16, [](size_t){}, 1);
     }
 
+#ifdef GPUCC_SYCL
+    void discard_gpu_state() {
+        invalidate_vram_caches();
+        gpu_frontend_release_cache();
+        gpu_arch_d_release_pool();
+        wave.release();
+        vfs_slab.release();
+    }
+#else
     void release_big_gpu_pools_if_low_vram(size_t num_tus) {
         if (num_tus < 256 && last_big_tus < 256) return;
         size_t free_b = 0, total_b = 0;
@@ -364,6 +417,7 @@ struct DaemonState {
         }
         return d_tu_pch_id;
     }
+#endif
 };
 
 struct WriteJob {
@@ -407,11 +461,11 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
         size_t sz = j.tu_size[i], done = 0;
         while (done < sz) {
             ssize_t w = ::write(fd, p + done, sz - done);
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) { ::close(fd); return false; }
             done += (size_t)w;
         }
-        ::close(fd);
-        return true;
+        return ::close(fd) == 0;
     };
     size_t n = j.sink.paths.size();
     if (n <= 2) {
@@ -458,6 +512,7 @@ struct PendingOutputs {
     std::vector<std::pair<std::string, std::string>> files;
 
     void stage(std::string& path, std::string* relative = nullptr) {
+        if (path == "/dev/null") return;
         auto parent = fs::path(path).parent_path();
         auto& dir = dirs[parent.string()];
         if (dir.empty()) {
@@ -474,15 +529,51 @@ struct PendingOutputs {
 
     void cleanup() {
         for (const auto& file : files) ::unlink(file.first.c_str());
+        files.clear();
         for (const auto& dir : dirs) if (!dir.second.empty()) ::rmdir(dir.second.c_str());
         dirs.clear();
     }
 
-    void publish() {
-        for (const auto& file : files) {
-            if (::rename(file.first.c_str(), file.second.c_str()) != 0)
-                throw std::runtime_error("failed to publish " + file.second + ": " + strerror(errno));
+    void publish(bool allow_empty = false) {
+        // Back up existing files before the first rename. A publication error
+        // must not expose a mixture of old and newly compiled objects.
+        std::vector<std::string> backups(files.size());
+        size_t published = 0;
+        try {
+            for (size_t i = 0; i < files.size(); ++i) {
+                const auto& [staged, dest] = files[i];
+                struct stat st{};
+                if (::stat(staged.c_str(), &st) || !S_ISREG(st.st_mode) || (!allow_empty && !st.st_size))
+                    throw std::runtime_error("missing or empty output " + dest);
+                if (::lstat(dest.c_str(), &st)) {
+                    if (errno == ENOENT) continue;
+                    throw std::runtime_error("cannot stat " + dest + ": " + strerror(errno));
+                }
+                if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
+                    throw std::runtime_error("cannot replace " + dest);
+                auto backup = staged + ".old";
+                if (::link(dest.c_str(), backup.c_str()))
+                    throw std::runtime_error("cannot preserve " + dest + ": " + strerror(errno));
+                backups[i] = std::move(backup);
+            }
+            for (const auto& file : files) {
+                if (::rename(file.first.c_str(), file.second.c_str()))
+                    throw std::runtime_error("failed to publish " + file.second + ": " + strerror(errno));
+                ++published;
+            }
+        } catch (...) {
+            for (size_t i = 0; i < files.size(); ++i) {
+                if (i >= published) {
+                    if (!backups[i].empty()) ::unlink(backups[i].c_str());
+                    continue;
+                }
+                const auto& dest = files[i].second;
+                int rc = backups[i].empty() ? ::unlink(dest.c_str()) : ::rename(backups[i].c_str(), dest.c_str());
+                if (rc) fprintf(stderr, "gpucc: failed to restore %s: %s\n", dest.c_str(), strerror(errno));
+            }
+            throw;
         }
+        for (const auto& path : backups) if (!path.empty()) ::unlink(path.c_str());
         files.clear();
         cleanup(); // the fast cold path exits without running destructors
     }
@@ -490,36 +581,112 @@ struct PendingOutputs {
     ~PendingOutputs() { cleanup(); }
 };
 
+static void write_preprocessed(const std::string& dest, const std::vector<char>& bytes) {
+    PendingOutputs output;
+    std::string path = dest;
+    output.stage(path);
+    std::ofstream out(path, std::ios::binary);
+    if (!bytes.empty()) out.write(bytes.data(), bytes.size());
+    out.close();
+    if (!out) throw std::runtime_error("cannot write " + dest);
+    output.publish(true);
+}
+
+// GNU ar allows a single extended-name table. Appending a fresh table
+// for every wave aliases later long names to offsets in the first table.
+// Map staged objects only when long names require one final archive write.
+static void pack_long_names(const std::string& path, const std::vector<std::string>& names,
+                            const std::vector<std::string>& paths) {
+    struct Mappings {
+        std::vector<const uint8_t*> data;
+        std::vector<size_t> sizes;
+        ~Mappings() {
+            for (size_t i = 0; i < data.size(); ++i)
+                if (data[i]) ::munmap(const_cast<uint8_t*>(data[i]), sizes[i]);
+        }
+    } files;
+    files.data.resize(paths.size());
+    files.sizes.resize(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        int fd = ::open(paths[i].c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("cannot open staged member " + names[i]);
+        struct stat st{};
+        void* ptr = MAP_FAILED;
+        if (!::fstat(fd, &st) && st.st_size > 0)
+            ptr = ::mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (ptr == MAP_FAILED) throw std::runtime_error("cannot map staged member " + names[i]);
+        files.data[i] = static_cast<const uint8_t*>(ptr);
+        files.sizes[i] = st.st_size;
+    }
+    if (!write_gnu_ar_archive(path, names, files.data, files.sizes))
+        throw std::runtime_error("failed to write archive " + path);
+}
+
 // Own only per-request storage. Daemon buffers survive failed requests.
 struct CompileRequest {
     DaemonState* daemon;
-    PendingOutputs pending;
+    PendingOutputs pending, archive_members;
     int out_dir_fd = -1;
-    std::thread cuda_init_thr, bg_pin_thr, bg_reg_thr, writer_thr;
+#ifndef GPUCC_SYCL
+    std::thread cuda_init_thr, bg_pin_thr, bg_reg_thr;
+#endif
+    std::thread writer_thr;
     bool writer_err = false;
     GpuVfs vfs{};
     GpuPchContext local_pch_ctx;
+#ifdef GPUCC_SYCL
+    WaveStorage local_wave;
+    WaveStorage& wave() { return daemon ? daemon->wave : local_wave; }
+
+    // This never frees the active input slab. Its offsets remain valid on
+    // a same-input retry, but PCH preprocessing snapshots do not.
+    void drop_workspaces() {
+        if (daemon) daemon->invalidate_vram_caches();
+        gpu_release_multi_pch(local_pch_ctx);
+        gpu_frontend_release_cache();
+        gpu_arch_d_release_pool();
+        wave().release();
+    }
+
+    void drop_vfs() {
+        if (daemon) {
+            daemon->vfs_slab.release();
+            vfs = {};
+        } else {
+            HostVfsBuilder::free_gpu(vfs);
+        }
+    }
+#else
     TokenStreamSoA local_ts{};
     TuDesc* d_tus = nullptr;
     int8_t* d_tu_pch_id = nullptr;
     uint8_t* h_pinned[2] = {nullptr, nullptr};
     bool h_pinned_registered[2] = {false, false};
     size_t h_pinned_cap = 0;
+#endif
 
     explicit CompileRequest(DaemonState* state) : daemon(state) {}
 
+#ifndef GPUCC_SYCL
     void join_bg_pin() {
         if (bg_reg_thr.joinable()) bg_reg_thr.join();
         if (bg_pin_thr.joinable()) bg_pin_thr.join();
     }
 
-    ~CompileRequest() {
+#endif
+    ~CompileRequest() try {
+#ifndef GPUCC_SYCL
         if (cuda_init_thr.joinable()) cuda_init_thr.join();
-        if (writer_thr.joinable()) writer_thr.join();
         join_bg_pin();
+#endif
+        if (writer_thr.joinable()) writer_thr.join();
         if (out_dir_fd >= 0) ::close(out_dir_fd);
         gpu_release_multi_pch(local_pch_ctx);
         if (daemon) return;
+#ifdef GPUCC_SYCL
+        local_wave.release();
+#else
         if (local_ts.d_src) cudaFree(local_ts.d_src);
         if (local_ts.d_kind) {
             cudaFree(local_ts.d_kind); cudaFree(local_ts.d_off); cudaFree(local_ts.d_len); cudaFree(local_ts.d_val);
@@ -532,9 +699,13 @@ struct CompileRequest {
             if (h_pinned_registered[i]) cudaHostUnregister(h_pinned[i]);
             ::munmap(h_pinned[i], h_pinned_cap);
         }
+#endif
         gpu_arch_d_release_pool();
         gpu_frontend_release_cache();
         HostVfsBuilder::free_gpu(vfs);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "gpucc: cleanup failed: %s\n", e.what());
+        return;
     }
 
     template <typename F>
@@ -557,8 +728,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon, bool private_out
         return CompileRequest(daemon).run(opt, private_outdir);
     } catch (const std::exception& e) {
         if (daemon) {
+#ifdef GPUCC_SYCL
+            daemon->discard_gpu_state();
+#else
             daemon->invalidate_vram_caches();
             gpu_frontend_release_cache();
+#endif
         }
         fprintf(stderr, "gpucc: %s\n", e.what());
         return 1;
@@ -566,6 +741,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon, bool private_out
 }
 
 int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
+    auto wall_t0 = std::chrono::high_resolution_clock::now();
+#ifdef GPUCC_SYCL
+    unsigned retries = 0;
+#endif
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
         out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (out_dir_fd < 0) {
@@ -580,7 +759,13 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
     stem_counts.reserve(opt.inputs.size() * 2 + 16);
     for (const auto& p : opt.inputs) stem_counts[fast_stem(p)]++;
 
-    // Cold-start overlap: start CUDA context init in background thread IN PARALLEL with HostVfsBuilder!
+#ifdef GPUCC_SYCL
+    auto init_start = std::chrono::high_resolution_clock::now();
+    (void)gpu::queue();
+    const double init_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - init_start).count();
+#else
+    // Overlap CUDA startup with VFS discovery. Wall time includes both.
     if (!daemon) {
         cuda_init_thr = std::thread([]() {
             cudaFree(0);
@@ -589,7 +774,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         });
     }
 
-    auto wall_t0 = std::chrono::high_resolution_clock::now();
+#endif
     CompileProfile tot{};
     tot.total_tus = (uint32_t)opt.inputs.size();
 
@@ -602,7 +787,11 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
     bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = 0u;
     if (enable_pch) {
+#ifdef GPUCC_SYCL
+        bool high_vram = gpu::caps().vram_bytes >= (20ULL << 30);
+#else
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
+#endif
         size_t n_in = opt.inputs.size();
         if (n_in >= 400)      max_pchs = high_vram ? 20u : 12u;
         else if (n_in >= 128) max_pchs = 8u;
@@ -615,7 +804,9 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
 
     std::string env_key, req_key;
     if (daemon) {
+#ifndef GPUCC_SYCL
         daemon->release_big_gpu_pools_if_low_vram(opt.inputs.size());
+#endif
         char cwdbuf[4096];
         std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
         env_key.reserve(1024);
@@ -640,6 +831,9 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
     std::vector<int32_t> all_tu_fids;
     std::vector<uint64_t> tu_tail_weights;
     bool vfs_tier1_hit = false;
+#ifdef GPUCC_SYCL
+    bool local_vfs = false;
+#endif
     uint64_t cur_pch_sig_lo = 0, cur_pch_sig_hi = 0;
     bool have_tracking = false;
     std::vector<VfsTrackedFile> tracked_files;
@@ -672,13 +866,9 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             vfs_b.compute_tu_tail_weights(all_tu_fids, tu_tail_weights);
         }
 
-        // Join background CUDA init thread right before H2D upload!
-        if (cuda_init_thr.joinable()) {
-            cuda_init_thr.join();
-            // Reset wall_t0 to post-CUDA-init (matches baseline wall definition; proc_wall captures true cold start!)
-            wall_t0 = std::chrono::high_resolution_clock::now();
-            t0 = wall_t0;
-        }
+#ifndef GPUCC_SYCL
+        if (cuda_init_thr.joinable()) cuda_init_thr.join();
+#endif
 
         // Phase 0B: Single-Slab Bulk H2D Upload
         if (daemon) {
@@ -686,7 +876,21 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             have_tracking = vfs_b.collect_tracking_and_pch_sig(
                 env_key, pch_plan, tracked_files, tracked_dirs, cur_pch_sig_lo, cur_pch_sig_hi);
         }
+#ifdef GPUCC_SYCL
+        try {
+            vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+        } catch (const gpu::MemoryError&) {
+            ++retries;
+            drop_workspaces();
+            drop_vfs();
+            // An oversized input image is rebuilt per wave using real file
+            // IDs from that wave. PCH IDs belong to the original image.
+            local_vfs = true;
+            have_tracking = enable_pch = false;
+        }
+#else
         vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+#endif
         if (daemon && have_tracking) {
             daemon->vfs_snap.req_key           = req_key;
             daemon->vfs_snap.tracked_files     = std::move(tracked_files);
@@ -704,7 +908,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
     tot.host_vfs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     uint32_t total_tus = (uint32_t)all_tu_fids.size();
-    uint32_t num_waves = (total_tus + opt.batch_size - 1) / opt.batch_size;
+    uint32_t num_waves = 1 + (total_tus - 1) / opt.batch_size;
     const char* arch_name = (opt.arch == ARCH_A_TU_THREAD) ? "A" :
                             (opt.arch == ARCH_B_TU_WARP)   ? "B" :
                             (opt.arch == ARCH_C_FUNC_DIRECT) ? "C" : "D";
@@ -715,7 +919,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
     // TUs across Waves 0..W-2 (balanced VRAM & GPU load), preserving exact original `gidx` filenames!
     std::vector<uint32_t> wave_order(total_tus);
     for (uint32_t i = 0; i < total_tus; i++) wave_order[i] = i;
-    if (num_waves > 1 && !getenv("GPUCC_NO_TAIL_SCHED") && tu_tail_weights.size() == total_tus) {
+    if (num_waves > 1 && opt.emit_archive.empty() && !getenv("GPUCC_NO_TAIL_SCHED") && tu_tail_weights.size() == total_tus) {
         std::vector<uint32_t> sorted_idx(total_tus);
         for (uint32_t i = 0; i < total_tus; i++) sorted_idx[i] = i;
         std::sort(sorted_idx.begin(), sorted_idx.end(), [&](uint32_t a, uint32_t b) {
@@ -752,9 +956,21 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
     }
 
+    std::unordered_set<std::string> destinations;
+    for (const auto& name : opt.emit_archive.empty() ? all_out_paths : all_rel_names) {
+        if (!destinations.insert(name).second)
+            throw std::runtime_error("duplicate output name " + name);
+    }
     std::string archive_path = opt.emit_archive;
-    const bool precreate = out_dir_fd >= 0 && total_tus >= 32;
-    if (!private_outdir && (num_waves > 1 || precreate)) {
+    const bool pack_once = !archive_path.empty() && archive_path != "/dev/null" && std::any_of(
+        all_rel_names.begin(), all_rel_names.end(), [](const auto& name) { return name.size() > 15; });
+    if (pack_once) {
+        for (auto& member : all_out_paths) {
+            member = archive_path;
+            archive_members.stage(member);
+        }
+    }
+    if (!private_outdir) {
         if (!archive_path.empty()) {
             pending.stage(archive_path); // archive member names stay unchanged
         } else {
@@ -763,6 +979,8 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
     }
 
+#ifndef GPUCC_SYCL
+    const bool precreate = out_dir_fd >= 0 && total_tus >= 32;
     // Background --outdir 0-byte Pre-Creator:
     // On overlayfs/ext4, O_CREAT+O_TRUNC for 1,891 files takes ~120ms serially on dir inode lock,
     // while O_WRONLY into already-created 0-byte files scales to 16 threads in ~14ms!
@@ -879,69 +1097,151 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         // Start pure-CPU THP pre-fault immediately (overlaps with PCH + PP -> 0ms critical path!)
         launch_bg_pin();
     }
+#endif
     const GpuPchContext* active_pch = nullptr;
     double pch_build_ms = 0.0;
-    if (enable_pch && !pch_plan.synth_fids.empty()) {
-        if (daemon && (vfs_tier1_hit || have_tracking)) {
-            bool pch_sig_match = daemon->cached_pch_valid &&
-                                 daemon->cached_pch.num_pchs == pch_plan.synth_fids.size() &&
-                                 daemon->cached_pch_sig_lo == cur_pch_sig_lo &&
-                                 daemon->cached_pch_sig_hi == cur_pch_sig_hi;
-            if (vfs_tier1_hit && pch_sig_match) {
-                // Tier-1 HIT: VFS + Pass0 + C.pch_states + GpuPchContext ALL hot in VRAM -> 0.00ms!
-                active_pch = &daemon->cached_pch;
-                pch_build_ms = 0.0;
-                if (getenv("GPUCC_TRACE")) {
-                    fprintf(stderr, "[TRACE-PCH] Daemon Tier-1 VRAM PCH cache HIT (%u PCHs, 0.00ms!)\n", active_pch->num_pchs);
-                    fflush(stderr);
-                }
-            } else if (pch_sig_match) {
-                // Tier-2 HIT (.c files edited, PCH headers unchanged!):
-                // Reuse GpuPchContext (skip PCH Pass2/Lex/Idx/Decl!) and refresh Pass0 + PCH Pass1 states only!
-                gpu_pp_refresh_pch_states(vfs, pch_plan.synth_fids, pch_build_ms);
-                active_pch = &daemon->cached_pch;
-                if (getenv("GPUCC_TRACE")) {
-                    fprintf(stderr, "[TRACE-PCH] Daemon Tier-2 VRAM PCH cache HIT (%u PCHs, refresh=%.2fms!)\n",
-                            active_pch->num_pchs, pch_build_ms);
-                    fflush(stderr);
+    auto prepare_pch = [&] {
+        if (enable_pch && !pch_plan.synth_fids.empty()) {
+            if (daemon && (vfs_tier1_hit || have_tracking)) {
+                bool pch_sig_match = daemon->cached_pch_valid &&
+                                     daemon->cached_pch.num_pchs == pch_plan.synth_fids.size() &&
+                                     daemon->cached_pch_sig_lo == cur_pch_sig_lo &&
+                                     daemon->cached_pch_sig_hi == cur_pch_sig_hi;
+                if (vfs_tier1_hit && pch_sig_match) {
+                    // Tier-1 HIT: VFS + Pass0 + C.pch_states + GpuPchContext ALL hot in VRAM -> 0.00ms!
+                    active_pch = &daemon->cached_pch;
+                    pch_build_ms = 0.0;
+                    if (getenv("GPUCC_TRACE")) {
+                        fprintf(stderr, "[TRACE-PCH] Daemon Tier-1 VRAM PCH cache HIT (%u PCHs, 0.00ms!)\n", active_pch->num_pchs);
+                        fflush(stderr);
+                    }
+                } else if (pch_sig_match) {
+                    // Tier-2 HIT (.c files edited, PCH headers unchanged!):
+                    // Reuse GpuPchContext (skip PCH Pass2/Lex/Idx/Decl!) and refresh Pass0 + PCH Pass1 states only!
+                    gpu_pp_refresh_pch_states(vfs, pch_plan.synth_fids, pch_build_ms);
+                    active_pch = &daemon->cached_pch;
+                    if (getenv("GPUCC_TRACE")) {
+                        fprintf(stderr, "[TRACE-PCH] Daemon Tier-2 VRAM PCH cache HIT (%u PCHs, refresh=%.2fms!)\n",
+                                active_pch->num_pchs, pch_build_ms);
+                        fflush(stderr);
+                    }
+                } else {
+                    if (daemon->cached_pch_valid) {
+                        gpu_release_multi_pch(daemon->cached_pch);
+                        daemon->cached_pch_valid = false;
+                    }
+                    gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, daemon->cached_pch, pch_build_ms);
+                    daemon->cached_pch_sig_lo = cur_pch_sig_lo;
+                    daemon->cached_pch_sig_hi = cur_pch_sig_hi;
+                    daemon->cached_pch_valid  = (daemon->cached_pch.num_pchs > 0);
+                    if (daemon->cached_pch_valid) active_pch = &daemon->cached_pch;
                 }
             } else {
-                if (daemon->cached_pch_valid) {
-                    gpu_release_multi_pch(daemon->cached_pch);
-                    daemon->cached_pch_valid = false;
-                }
-                gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, daemon->cached_pch, pch_build_ms);
-                daemon->cached_pch_sig_lo = cur_pch_sig_lo;
-                daemon->cached_pch_sig_hi = cur_pch_sig_hi;
-                daemon->cached_pch_valid  = (daemon->cached_pch.num_pchs > 0);
-                if (daemon->cached_pch_valid) active_pch = &daemon->cached_pch;
+                gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, local_pch_ctx, pch_build_ms);
+                if (local_pch_ctx.num_pchs > 0) active_pch = &local_pch_ctx;
             }
-        } else {
-            gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, local_pch_ctx, pch_build_ms);
-            if (local_pch_ctx.num_pchs > 0) active_pch = &local_pch_ctx;
         }
+    };
+#ifdef GPUCC_SYCL
+    try {
+        prepare_pch();
+    } catch (const gpu::MemoryError& e) {
+        ++retries;
+        if (getenv("GPUCC_TRACE"))
+            fprintf(stderr, "[TRACE-PCH] retry without PCH: %s\n", e.what());
+        drop_workspaces();
+        active_pch = nullptr;
+        pch_build_ms = 0;
     }
-
+    TokenStreamSoA& ts = wave().ts;
+#else
+    prepare_pch();
+    uint32_t capacity = std::min(opt.batch_size, total_tus);
     if (active_pch && active_pch->num_pchs > 0) {
-        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id(opt.batch_size);
-        else CUDA_CHECK(cudaMalloc(&d_tu_pch_id, opt.batch_size));
+        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id(capacity);
+        else CUDA_CHECK(cudaMalloc(&d_tu_pch_id, capacity));
     }
 
-    double async_wait_ms = 0.0;
-
-    if (daemon) d_tus = daemon->ensure_d_tus(opt.batch_size);
-    else CUDA_CHECK(cudaMalloc(&d_tus, sizeof(TuDesc) * opt.batch_size));
+    if (daemon) d_tus = daemon->ensure_d_tus(capacity);
+    else CUDA_CHECK(cudaMalloc(&d_tus, sizeof(TuDesc) * capacity));
 
     TokenStreamSoA& ts = daemon ? daemon->ts : local_ts;
+#endif
+    double async_wait_ms = 0.0;
 
     bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
-    for (uint32_t w = 0; w < num_waves; w++) {
+    uint32_t w = 0, limit = std::min(opt.batch_size, total_tus);
+#ifdef GPUCC_SYCL
+    bool reclaimed = false;
+#endif
+    for (uint32_t w_start = 0; w_start < total_tus;) {
+        const uint32_t w_count = std::min(limit, total_tus - w_start);
         auto tw_s0 = std::chrono::high_resolution_clock::now();
-        uint32_t w_start = w * opt.batch_size;
-        uint32_t w_count = (w_start + opt.batch_size <= total_tus) ? opt.batch_size : (total_tus - w_start);
+        auto tw_s1 = tw_s0, tw_s2 = tw_s0;
+        std::vector<TuDesc> h_tus(w_count);
+        CompileProfile wp{};
+        CompiledObjResult obj_out;
+#ifdef GPUCC_SYCL
+        try {
+            std::vector<int32_t> fids;
+            if (local_vfs) {
+                std::vector<std::string> sources;
+                for (uint32_t i = 0; i < w_count; ++i)
+                    sources.push_back(opt.inputs[wave_order[w_start + i]]);
+                gpu_frontend_invalidate_pp_cache();
+                drop_vfs();
+                HostVfsBuilder subset;
+                fids = subset.build_host(sources, opt.inc_dirs, opt.builtin_inc, opt.defines,
+                                         opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11);
+                if (fids.size() != w_count) return 1;
+                subset.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+            }
+            auto* tus = wave().tus.ensure(w_count);
+            auto* mapping = active_pch ? wave().pch_ids.ensure(w_count) : nullptr;
+            std::vector<int8_t> ids(mapping ? w_count : 0);
+            for (uint32_t i = 0; i < w_count; ++i) {
+                uint32_t original = wave_order[w_start + i];
+                h_tus[i].tu_id = i;
+                h_tus[i].vfs_file_id = local_vfs ? fids[i] : all_tu_fids[original];
+                if (mapping) ids[i] = pch_plan.tu_pch_id.at(original);
+            }
+            gpu::memcpy(tus, h_tus.data(), gpu::checked_bytes<TuDesc>(w_count));
+            if (mapping) gpu::memcpy(mapping, ids.data(), w_count);
+            tw_s1 = std::chrono::high_resolution_clock::now();
+            gpu_run_frontend(vfs, tus, w_count, ts, wp, mapping);
+            tw_s2 = std::chrono::high_resolution_clock::now();
+            switch (opt.arch) {
+                case ARCH_A_TU_THREAD:  gpu_run_backend_arch_a(ts, tus, w_count, wp, obj_out); break;
+                case ARCH_B_TU_WARP:    gpu_run_backend_arch_b(ts, tus, w_count, wp, obj_out); break;
+                case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, tus, w_count, wp, obj_out); break;
+                case ARCH_D_IR_PIPELINE:
+                    gpu_run_backend_arch_d(ts, tus, w_count, wp, obj_out, opt.compile_flags, active_pch, mapping);
+                    break;
+            }
+        } catch (const gpu::MemoryError& e) {
+            // No write or archive append has happened for this wave yet.
+            drop_workspaces();
+            active_pch = nullptr;
+            if (!reclaimed) {
+                reclaimed = true;
+            } else if (w_count > 1) {
+                limit = w_count / 2;
+            } else if (!local_vfs && total_tus > 1) {
+                local_vfs = true;
+            } else {
+                throw gpu::MemoryError(opt.inputs[wave_order[w_start]] +
+                                       " cannot fit a single TU: " + e.what());
+            }
+            ++retries;
+            if (do_trace)
+                fprintf(stderr, "[TRACE-WAVE %u] retry offset=%u limit=%u local_vfs=%d: %s\n",
+                        w, w_start, limit, int(local_vfs), e.what());
+            continue;
+        }
+        reclaimed = false;
+#else
         int slot = (int)(w & 1);
 
-        std::vector<TuDesc> h_tus(w_count);
         for (uint32_t i = 0; i < w_count; i++) {
             uint32_t orig_idx = wave_order[w_start + i];
             memset(&h_tus[i], 0, sizeof(TuDesc));
@@ -954,13 +1254,11 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             for (uint32_t i = 0; i < w_count; i++) h_pch_ids[i] = pch_plan.tu_pch_id[wave_order[w_start + i]];
             CUDA_CHECK(cudaMemcpy(d_tu_pch_id, h_pch_ids.data(), w_count, cudaMemcpyHostToDevice));
         }
-        auto tw_s1 = std::chrono::high_resolution_clock::now();
+        tw_s1 = std::chrono::high_resolution_clock::now();
 
-        CompileProfile wp{};
         gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
-        auto tw_s2 = std::chrono::high_resolution_clock::now();
+        tw_s2 = std::chrono::high_resolution_clock::now();
 
-        CompiledObjResult obj_out;
         if (daemon) {
             obj_out.pinned_buf = h_pinned[slot];
             obj_out.pinned_cap = h_pinned_cap;
@@ -986,6 +1284,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                                             (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id); break;
         }
+#endif
         auto tw_s3 = std::chrono::high_resolution_clock::now();
 
         double this_join_ms = 0.0;
@@ -1009,10 +1308,16 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         }
 
         auto tw0 = std::chrono::high_resolution_clock::now();
+#ifdef GPUCC_SYCL
+        const bool wave_precreated = false;
+        const bool async_output = false;
+#else
         bool wave_precreated = precreator.wait_wave(w);
+        bool async_output = num_waves > 1;
+#endif
         OutputSink sink;
         sink.dir_fd = (total_tus == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
-        sink.archive_path = archive_path;
+        if (!pack_once) sink.archive_path = archive_path;
         sink.paths.resize(w_count);
         sink.rel_names.resize(w_count);
         for (uint32_t i = 0; i < w_count; i++) {
@@ -1023,7 +1328,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
 
         if (obj_out.async_finalize_and_write) {
             auto fn = std::move(obj_out.async_finalize_and_write);
-            if (num_waves > 1) {
+            if (async_output) {
                 start_writer([this, fn = std::move(fn), sink = std::move(sink), append_ar]() {
                     if (!fn(sink, append_ar)) writer_err = true;
                 });
@@ -1039,13 +1344,20 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
                 job.fallback_buf = std::move(obj_out.elf_buf);
                 job.base_ptr = job.fallback_buf.data();
             }
+            size_t bytes = used_pinned ? obj_out.total_bytes : job.fallback_buf.size();
+            if (obj_out.tu_off.size() != w_count || obj_out.tu_size.size() != w_count)
+                throw std::runtime_error("backend returned an incomplete object batch");
+            for (size_t i = 0; i < w_count; ++i) {
+                if (!obj_out.tu_size[i] || size_t(obj_out.tu_off[i]) + obj_out.tu_size[i] > bytes)
+                    throw std::runtime_error("backend returned an invalid object range");
+            }
             job.tu_off  = std::move(obj_out.tu_off);
             job.tu_size = std::move(obj_out.tu_size);
             job.sink    = std::move(sink);
             job.append_archive = append_ar;
             job.precreated = wave_precreated;
 
-            if (num_waves > 1) {
+            if (async_output) {
                 start_writer([this, j = std::move(job)]() {
                     write_all_parallel(j, writer_err);
                 });
@@ -1074,7 +1386,10 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         tot.total_tokens           += wp.total_tokens;
         tot.total_pp_bytes         += wp.total_pp_bytes;
         tot.total_code_bytes       += wp.total_code_bytes;
+        w_start += w_count;
+        ++w;
     }
+    num_waves = w;
 
     if (writer_thr.joinable()) {
         auto tw0 = std::chrono::high_resolution_clock::now();
@@ -1082,9 +1397,15 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
         auto tw1 = std::chrono::high_resolution_clock::now();
         async_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     }
+#ifndef GPUCC_SYCL
     precreator.join_all();
+#endif
     if (writer_err) return 1;
     auto publish_start = std::chrono::high_resolution_clock::now();
+    if (pack_once) {
+        pack_long_names(archive_path, all_rel_names, all_out_paths);
+        archive_members.cleanup();
+    }
     pending.publish();
     async_wait_ms += std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - publish_start).count();
@@ -1125,12 +1446,16 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
                    tot.gpu_func_parse_ir_ms, tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
         }
         printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
+#ifdef GPUCC_SYCL
+        printf("  Device=%s | Init=%.2fms | PeakUSM=%zuB | Retries=%u\n",
+               gpu::caps().name.c_str(), init_ms, gpu::memory_budget().peak_bytes, retries);
+#endif
     }
 
     fflush(stdout);
     fflush(stderr);
 
-    // Fast teardown on cold start (skips ~100-170ms of CUDA context/pool teardown & C++ static destructors!)
+    // Once published, standalone object builds can exit without device teardown.
     if (!daemon && !getenv("GPUCC_CLEAN_EXIT")) {
         _exit(0);
     }
@@ -1139,7 +1464,7 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
 
 // ============================================================
 // Resident GPU Compiler Daemon & Ultra-Fast Unix-Socket Client
-// Turns 400-570ms CUDA startup into <0.5ms IPC!
+// Route requests over the same socket protocol for both backends.
 // ============================================================
 static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
 static constexpr uint32_t DCMD_COMPILE = 1u;
@@ -1199,6 +1524,43 @@ static bool read_str_fd(int fd, std::string& out) {
     out.resize(len);
     if (len > 0 && !read_all_fd(fd, &out[0], len)) return false;
     return true;
+}
+
+// Requests carry small arguments. A response can contain an entire -E
+// batch, so relay the full wire length without allocating a second copy.
+static bool relay_bytes(int src, int dst, uint32_t len) {
+    uint8_t buf[16384];
+    while (len) {
+        uint32_t n = std::min<uint32_t>(len, sizeof(buf));
+        if (!read_all_fd(src, buf, n) || !write_all_fd(dst, buf, n)) return false;
+        len -= n;
+    }
+    return true;
+}
+
+static bool relay_response(int fd, int dst) {
+    uint32_t len = 0;
+    return read_u32_fd(fd, len) && relay_bytes(fd, dst, len);
+}
+
+static void send_response(int fd, int rc, int out, int err) {
+    off_t out_len = ::lseek(out, 0, SEEK_END);
+    off_t err_len = ::lseek(err, 0, SEEK_END);
+    std::vector<uint8_t> header;
+    if (out_len < 0 || err_len < 0 || out_len > UINT32_MAX || err_len > UINT32_MAX ||
+        ::lseek(out, 0, SEEK_SET) < 0 || ::lseek(err, 0, SEEK_SET) < 0) {
+        write_u32(header, 1);
+        write_str(header, "");
+        write_str(header, "gpucc: cannot send captured output within the daemon's 32-bit length limit\n");
+        write_all_fd(fd, header.data(), header.size());
+        return;
+    }
+    write_u32(header, (uint32_t)rc);
+    write_u32(header, (uint32_t)out_len);
+    if (!write_all_fd(fd, header.data(), header.size()) || !relay_bytes(out, fd, (uint32_t)out_len)) return;
+    header.clear();
+    write_u32(header, (uint32_t)err_len);
+    if (write_all_fd(fd, header.data(), header.size())) relay_bytes(err, fd, (uint32_t)err_len);
 }
 
 static int connect_daemon_sock(const std::string& sock_path) {
@@ -1283,14 +1645,12 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
     }
 
     uint32_t rc_u = 1;
-    std::string out_s, err_s;
-    if (!read_u32_fd(fd, rc_u) || !read_str_fd(fd, out_s) || !read_str_fd(fd, err_s)) {
+    if (!read_u32_fd(fd, rc_u) || !relay_response(fd, STDOUT_FILENO) || !relay_response(fd, STDERR_FILENO)) {
+        fprintf(stderr, "gpucc --client: failed to relay daemon output\n");
         ::close(fd);
         return 1;
     }
     ::close(fd);
-    if (!out_s.empty()) write_all_fd(STDOUT_FILENO, out_s.data(), out_s.size());
-    if (!err_s.empty()) write_all_fd(STDERR_FILENO, err_s.data(), err_s.size());
     _exit((int)(int32_t)rc_u);
 }
 
@@ -1298,7 +1658,9 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
 
 static int run_daemon_server(const std::string& sock_path) {
     signal(SIGPIPE, SIG_IGN);
+#ifndef GPUCC_SYCL
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+#endif
 
     DaemonState daemon;
     daemon.init_once();
@@ -1384,38 +1746,24 @@ static int run_daemon_server(const std::string& sock_path) {
 
         std::vector<char*> cargv(rargc);
         for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
-        CliOpts opt;
         int rc = 1;
-        if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-            print_usage(opt.show_help ? stdout : stderr);
-            rc = opt.show_help ? 0 : 1;
-        } else {
-            rc = run_compile_and_link(opt, &daemon);
+        try {
+            CliOpts opt;
+            if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
+                print_usage(opt.show_help ? stdout : stderr);
+                rc = opt.show_help ? 0 : 1;
+            } else {
+                rc = run_compile_and_link(opt, &daemon);
+            }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "gpucc: daemon request failed: %s\n", e.what());
         }
 
         fflush(stdout); fflush(stderr);
         ::dup2(orig_out, STDOUT_FILENO);
         ::dup2(orig_err, STDERR_FILENO);
 
-        auto read_memfd = [](int mfd) -> std::string {
-            off_t sz = ::lseek(mfd, 0, SEEK_END);
-            std::string s;
-            if (sz > 0) {
-                s.resize((size_t)sz);
-                ::lseek(mfd, 0, SEEK_SET);
-                read_all_fd(mfd, &s[0], (size_t)sz);
-            }
-            return s;
-        };
-        std::string out_s = read_memfd(mf_out);
-        std::string err_s = read_memfd(mf_err);
-
-        std::vector<uint8_t> resp;
-        resp.reserve(16 + out_s.size() + err_s.size());
-        write_u32(resp, (uint32_t)(int32_t)rc);
-        write_str(resp, out_s);
-        write_str(resp, err_s);
-        write_all_fd(cfd, resp.data(), resp.size());
+        send_response(cfd, rc, mf_out, mf_err);
         ::close(cfd);
     }
 
@@ -1427,8 +1775,12 @@ static int run_daemon_server(const std::string& sock_path) {
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     if (opt.preprocess) {
         if (daemon) {
+#ifdef GPUCC_SYCL
+            daemon->discard_gpu_state();
+#else
             daemon->invalidate_vram_caches();
             gpu_frontend_invalidate_pp_cache();
+#endif
         }
         return preprocess_only(opt);
     }
@@ -1438,9 +1790,12 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         return run_compile(opt, daemon);
     }
 
-    static std::atomic<uint64_t> link_seq{0};
-    std::string tmp_dir = "/tmp/gpucc_link_" + std::to_string(::getpid()) + "_" +
-                          std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
+    char pattern[] = "/tmp/gpucc_link_XXXXXX";
+    if (!::mkdtemp(pattern)) {
+        perror("gpucc: cannot create link directory");
+        return 1;
+    }
+    std::string tmp_dir = pattern;
     CliOpts comp_opt = opt;
     comp_opt.compile_only = true;
     comp_opt.out_file.clear();
@@ -1464,6 +1819,15 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
 
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
+        PendingOutputs executable;
+        try {
+            executable.stage(exe_out);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "gpucc: %s\n", e.what());
+            std::error_code ec;
+            fs::remove_all(tmp_dir, ec);
+            return 1;
+        }
         std::vector<std::string> args = { "cc" };
         for (const auto& o : objs) args.push_back(o);
         for (const auto& li : opt.link_inputs) args.push_back(li);
@@ -1483,8 +1847,16 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             _exit(127);
         } else if (pid > 0) {
             int status = 0;
-            ::waitpid(pid, &status, 0);
-            rc = (WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
+            pid_t done;
+            do { done = ::waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+            rc = (done == pid && WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
+            if (!rc) {
+                try { executable.publish(); }
+                catch (const std::exception& e) {
+                    fprintf(stderr, "gpucc: %s\n", e.what());
+                    rc = 1;
+                }
+            }
         } else {
             perror("gpucc: fork failed");
             rc = 1;
@@ -1497,11 +1869,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
     return rc;
 }
 
-#endif
-
-int main(int argc, char** argv) {
-#ifndef GPUCC_SYCL
-    // Check daemon / client / stop mode BEFORE any CUDA initialization (client takes <0.5ms!)
+int main(int argc, char** argv) try {
+    // Handle IPC before initializing the device.
     bool is_daemon = false, is_client = false, is_stop = false;
     std::string sock_path = default_daemon_sock();
     for (int i = 1; i < argc; i++) {
@@ -1520,6 +1889,7 @@ int main(int argc, char** argv) {
     if (is_client) return run_daemon_client(argc, argv, sock_path, false);
     if (is_daemon) return run_daemon_server(sock_path);
 
+#ifndef GPUCC_SYCL
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
 #endif
@@ -1530,12 +1900,8 @@ int main(int argc, char** argv) {
         return opt.show_help ? 0 : 1;
     }
 
-#ifdef GPUCC_SYCL
-    if (opt.preprocess) return preprocess_only(opt);
-    fprintf(stderr, "gpucc: the SYCL build currently supports preprocessing (-E) only. "
-                    "Build with BACKEND=cuda for object generation.\n");
-    return 1;
-#else
     return run_compile_and_link(opt, nullptr);
-#endif
+} catch (const std::exception& e) {
+    fprintf(stderr, "gpucc: %s\n", e.what());
+    return 1;
 }

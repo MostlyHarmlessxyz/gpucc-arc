@@ -105,7 +105,7 @@ static int read_u32_fd(int fd, uint32_t *out) {
 
 static int relay_str_fd(int sock_fd, int dst_fd) {
     uint32_t len = 0;
-    if (!read_u32_fd(sock_fd, &len) || len > (64u << 20)) return 0;
+    if (!read_u32_fd(sock_fd, &len)) return 0;
     if (len == 0) return 1;
     uint8_t stack_buf[8192];
     uint32_t rem = len;
@@ -260,6 +260,7 @@ int main(int argc, char **argv) {
     if (!read_u32_fd(fd, &rc_u) ||
         !relay_str_fd(fd, STDOUT_FILENO) ||
         !relay_str_fd(fd, STDERR_FILENO)) {
+        fprintf(stderr, "gpucc-client: failed to relay daemon output\n");
         close(fd);
         _exit(1);
     }
