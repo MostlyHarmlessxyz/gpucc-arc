@@ -3986,7 +3986,7 @@ __global__ void k_post_ir_seed(
     for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
         const RelocRec& rr = env.data_relocs[k];
         if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
-            atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 4u);
+            atomicOr(&env.syms[rr.target_id].is_referenced, 4u);
         }
     }
     for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
@@ -3995,7 +3995,7 @@ __global__ void k_post_ir_seed(
             uint64_t ah = fnv1a_hash(anm, env.syms[s].alias_len);
             int32_t tsid = tu_find_sym_ro(env, d_src, env.sym_hash, ah, anm, env.syms[s].alias_len);
             if (tsid >= 0 && (uint32_t)tsid < nsyms) {
-                atomicOr((uint32_t*)&env.syms[tsid].is_referenced, 4u);
+                atomicOr(&env.syms[tsid].is_referenced, 4u);
             }
         }
     }
@@ -4055,8 +4055,8 @@ __global__ void k_post_ir_scan(
                     if (dsid < 0) continue;
                     tsid = (uint32_t)dsid;
                 }
-                if (tsid < nsyms && !(env.syms[tsid].is_referenced & 4u)) {
-                    atomicOr((uint32_t*)&env.syms[tsid].is_referenced, 4u);
+                if (tsid < nsyms) {
+                    atomicOr(&env.syms[tsid].is_referenced, 4u);
                 }
             }
         }
@@ -4115,7 +4115,7 @@ __global__ void k_post_ir_finalize(
             }
         } else if (fj.func_flags & 64u) {
             my_asm++;
-            if (fj.sym_id < nsyms) atomicOr((uint32_t*)&env.syms[fj.sym_id].is_referenced, 8u);
+            if (fj.sym_id < nsyms) atomicOr(&env.syms[fj.sym_id].is_referenced, 8u);
         }
     }
     if (my_asm) atomicAdd(&s_live_asm, my_asm);

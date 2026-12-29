@@ -11,7 +11,7 @@ class Finalize;
 
 // One word per TU-local symbol. Bits above the three traversal flags hold
 // job index + 1, or zero for symbols without a function body. Only Finalize
-// writes SymRec, where the reference flags occupy a single byte.
+// writes the final reference flags back to SymRec.
 constexpr uint32_t live = 1, referenced = 2, real_asm = 4;
 constexpr uint32_t shift = 3, group_size = 128;
 

@@ -5357,7 +5357,7 @@ static __device__ __noinline__ void warp_exec_ref_scan(
                     uint8_t sk = (uint8_t)(meta & 0xFFu);
                     if (sk != SYM_TYPEDEF && sk != SYM_ENUMVAL && sk != 0xFFu) {
                         int32_t rsid = hc->sym_id[cs];
-                        if (rsid >= 0 && !(env.syms[rsid].is_referenced & 1u)) env.syms[rsid].is_referenced |= 1u;
+                        if (rsid >= 0) gpu::atomic_or(&env.syms[rsid].is_referenced, 1u);
                     } else {
                         skip_h1 = skip_h0; skip_h0 = rh;
                     }
@@ -5370,7 +5370,7 @@ static __device__ __noinline__ void warp_exec_ref_scan(
                 if (rsid >= 0) {
                     uint8_t sk = env.syms[rsid].kind;
                     if (sk == SYM_TYPEDEF || sk == SYM_ENUMVAL) { skip_h1 = skip_h0; skip_h0 = rh; }
-                    else if (!(env.syms[rsid].is_referenced & 1u)) env.syms[rsid].is_referenced |= 1u;
+                    else gpu::atomic_or(&env.syms[rsid].is_referenced, 1u);
                 } else {
                     skip_h1 = skip_h0; skip_h0 = rh;
                 }
@@ -6277,7 +6277,7 @@ static __device__ __noinline__ void warp_exec_sym_ptr_array(
                 if (my_rel < env.max_data_relocs) {
                     env.data_relocs[my_rel] = {doff + my_idx * 8u, (uint32_t)my_sid, 0, R_X86_64_64, REL_SYM, vsec, 0};
                 }
-                if (!(env.syms[my_sid].is_referenced & 1u)) env.syms[my_sid].is_referenced |= 1u;
+                gpu::atomic_or(&env.syms[my_sid].is_referenced, 1u);
             }
             rel_cur += __popc(rmask);
             __syncwarp();

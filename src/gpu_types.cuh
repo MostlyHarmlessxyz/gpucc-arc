@@ -161,7 +161,7 @@ struct SymRec {
     uint8_t  linkage;       // SymLinkage
     uint8_t  section;       // SymSection (0..4 standard, >=5 custom)
     uint8_t  is_defined;
-    uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
+    uint32_t is_referenced; // Independent atomic word for reference and reachability flags.
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
@@ -174,6 +174,8 @@ struct SymRec {
     uint32_t body_start;    // token range for small `static inline` asm helpers
     uint32_t body_end;
 };
+static_assert(offsetof(SymRec, is_referenced) == 24 && offsetof(SymRec, val) == 32 &&
+              sizeof(SymRec) == 72, "keep symbol pool stride and value alignment");
 
 // ============================================================
 // Per-TU Environment (Types, Fields, Params, Top-Level Symbols, Data/Rodata/BSS)

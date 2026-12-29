@@ -6080,7 +6080,7 @@ struct FuncCompilerT {
                         if (csid >= 0) {
                             l_kk = 4;
                             l_ksym = csid;
-                            env->syms[csid].is_referenced |= 1u;
+                            gpu::atomic_or(&env->syms[csid].is_referenced, 1u);
                         }
                     }
                     if (l_kk == 0 && has_init && !ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
@@ -6717,7 +6717,7 @@ struct FuncCompilerT {
         tpl_len = decode_strs(tpl, 4095);
         for (int i = 0; i < n_ops; i++) {
             if ((ops[i].kind == 2 || ops[i].kind == 4) && ops[i].sym_id < tu_symbol_count(*env)) {
-                env->syms[ops[i].sym_id].is_referenced = 2;
+                gpu::atomic_or(&env->syms[ops[i].sym_id].is_referenced, 2u);
             }
         }
         char* inst = sc->asm_inst;
