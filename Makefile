@@ -68,7 +68,13 @@ build/test_daemon_ipc: tests/test_daemon_ipc.cpp src/daemon_ipc.hpp src/daemon_s
 test-daemon-ipc: build/test_daemon_ipc build/gpucc-client
 	./build/test_daemon_ipc
 
-.PHONY: test-daemon-ipc
+build/test_assembly_capture_batch: tests/test_assembly_capture_batch.cpp src/asm_capture_batch.hpp src/gpu_sizes.hpp | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Isrc $< -o $@
+
+test-assembly-capture-batch: build/test_assembly_capture_batch
+	./build/test_assembly_capture_batch
+
+.PHONY: test-daemon-ipc test-assembly-capture-batch
 
 $(OBJDIR)/%.o: src/%.cu Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -MMD -MP -c $< -o $@

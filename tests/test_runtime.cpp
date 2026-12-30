@@ -39,11 +39,13 @@ static void test_limits() {
     expect_error<std::invalid_argument>([] { gpu::malloc_device<int>(1, 6); }, "alignment");
     expect_error<std::invalid_argument>([] { gpu::malloc_host<uint64_t>(1, 4); }, "alignment");
     expect_error<std::invalid_argument>([] { gpu::memcpy(nullptr, nullptr, 1); }, "null");
+    expect_error<std::invalid_argument>([] { gpu::memcpy_async(nullptr, nullptr, 1); }, "null");
     expect_error<std::invalid_argument>([] { gpu::memset(nullptr, 0, 1); }, "null");
     check(!gpu::malloc_device<int>(0) && !gpu::malloc_host<int>(0), "zero allocation");
     gpu::free(nullptr);
     gpu::memset(nullptr, 0, 0);
     gpu::memcpy(nullptr, nullptr, 0);
+    gpu::memcpy_async(nullptr, nullptr, 0);
 }
 
 static void test_device() {
@@ -127,6 +129,11 @@ static void test_transfers() {
         gpu::memcpy(host, dev, bytes);
         for (size_t i = 0; i < count; ++i)
             check(host[i] == (int)i * 3 + 1, "in-order kernel and download");
+        std::memset(host, 0, bytes);
+        gpu::memcpy_async(host, dev, bytes);
+        gpu::synchronize();
+        for (size_t i = 0; i < count; ++i)
+            check(host[i] == (int)i * 3 + 1, "async download and synchronize");
         check(gpu::elapsed_ms(kernel) > 0 && gpu::elapsed_ms(first, last) >= gpu::elapsed_ms(kernel),
               "device event timestamps");
         buffer.ensure(count * 2);

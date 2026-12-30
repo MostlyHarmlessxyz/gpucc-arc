@@ -9,6 +9,7 @@
 #include "gpu_elf.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
+#include "asm_capture_batch.hpp"
 #include <cub/cub.cuh>
 #include <chrono>
 #include <memory>
@@ -5892,12 +5893,16 @@ void gpu_run_backend_arch_d(
     std::vector<host_asm::TuAsmInput> full_asm_inputs;
     std::shared_ptr<std::vector<char>> lazy_pch_src;
     if (!full_asm_tus.empty()) {
+        // Phase 1: Download optional PCH source and TuDesc array asynchronously.
         if (pch && pch->pch_ts.src_size > 0 && pch->pch_ts.d_src) {
             lazy_pch_src = std::make_shared<std::vector<char>>(pch->pch_ts.src_size + 16);
-            CUDA_CHECK(cudaMemcpy(lazy_pch_src->data(), pch->pch_ts.d_src, pch->pch_ts.src_size, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpyAsync(lazy_pch_src->data(), pch->pch_ts.d_src, pch->pch_ts.src_size, cudaMemcpyDeviceToHost, 0));
         }
         std::vector<TuDesc> h_tus_post(num_tus);
-        CUDA_CHECK(cudaMemcpy(h_tus_post.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(h_tus_post.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost, 0));
+        CUDA_CHECK(cudaStreamSynchronize(0));
+
+        // Phase 2: Pre-size all per-TU buffers and queue async D2H copies across all Mode 2 TUs.
         full_asm_inputs.resize(full_asm_tus.size());
         for (size_t ai = 0; ai < full_asm_tus.size(); ai++) {
             uint32_t t = full_asm_tus[ai];
@@ -5909,57 +5914,66 @@ void gpu_run_backend_arch_d(
             inp.pp_off = td.pp_off;
             inp.pch_src = lazy_pch_src ? lazy_pch_src.get() : nullptr;
             inp.src_slice.resize(td.pp_len + 16);
-            if (td.pp_len > 0) CUDA_CHECK(cudaMemcpy(inp.src_slice.data(), ts.d_src + td.pp_off, td.pp_len, cudaMemcpyDeviceToHost));
+            if (td.pp_len > 0) CUDA_CHECK(cudaMemcpyAsync(inp.src_slice.data(), ts.d_src + td.pp_off, td.pp_len, cudaMemcpyDeviceToHost, 0));
             inp.bss_size = e.bss_size;
 
             uint32_t nsyms = (e.num_syms <= e.max_syms) ? e.num_syms : e.max_syms;
             inp.syms.resize(nsyms);
-            if (nsyms > 0) CUDA_CHECK(cudaMemcpy(inp.syms.data(), e.syms, sizeof(SymRec) * nsyms, cudaMemcpyDeviceToHost));
+            if (nsyms > 0) CUDA_CHECK(cudaMemcpyAsync(inp.syms.data(), e.syms, sizeof(SymRec) * nsyms, cudaMemcpyDeviceToHost, 0));
             uint32_t rsz = (e.rodata_size <= e.rodata_cap) ? e.rodata_size : e.rodata_cap;
             inp.rodata.resize(rsz);
-            if (rsz > 0) CUDA_CHECK(cudaMemcpy(inp.rodata.data(), e.rodata, rsz, cudaMemcpyDeviceToHost));
+            if (rsz > 0) CUDA_CHECK(cudaMemcpyAsync(inp.rodata.data(), e.rodata, rsz, cudaMemcpyDeviceToHost, 0));
             uint32_t dsz = (e.data_size <= e.data_cap) ? e.data_size : e.data_cap;
             inp.data.resize(dsz);
-            if (dsz > 0) CUDA_CHECK(cudaMemcpy(inp.data.data(), e.data, dsz, cudaMemcpyDeviceToHost));
+            if (dsz > 0) CUDA_CHECK(cudaMemcpyAsync(inp.data.data(), e.data, dsz, cudaMemcpyDeviceToHost, 0));
             uint32_t ndr = (e.num_data_relocs <= e.max_data_relocs) ? e.num_data_relocs : e.max_data_relocs;
             inp.data_relocs.resize(ndr);
-            if (ndr > 0) CUDA_CHECK(cudaMemcpy(inp.data_relocs.data(), e.data_relocs, sizeof(RelocRec) * ndr, cudaMemcpyDeviceToHost));
+            if (ndr > 0) CUDA_CHECK(cudaMemcpyAsync(inp.data_relocs.data(), e.data_relocs, sizeof(RelocRec) * ndr, cudaMemcpyDeviceToHost, 0));
             uint32_t ssz = (e.synth_used <= e.synth_cap) ? e.synth_used : e.synth_cap;
             inp.synth_names.resize(ssz);
-            if (ssz > 0) CUDA_CHECK(cudaMemcpy(inp.synth_names.data(), e.synth_names, ssz, cudaMemcpyDeviceToHost));
+            if (ssz > 0) CUDA_CHECK(cudaMemcpyAsync(inp.synth_names.data(), e.synth_names, ssz, cudaMemcpyDeviceToHost, 0));
             uint32_t ncs = (e.num_custom_secs <= e.max_custom_secs) ? e.num_custom_secs : e.max_custom_secs;
             inp.custom_secs.resize(ncs);
-            if (ncs > 0) CUDA_CHECK(cudaMemcpy(inp.custom_secs.data(), e.custom_secs, sizeof(CustomSecRec) * ncs, cudaMemcpyDeviceToHost));
+            if (ncs > 0) CUDA_CHECK(cudaMemcpyAsync(inp.custom_secs.data(), e.custom_secs, sizeof(CustomSecRec) * ncs, cudaMemcpyDeviceToHost, 0));
             uint32_t ncd = (e.num_cdata_items <= e.max_cdata_items) ? e.num_cdata_items : e.max_cdata_items;
             inp.cdata_items.resize(ncd);
-            if (ncd > 0) CUDA_CHECK(cudaMemcpy(inp.cdata_items.data(), e.cdata_items, sizeof(CustomDataItem) * ncd, cudaMemcpyDeviceToHost));
+            if (ncd > 0) CUDA_CHECK(cudaMemcpyAsync(inp.cdata_items.data(), e.cdata_items, sizeof(CustomDataItem) * ncd, cudaMemcpyDeviceToHost, 0));
             uint32_t asz = (e.asm_text_used <= e.asm_text_cap) ? e.asm_text_used : e.asm_text_cap;
             inp.asm_text.resize(asz);
-            if (asz > 0) CUDA_CHECK(cudaMemcpy(inp.asm_text.data(), e.asm_text, asz, cudaMemcpyDeviceToHost));
+            if (asz > 0) CUDA_CHECK(cudaMemcpyAsync(inp.asm_text.data(), e.asm_text, asz, cudaMemcpyDeviceToHost, 0));
             for (uint32_t k = 0; k < e.num_top_asms && k < 64; k++) inp.top_asms.push_back({e.top_asm_offs[k], e.top_asm_lens[k]});
 
             inp.jobs.resize(td.func_count);
             inp.metas.resize(td.func_count);
             inp.func_op_offs.resize(td.func_count);
             if (td.func_count > 0) {
-                CUDA_CHECK(cudaMemcpy(inp.jobs.data(), d_jobs + td.func_start, sizeof(FuncJob) * td.func_count, cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(inp.metas.data(), d_meta + td.func_start, sizeof(IrFuncMeta) * td.func_count, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpyAsync(inp.jobs.data(), d_jobs + td.func_start, sizeof(FuncJob) * td.func_count, cudaMemcpyDeviceToHost, 0));
+                CUDA_CHECK(cudaMemcpyAsync(inp.metas.data(), d_meta + td.func_start, sizeof(IrFuncMeta) * td.func_count, cudaMemcpyDeviceToHost, 0));
             }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(0));
+
+        // Phase 3: Size all_ops once per TU, coalesce contiguous d_ir_arena spans, and wait once.
+        bool any_ir_ops = false;
+        for (size_t ai = 0; ai < full_asm_tus.size(); ai++) {
+            const TuDesc& td = h_tus_post[full_asm_tus[ai]];
+            host_asm::TuAsmInput& inp = full_asm_inputs[ai];
             uint32_t total_fops = 0;
             for (uint32_t j = 0; j < td.func_count; j++) {
                 inp.func_op_offs[j] = total_fops;
                 total_fops += inp.metas[j].ir_len;
             }
             inp.all_ops.resize(total_fops);
-            for (uint32_t j = 0; j < td.func_count; j++) {
-                uint32_t ir_n = inp.metas[j].ir_len;
-                if (ir_n > 0) {
-                    CUDA_CHECK(cudaMemcpy(inp.all_ops.data() + inp.func_op_offs[j],
-                                          d_ir_arena + inp.metas[j].ir_off,
-                                          sizeof(IrOp) * ir_n, cudaMemcpyDeviceToHost));
-                }
-            }
+            any_ir_ops |= gpu::coalesce_ir_copy_spans(
+                td.func_count, inp.metas, inp.func_op_offs,
+                [](size_t) { return false; },
+                [&](size_t dst, size_t src, size_t len) {
+                    CUDA_CHECK(cudaMemcpyAsync(inp.all_ops.data() + dst,
+                                               d_ir_arena + src,
+                                               sizeof(IrOp) * len, cudaMemcpyDeviceToHost, 0));
+                });
         }
+        if (any_ir_ops) CUDA_CHECK(cudaStreamSynchronize(0));
     }
 
     // ========================================================

@@ -219,6 +219,12 @@ inline void memcpy(void* dst, const void* src, size_t bytes) {
     gpu::wait(queue().memcpy(dst, src, bytes));
 }
 
+inline void memcpy_async(void* dst, const void* src, size_t bytes) {
+    if (!bytes) return;
+    if (!dst || !src) throw std::invalid_argument("null pointer in GPU copy");
+    queue().memcpy(dst, src, bytes);
+}
+
 inline void memset(void* dst, int value, size_t bytes) {
     if (!bytes) return;
     if (!dst) throw std::invalid_argument("null pointer in GPU memset");
