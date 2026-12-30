@@ -68,7 +68,19 @@ build/test_daemon_ipc: tests/test_daemon_ipc.cpp src/daemon_ipc.hpp src/daemon_s
 test-daemon-ipc: build/test_daemon_ipc build/gpucc-client
 	./build/test_daemon_ipc
 
-.PHONY: test-daemon-ipc
+build/test_pending_outputs: tests/test_pending_outputs.cpp src/pending_outputs.hpp src/vfs_thread_pool.hpp | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread -Isrc $< -o $@
+
+test-pending-outputs: build/test_pending_outputs
+	./build/test_pending_outputs
+
+build/bench_pending_publish: tests/bench_pending_publish.cpp src/pending_outputs.hpp src/vfs_thread_pool.hpp | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread -Isrc $< -o $@
+
+bench-pending-publish: build/bench_pending_publish
+	./build/bench_pending_publish
+
+.PHONY: test-daemon-ipc test-pending-outputs bench-pending-publish
 
 $(OBJDIR)/%.o: src/%.cu Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -MMD -MP -c $< -o $@

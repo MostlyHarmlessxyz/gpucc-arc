@@ -2,6 +2,7 @@
 #include "daemon_security.h"
 #include "daemon_ipc.hpp"
 #include "host_vfs.hpp"
+#include "pending_outputs.hpp"
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -519,82 +520,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
     if (!ok.load()) err = true;
 }
 
-// A later wave can fail preprocessing while the preceding wave is writing.
-// Keep these objects (and precreated empty files) private until every wave
-// succeeds. Each staging directory is on the destination filesystem.
-struct PendingOutputs {
-    std::unordered_map<std::string, std::string> dirs;
-    std::vector<std::pair<std::string, std::string>> files;
-
-    void stage(std::string& path, std::string* relative = nullptr) {
-        if (path == "/dev/null") return;
-        auto parent = fs::path(path).parent_path();
-        auto& dir = dirs[parent.string()];
-        if (dir.empty()) {
-            auto pattern = (parent / ".gpucc-XXXXXX").string();
-            if (!::mkdtemp(pattern.data()))
-                throw std::runtime_error("failed to stage output " + path + ": " + strerror(errno));
-            dir = std::move(pattern);
-        }
-        std::string name = std::to_string(files.size());
-        files.emplace_back(dir + "/" + name, path);
-        path = files.back().first;
-        if (relative) *relative = (fs::path(dir).filename() / name).string();
-    }
-
-    void cleanup() {
-        for (const auto& file : files) ::unlink(file.first.c_str());
-        files.clear();
-        for (const auto& dir : dirs) if (!dir.second.empty()) ::rmdir(dir.second.c_str());
-        dirs.clear();
-    }
-
-    void publish(bool allow_empty = false) {
-        // Back up existing files before the first rename. A publication error
-        // must not expose a mixture of old and newly compiled objects.
-        std::vector<std::string> backups(files.size());
-        size_t published = 0;
-        try {
-            for (size_t i = 0; i < files.size(); ++i) {
-                const auto& [staged, dest] = files[i];
-                struct stat st{};
-                if (::stat(staged.c_str(), &st) || !S_ISREG(st.st_mode) || (!allow_empty && !st.st_size))
-                    throw std::runtime_error("missing or empty output " + dest);
-                if (::lstat(dest.c_str(), &st)) {
-                    if (errno == ENOENT) continue;
-                    throw std::runtime_error("cannot stat " + dest + ": " + strerror(errno));
-                }
-                if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
-                    throw std::runtime_error("cannot replace " + dest);
-                auto backup = staged + ".old";
-                if (::link(dest.c_str(), backup.c_str()))
-                    throw std::runtime_error("cannot preserve " + dest + ": " + strerror(errno));
-                backups[i] = std::move(backup);
-            }
-            for (const auto& file : files) {
-                if (::rename(file.first.c_str(), file.second.c_str()))
-                    throw std::runtime_error("failed to publish " + file.second + ": " + strerror(errno));
-                ++published;
-            }
-        } catch (...) {
-            for (size_t i = 0; i < files.size(); ++i) {
-                if (i >= published) {
-                    if (!backups[i].empty()) ::unlink(backups[i].c_str());
-                    continue;
-                }
-                const auto& dest = files[i].second;
-                int rc = backups[i].empty() ? ::unlink(dest.c_str()) : ::rename(backups[i].c_str(), dest.c_str());
-                if (rc) fprintf(stderr, "gpucc: failed to restore %s: %s\n", dest.c_str(), strerror(errno));
-            }
-            throw;
-        }
-        for (const auto& path : backups) if (!path.empty()) ::unlink(path.c_str());
-        files.clear();
-        cleanup(); // the fast cold path exits without running destructors
-    }
-
-    ~PendingOutputs() { cleanup(); }
-};
+// PendingOutputs is defined in pending_outputs.hpp.
 
 static void write_preprocessed(const std::string& dest, const std::vector<char>& bytes) {
     PendingOutputs output;
