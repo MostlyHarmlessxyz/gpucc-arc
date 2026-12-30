@@ -408,6 +408,119 @@ int main() {
         check(!p.parse(tiny, sizeof(tiny)), "truncated header must fail");
     }
 
+    // 7. checked_align_up64 unit tests
+    {
+        uint64_t res = 0;
+        check(checked_align_up64(13, 0, res) && res == 13, "al=0 should preserve value");
+        check(checked_align_up64(13, 1, res) && res == 13, "al=1 should preserve value");
+        check(checked_align_up64(13, 16, res) && res == 16, "al=16 should round up");
+        check(checked_align_up64(16, 16, res) && res == 16, "aligned value should remain unchanged");
+        check(checked_align_up64(UINT64_MAX - 15, 16, res) && res == UINT64_MAX - 15,
+              "max aligned uint64_t value should succeed");
+        check(!checked_align_up64(UINT64_MAX - 14, 16, res),
+              "alignment overflow past UINT64_MAX must fail");
+        check(!checked_align_up64(16, 3, res), "non-power-of-two al=3 must fail");
+        check(!checked_align_up64(16, UINT64_MAX, res), "non-power-of-two al=UINT64_MAX must fail");
+    }
+
+    // 8. Huge power-of-two sh_addralign must fail safely without std::bad_alloc
+    {
+        auto bad_b = make_valid_elf("func_b");
+        shdrs_of(bad_b.buf, bad_b.shoff)[1].sh_addralign = 1ULL << 40;
+        std::vector<uint8_t> out;
+        check(!merge_elf64_objs(valid_a.buf.data(), valid_a.buf.size(),
+                                bad_b.buf.data(), bad_b.buf.size(), out),
+              "huge power-of-two sh_addralign (1<<40) in B must fail");
+
+        auto bad_cap = make_valid_elf("func_b");
+        shdrs_of(bad_cap.buf, bad_cap.shoff)[1].sh_addralign = MAX_SH_ADDRALIGN << 1;
+        check(!merge_elf64_objs(valid_a.buf.data(), valid_a.buf.size(),
+                                bad_cap.buf.data(), bad_cap.buf.size(), out),
+              "sh_addralign above MAX_SH_ADDRALIGN must fail");
+
+        auto bad_a = make_valid_elf("func_a");
+        shdrs_of(bad_a.buf, bad_a.shoff)[1].sh_addralign = 1ULL << 40;
+        check(!merge_elf64_objs(bad_a.buf.data(), bad_a.buf.size(),
+                                valid_b.buf.data(), valid_b.buf.size(), out),
+              "huge power-of-two sh_addralign in A must fail");
+    }
+
+    // 9. Non-power-of-two sh_addralign (3, 6, UINT64_MAX) must fail without truncating section A
+    {
+        const uint64_t bad_aligns[] = {3ULL, 6ULL, UINT64_MAX};
+        for (uint64_t al : bad_aligns) {
+            auto bad_b = make_valid_elf("func_b");
+            shdrs_of(bad_b.buf, bad_b.shoff)[1].sh_addralign = al;
+            std::vector<uint8_t> out;
+            check(!merge_elf64_objs(valid_a.buf.data(), valid_a.buf.size(),
+                                    bad_b.buf.data(), bad_b.buf.size(), out),
+                  "non-power-of-two sh_addralign in B must fail");
+        }
+    }
+
+    // 10. SHT_NOBITS (.bss) alignment and size addition overflow must fail
+    {
+        // 10a. Alignment overflow in checked_align_up64(ms.nobits_size, bal)
+        auto bss_a = make_valid_elf("func_a", nullptr, /*include_bss=*/true);
+        auto bss_b = make_valid_elf("func_b", nullptr, /*include_bss=*/true);
+        shdrs_of(bss_a.buf, bss_a.shoff)[5].sh_size = UINT64_MAX - 8;
+        shdrs_of(bss_b.buf, bss_b.shoff)[5].sh_addralign = 16;
+        shdrs_of(bss_b.buf, bss_b.shoff)[5].sh_size = 16;
+        std::vector<uint8_t> out;
+        check(!merge_elf64_objs(bss_a.buf.data(), bss_a.buf.size(),
+                                bss_b.buf.data(), bss_b.buf.size(), out),
+              "SHT_NOBITS alignment overflow must fail");
+
+        // 10b. Addition overflow in off + B.sh[i].sh_size
+        shdrs_of(bss_a.buf, bss_a.shoff)[5].sh_size = UINT64_MAX - 15; // already 16-byte aligned
+        shdrs_of(bss_b.buf, bss_b.shoff)[5].sh_size = 32;
+        check(!merge_elf64_objs(bss_a.buf.data(), bss_a.buf.size(),
+                                bss_b.buf.data(), bss_b.buf.size(), out),
+              "SHT_NOBITS size addition overflow must fail");
+
+        // 10c. Huge sh_addralign on SHT_NOBITS
+        auto bss_b_huge = make_valid_elf("func_b", nullptr, /*include_bss=*/true);
+        shdrs_of(bss_b_huge.buf, bss_b_huge.shoff)[5].sh_addralign = 1ULL << 40;
+        check(!merge_elf64_objs(valid_a.buf.data(), valid_a.buf.size(),
+                                bss_b_huge.buf.data(), bss_b_huge.buf.size(), out),
+              "SHT_NOBITS huge sh_addralign must fail");
+    }
+
+    // 11. Valid standard alignments (0, 1, 16, 64, 4096, MAX_SH_ADDRALIGN) must merge cleanly
+    {
+        const uint64_t valid_aligns[] = {0ULL, 1ULL, 16ULL, 64ULL, 4096ULL, MAX_SH_ADDRALIGN};
+        for (uint64_t al : valid_aligns) {
+            auto obj_a = make_valid_elf("func_a");
+            auto obj_b = make_valid_elf("func_b");
+            shdrs_of(obj_a.buf, obj_a.shoff)[1].sh_addralign = (al == 0 ? 0 : 16);
+            shdrs_of(obj_b.buf, obj_b.shoff)[1].sh_addralign = al;
+            std::vector<uint8_t> out;
+            check(merge_elf64_objs(obj_a.buf.data(), obj_a.buf.size(),
+                                   obj_b.buf.data(), obj_b.buf.size(), out),
+                  "valid sh_addralign merge should succeed");
+            ParsedElf merged;
+            check(merged.parse(out.data(), out.size()), "merged valid alignment output should parse cleanly");
+            // .text has SHF_EXECINSTR so effective bal is max(al, 16); A's .text is 16 bytes
+            uint64_t eff_al = (al < 16) ? 16 : al;
+            uint64_t expected_b_off = eff_al; // align_up(16, eff_al) == eff_al for eff_al >= 16
+            uint64_t expected_text_sz = expected_b_off + 16;
+            bool saw_text = false, saw_func_b = false;
+            for (uint32_t i = 1; i < merged.nsh; i++) {
+                if (strcmp(merged.sec_name(i), ".text") == 0) {
+                    saw_text = (merged.sh[i].sh_size == expected_text_sz &&
+                                merged.sh[i].sh_addralign == eff_al);
+                }
+            }
+            for (uint32_t i = 1; i < merged.nsyms; i++) {
+                if (strcmp(merged.sym_name(i), "func_b") == 0) {
+                    saw_func_b = (merged.syms[i].st_value == expected_b_off);
+                }
+            }
+            check(saw_text, "merged .text size and sh_addralign should match expected alignment");
+            check(saw_func_b, "merged func_b st_value should match aligned offset");
+        }
+    }
+
     printf("ALL host_elf_merge tests passed!\n");
     return 0;
 }

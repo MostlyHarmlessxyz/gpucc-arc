@@ -80,6 +80,14 @@ static constexpr uint8_t  M_STB_LOCAL   = 0;
 static constexpr uint8_t  M_STB_GLOBAL  = 1;
 static constexpr uint8_t  M_STB_WEAK    = 2;
 static constexpr uint8_t  M_STT_SECTION = 3;
+static constexpr uint64_t MAX_SH_ADDRALIGN = 65536;
+static constexpr size_t   MAX_TOTAL_PAD    = 64ULL << 20;
+
+static inline bool is_valid_sh_addralign(uint64_t al) {
+    if (al == 0) return true;
+    if ((al & (al - 1)) != 0) return false;
+    return al <= MAX_SH_ADDRALIGN;
+}
 
 static inline bool in_range(uint64_t off, uint64_t size, size_t len) {
     uint64_t ulen = (uint64_t)len;
@@ -112,6 +120,7 @@ struct ParsedElf {
         sh = reinterpret_cast<const Elf64_Shdr*>(data + eh->e_shoff);
         nsh = eh->e_shnum;
         for (uint32_t i = 0; i < nsh; i++) {
+            if (!is_valid_sh_addralign(sh[i].sh_addralign)) return false;
             if (sh[i].sh_type != M_SHT_NOBITS && !in_range(sh[i].sh_offset, sh[i].sh_size, len)) return false;
         }
         if (eh->e_shstrndx >= nsh) return false;
@@ -229,9 +238,22 @@ struct FlatSvU32Map {
     }
 };
 
+static inline bool checked_align_up64(uint64_t v, uint64_t al, uint64_t& out) {
+    if (al <= 1) {
+        out = v;
+        return true;
+    }
+    if ((al & (al - 1)) != 0) return false;
+    uint64_t add = al - 1;
+    if (v > UINT64_MAX - add) return false;
+    out = (v + add) & ~add;
+    return true;
+}
+
 static inline uint64_t align_up64(uint64_t v, uint64_t al) {
-    if (al <= 1) return v;
-    return (v + al - 1) & ~(al - 1);
+    uint64_t out = v;
+    if (!checked_align_up64(v, al, out)) return v;
+    return out;
 }
 
 static inline bool merge_elf64_objs(
@@ -286,6 +308,7 @@ static inline bool merge_elf64_objs(
     }
 
     // 2. Merge or append content sections from B
+    size_t total_b_pad = 0;
     for (uint32_t i = 1; i < B.nsh; i++) {
         const char* nm = B.sec_name(i);
         if (is_meta_sec(B.sh[i], nm)) continue;
@@ -308,16 +331,28 @@ static inline bool merge_elf64_objs(
             if (bal > ms.sh_addralign) ms.sh_addralign = bal;
             ms.sh_flags |= B.sh[i].sh_flags;
             if (ms.sh_type == M_SHT_NOBITS) {
-                uint64_t off = align_up64(ms.nobits_size, bal);
+                uint64_t off = 0;
+                if (!checked_align_up64(ms.nobits_size, bal, off)) return false;
+                if (B.sh[i].sh_size > UINT64_MAX - off) return false;
                 b_delta[i] = off;
                 ms.nobits_size = off + B.sh[i].sh_size;
             } else {
-                uint64_t off = align_up64(ms.a_len, bal);
+                uint64_t off = 0;
+                if (!checked_align_up64((uint64_t)ms.a_len, bal, off)) return false;
+                if (off < (uint64_t)ms.a_len) return false;
+                uint64_t pad64 = off - (uint64_t)ms.a_len;
+                if (pad64 > MAX_SH_ADDRALIGN || pad64 > (uint64_t)SIZE_MAX) return false;
+                size_t pad = (size_t)pad64;
+                if (pad > MAX_TOTAL_PAD - total_b_pad) return false;
+                total_b_pad += pad;
+                if (B.sh[i].sh_size > (uint64_t)SIZE_MAX) return false;
+                size_t b_len = (size_t)B.sh[i].sh_size;
+                if (ms.a_len > SIZE_MAX - pad || ms.a_len + pad > SIZE_MAX - b_len) return false;
                 b_delta[i] = off;
-                ms.b_pad = (size_t)(off - ms.a_len);
-                if (B.sh[i].sh_size > 0) {
+                ms.b_pad = pad;
+                if (b_len > 0) {
                     ms.b_ptr = B.buf + B.sh[i].sh_offset;
-                    ms.b_len = (size_t)B.sh[i].sh_size;
+                    ms.b_len = b_len;
                 }
             }
             map_sec_B[i] = found;
@@ -630,19 +665,38 @@ static inline bool merge_elf64_objs(
 
     // 6. Compute layout & emit binary buffer
     out.clear();
-    out.reserve(a_sz + b_sz + 4096);
+    if (a_sz <= SIZE_MAX - b_sz && a_sz + b_sz <= SIZE_MAX - 4096) {
+        out.reserve(a_sz + b_sz + 4096);
+    }
     out.resize(sizeof(Elf64_Ehdr), 0);
 
-    auto pad_to = [&](uint64_t al) -> uint64_t {
-        uint64_t pos = align_up64(out.size(), al);
-        if (pos > out.size()) out.resize(pos, 0);
-        return pos;
+    auto pad_to = [&](uint64_t al, uint64_t& pos_out) -> bool {
+        uint64_t pos = 0;
+        if (!checked_align_up64((uint64_t)out.size(), al, pos)) return false;
+        if (pos > (uint64_t)SIZE_MAX) return false;
+        size_t target = (size_t)pos;
+        if (target > out.size()) out.resize(target, 0);
+        pos_out = pos;
+        return true;
     };
-    auto append_raw = [&](const void* ptr, size_t n) {
-        if (n == 0) return;
+    auto append_raw = [&](const void* ptr, size_t n) -> bool {
+        if (n == 0) return true;
         size_t pos = out.size();
+        if (n > SIZE_MAX - pos) return false;
         out.resize(pos + n);
         memcpy(out.data() + pos, ptr, n);
+        return true;
+    };
+    auto append_zeros = [&](size_t n) -> bool {
+        if (n == 0) return true;
+        size_t pos = out.size();
+        if (n > SIZE_MAX - pos) return false;
+        out.resize(pos + n, 0);
+        return true;
+    };
+    auto emit_fail = [&]() -> bool {
+        out.clear();
+        return false;
     };
 
     std::vector<Elf64_Shdr> shdrs(total_shdrs);
@@ -657,51 +711,51 @@ static inline bool merge_elf64_objs(
         shdrs[s].sh_addralign = ms.sh_addralign;
         shdrs[s].sh_entsize = ms.sh_entsize;
         if (ms.sh_type == M_SHT_NOBITS) {
-            shdrs[s].sh_offset = pad_to(16);
+            if (!pad_to(16, shdrs[s].sh_offset)) return emit_fail();
             shdrs[s].sh_size = ms.nobits_size;
         } else {
             uint64_t al = ms.sh_addralign;
             if (al < 16) al = 16;
             if (al > 4096) al = 4096;
-            shdrs[s].sh_offset = pad_to(al);
+            if (!pad_to(al, shdrs[s].sh_offset)) return emit_fail();
             shdrs[s].sh_size = ms.total_data_size();
-            if (ms.a_len) append_raw(ms.a_ptr, ms.a_len);
-            if (ms.b_pad) out.resize(out.size() + ms.b_pad, 0);
-            if (ms.b_len) append_raw(ms.b_ptr, ms.b_len);
+            if (!append_raw(ms.a_ptr, ms.a_len)) return emit_fail();
+            if (!append_zeros(ms.b_pad)) return emit_fail();
+            if (!append_raw(ms.b_ptr, ms.b_len)) return emit_fail();
         }
     }
 
     // .symtab
     shdrs[symtab_shndx].sh_name = nm_symtab;
     shdrs[symtab_shndx].sh_type = M_SHT_SYMTAB;
-    shdrs[symtab_shndx].sh_offset = pad_to(16);
+    if (!pad_to(16, shdrs[symtab_shndx].sh_offset)) return emit_fail();
     shdrs[symtab_shndx].sh_size = esyms.size() * sizeof(Elf64_Sym);
     shdrs[symtab_shndx].sh_link = strtab_shndx;
     shdrs[symtab_shndx].sh_info = first_global;
     shdrs[symtab_shndx].sh_addralign = 8;
     shdrs[symtab_shndx].sh_entsize = sizeof(Elf64_Sym);
-    append_raw(esyms.data(), esyms.size() * sizeof(Elf64_Sym));
+    if (!append_raw(esyms.data(), esyms.size() * sizeof(Elf64_Sym))) return emit_fail();
 
     // .strtab
     shdrs[strtab_shndx].sh_name = nm_strtab;
     shdrs[strtab_shndx].sh_type = M_SHT_STRTAB;
-    shdrs[strtab_shndx].sh_offset = pad_to(16);
+    if (!pad_to(16, shdrs[strtab_shndx].sh_offset)) return emit_fail();
     shdrs[strtab_shndx].sh_size = strtab.size();
     shdrs[strtab_shndx].sh_addralign = 1;
-    append_raw(strtab.data(), strtab.size());
+    if (!append_raw(strtab.data(), strtab.size())) return emit_fail();
 
     // .shstrtab
     shdrs[shstr_shndx].sh_name = nm_shstr;
     shdrs[shstr_shndx].sh_type = M_SHT_STRTAB;
-    shdrs[shstr_shndx].sh_offset = pad_to(16);
+    if (!pad_to(16, shdrs[shstr_shndx].sh_offset)) return emit_fail();
     shdrs[shstr_shndx].sh_size = shstrtab.size();
     shdrs[shstr_shndx].sh_addralign = 1;
-    append_raw(shstrtab.data(), shstrtab.size());
+    if (!append_raw(shstrtab.data(), shstrtab.size())) return emit_fail();
 
     // .note.GNU-stack
     shdrs[gnustk_shndx].sh_name = nm_gnustk;
     shdrs[gnustk_shndx].sh_type = M_SHT_PROGBITS;
-    shdrs[gnustk_shndx].sh_offset = pad_to(16);
+    if (!pad_to(16, shdrs[gnustk_shndx].sh_offset)) return emit_fail();
     shdrs[gnustk_shndx].sh_size = 0;
     shdrs[gnustk_shndx].sh_addralign = 1;
 
@@ -712,18 +766,19 @@ static inline bool merge_elf64_objs(
         shdrs[ridx].sh_name = rela_shname[s];
         shdrs[ridx].sh_type = M_SHT_RELA;
         shdrs[ridx].sh_flags = M_SHF_INFO_LINK;
-        shdrs[ridx].sh_offset = pad_to(16);
+        if (!pad_to(16, shdrs[ridx].sh_offset)) return emit_fail();
         shdrs[ridx].sh_size = msecs[s].relas.size() * sizeof(Elf64_Rela);
         shdrs[ridx].sh_link = symtab_shndx;
         shdrs[ridx].sh_info = s;
         shdrs[ridx].sh_addralign = 8;
         shdrs[ridx].sh_entsize = sizeof(Elf64_Rela);
-        append_raw(msecs[s].relas.data(), msecs[s].relas.size() * sizeof(Elf64_Rela));
+        if (!append_raw(msecs[s].relas.data(), msecs[s].relas.size() * sizeof(Elf64_Rela))) return emit_fail();
         ridx++;
     }
 
-    uint64_t shoff = pad_to(16);
-    append_raw(shdrs.data(), shdrs.size() * sizeof(Elf64_Shdr));
+    uint64_t shoff = 0;
+    if (!pad_to(16, shoff)) return emit_fail();
+    if (!append_raw(shdrs.data(), shdrs.size() * sizeof(Elf64_Shdr))) return emit_fail();
 
     // Fill ELF header
     Elf64_Ehdr eh{};
