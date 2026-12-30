@@ -64,6 +64,9 @@ struct Cache {
     AlgorithmScratch scan;
     const char* data = nullptr;
     uint32_t forced_size = 0;
+    static constexpr uint32_t kMinOutputBytes = 16 * 1024;
+    static constexpr uint32_t kMaxOutputBytes = 384 * 1024;
+    uint32_t output_bytes = kMinOutputBytes;
 
     // The VFS cache owns exactly one wave's macro epochs and split list.
     // Root order and PCH slots are the only per-wave inputs to the interpreter.
@@ -210,28 +213,46 @@ struct Cache {
         };
         DeviceBuffer<Progress> progress;
         auto result = progress.ensure(1);
-        // Most inputs are short split pieces. Grow on overflow before any
-        // result is published. A large expansion can also reduce the pool.
-        uint32_t output_bytes = 16 * 1024;
+        // Most inputs are short split pieces. Keep a bounded high-water mark
+        // across waves and retry single-chunk overflows inline into stage.
         size_t stage_bytes = std::clamp<size_t>(size_t(n) * 4096, 1 << 16, 8 << 20);
-        constexpr uint32_t stack_bytes = sizeof(PpIterFrame) * PP_ITER_MAX_STK;
         constexpr uint32_t scratch_bytes = 256 * 1024;
+        const size_t scratch_off = align_up(sizeof(PpIterFrame) * PP_ITER_MAX_STK, 16);
+        const size_t ccache_off = align_up(scratch_off + scratch_bytes,
+                                           std::max<size_t>(16, alignof(PpCallCache)));
+        const size_t cc_text_off = align_up(ccache_off + sizeof(PpCallCache), 16);
+        const size_t out_off = align_up(cc_text_off + PP_CCACHE_TEXT_CAP, 16);
         for (;;) {
             auto buf = stage.ensure(stage_bytes);
             size_t cap = stage.capacity();
-            size_t stride = align_up(size_t(output_bytes) + stack_bytes + scratch_bytes, 16);
             size_t wanted = worker_count(n, 1, 8, 0, 0);
             const size_t room = std::min(caps().max_alloc_bytes,
                                          checked_add(memory_budget().available_bytes / 2, scratch.capacity()));
+            size_t stride = align_up(out_off + size_t(output_bytes), 16);
+            if (room < stride && output_bytes > kMinOutputBytes) {
+                if (room > out_off) {
+                    const size_t fit = (room - out_off) & ~size_t(63);
+                    output_bytes = uint32_t(std::clamp<size_t>(fit, kMinOutputBytes, output_bytes));
+                } else {
+                    output_bytes = kMinOutputBytes;
+                }
+                stride = align_up(out_off + size_t(output_bytes), 16);
+            }
             size_t workers = std::min(wanted, room / stride);
             if (!workers) throw MemoryError("preprocessor expansion cannot fit one worker");
             auto work = scratch.ensure(checked_mul(workers, stride));
+            const uint32_t out_cap = output_bytes;
             queue().memset(result, 0, sizeof(Progress));
             auto event = KernelTimer::record(queue().parallel_for<Expand>(sycl::nd_range<1>(workers, 1),
                     [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(8)]] {
                 auto base = work + item.get_global_linear_id() * stride;
                 auto stack = reinterpret_cast<PpIterFrame*>(base);
-                auto tmp = base + stack_bytes + scratch_bytes;
+                auto cc = reinterpret_cast<PpCallCache*>(base + ccache_off);
+                auto cc_text = base + cc_text_off;
+                auto tmp = base + out_off;
+                cc->seq = 0;
+                cc->text_pos = 0;
+                for (uint32_t j = 0; j < PP_CCACHE_SIZE; ++j) cc->entries[j].tag = 0;
                 // Claim later chunks as workers finish. Indexed lengths and
                 // positions keep output in source order, including continuations.
                 for (size_t i = item.get_global_linear_id(); i < n;
@@ -242,7 +263,7 @@ struct Cache {
                     if (c.flags & CHK_TMPL_BLOB) { len[i] = c.src_len; continue; }
                     if (c.flags & CHK_RAW_COPY_SAFE) { len[i] = uint64_t(c.src_len) + 1; continue; }
 
-                    PpScratch scr{base + stack_bytes, 0, scratch_bytes};
+                    PpScratch scr{base + scratch_off, 0, scratch_bytes};
                     const auto& state = states[c.tu_id];
                     const char* input = vfs.d_data + c.src_off;
                     uint32_t bytes = c.src_len;
@@ -267,39 +288,69 @@ struct Cache {
                         input = joined;
                         bytes = used;
                     }
-                    PpOutBuf out{tmp, output_bytes, 0, false};
+                    const uint32_t exp_mark = scr.mark();
+                    cc->seq++;
+                    cc->text_pos = 0;
+                    PpOutBuf out{tmp, out_cap, 0, false};
                     PpExpCtx ctx{&state, &sh, &vfs, state.bloom, &scr, nullptr, bloom, nullptr, nullptr,
-                                 c.file_id, c.epoch, false, false, nullptr, nullptr, tmp, 9999, {}};
-                    if (!scr.err_code) pp_expand_iter(ctx, c.line_start, input, bytes, out, stack);
-                    out.putc('\n');
-                    if (scr.err_code || (out.overflow && out.len <= output_bytes)) {
-                        int code = scr.err_code ? scr.err_code : PP_ERR_STAGE;
-                        if (atomic_cas(&result->error, 0, code) == 0) result->tu = c.tu_id;
-                        return;
-                    }
-                    if (out.overflow) {
-                        atomic_max(&result->needed, out.len);
-                        continue;
-                    }
-                    uint64_t off = atomic_add(&result->used, uint64_t(out.len));
-                    if (off + out.len <= cap) {
-                        for (uint32_t k = 0; k < out.len; ++k) buf[off + k] = tmp[k];
-                        where[i] = uint32_t(off);
-                        len[i] = out.len;
+                                 c.file_id, c.epoch, false, false, cc, cc_text, tmp, 9999, {}};
+                    uint64_t off = 0;
+                    for (int attempt = 0; attempt < 2; ++attempt) {
+                        if (!scr.err_code) pp_expand_iter(ctx, c.line_start, input, bytes, out, stack);
+                        out.putc('\n');
+                        if (scr.err_code) {
+                            if (atomic_cas(&result->error, 0, scr.err_code) == 0) result->tu = c.tu_id;
+                            return;
+                        }
+                        if (out.len > uint32_t(INT32_MAX) - 16u ||
+                            (out.overflow && (attempt || out.len <= out.cap))) {
+                            if (atomic_cas(&result->error, int32_t(0), int32_t(PP_ERR_STAGE)) == 0) result->tu = c.tu_id;
+                            return;
+                        }
+                        if (attempt == 0) {
+                            if (!out.overflow) {
+                                off = atomic_add(&result->used, uint64_t(out.len));
+                                if (off + out.len <= cap) {
+                                    for (uint32_t k = 0; k < out.len; ++k) buf[off + k] = tmp[k];
+                                    where[i] = uint32_t(off);
+                                    len[i] = out.len;
+                                }
+                                break;
+                            }
+                            atomic_max(&result->needed, out.len);
+                            off = atomic_add(&result->used, uint64_t(out.len));
+                            if (off + out.len <= cap) {
+                                scr.restore(exp_mark);
+                                ctx.ccache = nullptr;
+                                ctx.cc_text = nullptr;
+                                ctx.root_out_buf = nullptr;
+                                ctx.used_dynamic_builtin = false;
+                                ctx.min_hs_hit = 9999;
+                                out = PpOutBuf{buf + off, out.len, 0, false};
+                            } else {
+                                break;
+                            }
+                        } else {
+                            where[i] = uint32_t(off);
+                            len[i] = out.len;
+                        }
                     }
                 }
             }));
             auto done = read(result);
             if (std::getenv("GPUCC_TRACE"))
                 std::fprintf(stderr, "[TRACE-PP] expansion chunks=%u workers=%zu output=%u time=%.3fms\n",
-                             n, workers, output_bytes, elapsed_ms(event));
+                             n, workers, out_cap, elapsed_ms(event));
             if (done.error)
                 throw std::runtime_error("preprocessor expansion TU " + std::to_string(done.tu) +
                                          ": " + pp_error_message(done.error));
-            if (done.used <= cap && !done.needed) break;
-            if (done.needed)
-                output_bytes = checked_offset(align_up(std::max(384u * 1024, done.needed), 64), INT32_MAX);
-            if (done.used > cap) stage_bytes = checked_offset(done.used, INT32_MAX);
+            if (done.needed > output_bytes && output_bytes < kMaxOutputBytes) {
+                uint32_t hint = checked_offset(align_up(std::min<uint32_t>(done.needed, kMaxOutputBytes), 64),
+                                               kMaxOutputBytes);
+                if (hint > output_bytes) output_bytes = hint;
+            }
+            if (done.used <= cap) break;
+            stage_bytes = checked_offset(done.used, INT32_MAX);
         }
         queue().fill(len + n, uint64_t(0), 1);
         exclusive_scan(queue(), scan, len, pos, size_t(n) + 1);

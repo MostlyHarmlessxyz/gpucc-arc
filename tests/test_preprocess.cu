@@ -1,6 +1,9 @@
 #include "../src/host_vfs.hpp"
 #include "../src/gpu_preprocess.cuh"
 #include <stdexcept>
+#ifdef GPUCC_SYCL
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -321,6 +324,168 @@ void test_overflow() {
     check(out[0].find("int after") != std::string::npos, "missing source after forced header");
 }
 
+#ifdef GPUCC_SYCL
+struct TraceCapture {
+    int saved_err = -1;
+    int fds[2] = {-1, -1};
+    bool had_env = false;
+    std::string prev_env;
+
+    TraceCapture() {
+        if (const char* prev = std::getenv("GPUCC_TRACE")) {
+            had_env = true;
+            prev_env = prev;
+        }
+        check(setenv("GPUCC_TRACE", "1", 1) == 0, "setenv GPUCC_TRACE failed");
+        check(pipe(fds) == 0, "pipe failed");
+        std::fflush(stderr);
+        saved_err = dup(STDERR_FILENO);
+        check(saved_err >= 0, "dup stderr failed");
+        check(dup2(fds[1], STDERR_FILENO) >= 0, "dup2 stderr failed");
+        close(fds[1]);
+        fds[1] = -1;
+    }
+
+    std::string finish() {
+        std::fflush(stderr);
+        if (saved_err >= 0) {
+            dup2(saved_err, STDERR_FILENO);
+            close(saved_err);
+            saved_err = -1;
+        }
+        if (had_env) setenv("GPUCC_TRACE", prev_env.c_str(), 1);
+        else unsetenv("GPUCC_TRACE");
+        std::string captured;
+        if (fds[0] >= 0) {
+            char buf[1024];
+            ssize_t n;
+            while ((n = read(fds[0], buf, sizeof(buf))) > 0) captured.append(buf, size_t(n));
+            close(fds[0]);
+            fds[0] = -1;
+        }
+        return captured;
+    }
+
+    ~TraceCapture() {
+        if (saved_err >= 0) {
+            std::fflush(stderr);
+            dup2(saved_err, STDERR_FILENO);
+            close(saved_err);
+        }
+        if (fds[1] >= 0) close(fds[1]);
+        if (fds[0] >= 0) close(fds[0]);
+        if (had_env) setenv("GPUCC_TRACE", prev_env.c_str(), 1);
+        else unsetenv("GPUCC_TRACE");
+    }
+};
+#endif
+
+// Repeated object-like and function-like macro calls plus >16 KiB chunks in a
+// multi-chunk wave. Verifies byte-identical output and zero full-wave retries.
+void test_call_cache_and_inline_retry() {
+    Project p;
+    const std::string defs =
+        "#define BASE 12345\n"
+        "#define OBJ_CALL ((BASE) + (BASE) + (BASE))\n"
+        "#define TINY(x) ((x) + (BASE))\n"
+        "#define WIDE(a, b) ((a) + (b) + (a) * (b) + ((a) ^ (b)) + ((a) | (b)) + (BASE))\n"
+        "#define ID(x) x\n"
+        "#define SEG \"" + std::string(512, 'm') + "\"\n";
+
+    std::string tu0 = defs +
+        "int a0 = OBJ_CALL;\nint a1 = OBJ_CALL;\nint a2 = OBJ_CALL;\n"
+        "int b0 = TINY(7);\nint b1 = TINY(9);\nint b2 = TINY(7);\n"
+        "int c0 = WIDE(3, 5);\nint c1 = WIDE(4, 6);\nint c2 = WIDE(3, 5);\n";
+
+    // Single chunk expanding to >24 KiB (>16 KiB initial output_bytes, <64 KiB stage).
+    std::string tu1 = defs + "static const char big[] =\n";
+    for (int i = 0; i < 48; ++i) tu1 += "SEG\n";
+    tu1 += ";\nint tail1 = TINY(7) + OBJ_CALL;\n";
+
+    // Continuation chunk (CHK_HAS_CONT) also expanding to >20 KiB to test exp_mark preservation.
+    std::string tu2 = defs + "static const char cont[] = ID(\n#if 1\n";
+    for (int i = 0; i < 40; ++i) tu2 += "SEG\n";
+    tu2 += "#else\n\"\"\n#endif\n);\nint tail2 = WIDE(3, 5);\n";
+
+    // Epoch change in another TU ensures per-chunk call cache invalidation via cc->seq.
+    std::string tu3 = defs +
+        "int d0 = OBJ_CALL;\n#undef BASE\n#define BASE 67890\nint d1 = OBJ_CALL;\nint d2 = TINY(7);\n";
+
+    Strings paths = {
+        p.write("cc0.c", tu0),
+        p.write("cc1.c", tu1),
+        p.write("cc2.c", tu2),
+        p.write("cc3.c", tu3),
+    };
+    Batch batch(p, paths);
+    const Strings out = batch.run("ccache-retry");
+
+    expect(out[0],
+           "int a0=((12345)+(12345)+(12345));"
+           "int a1=((12345)+(12345)+(12345));"
+           "int a2=((12345)+(12345)+(12345));"
+           "int b0=((7)+(12345));int b1=((9)+(12345));int b2=((7)+(12345));"
+           "int c0=((3)+(5)+(3)*(5)+((3)^(5))+((3)|(5))+(12345));"
+           "int c1=((4)+(6)+(4)*(6)+((4)^(6))+((4)|(6))+(12345));"
+           "int c2=((3)+(5)+(3)*(5)+((3)^(5))+((3)|(5))+(12345));",
+           "repeated object-like and function-like macro calls");
+    check(std::count(out[1].begin(), out[1].end(), 'm') == 48 * 512, "tu1 >16 KiB chunk payload");
+    check(out[1].find("tail1") != std::string::npos, "tu1 tail after >16 KiB chunk");
+    check(std::count(out[2].begin(), out[2].end(), 'm') == 40 * 512, "tu2 continuation >16 KiB payload");
+    check(out[2].find("tail2") != std::string::npos, "tu2 tail after continuation >16 KiB chunk");
+    expect(out[3],
+           "int d0=((12345)+(12345)+(12345));"
+           "int d1=((67890)+(67890)+(67890));"
+           "int d2=((7)+(67890));",
+           "epoch change invalidates call cache");
+
+#ifdef GPUCC_SYCL
+    if (!dump_pp) {
+        auto count_expansions = [](const std::string& trace, uint32_t& last_output) {
+            size_t count = 0;
+            size_t pos = 0;
+            const std::string needle = "[TRACE-PP] expansion ";
+            while ((pos = trace.find(needle, pos)) != std::string::npos) {
+                ++count;
+                const size_t out_pos = trace.find("output=", pos);
+                if (out_pos != std::string::npos)
+                    last_output = static_cast<uint32_t>(std::strtoul(trace.c_str() + out_pos + 7, nullptr, 10));
+                pos += needle.size();
+            }
+            return count;
+        };
+
+        pp_invalidate_cache();
+        uint32_t cold_output = 0;
+        std::string cold_trace;
+        Strings cold_out;
+        {
+            TraceCapture cap;
+            cold_out = batch.run("ccache-retry-cold");
+            cold_trace = cap.finish();
+        }
+        check(cold_out == out, "cold ccache-retry output mismatch");
+        check(count_expansions(cold_trace, cold_output) == 1,
+              "expected 1 expansion launch (zero full-wave retries), trace:\n" + cold_trace);
+        check(cold_output == 16 * 1024, "expected initial output_bytes=16384, got " + std::to_string(cold_output));
+
+        uint32_t warm_output = 0;
+        std::string warm_trace;
+        Strings warm_out;
+        {
+            TraceCapture cap;
+            warm_out = batch.run("ccache-retry-warm");
+            warm_trace = cap.finish();
+        }
+        check(warm_out == out, "warm ccache-retry output mismatch");
+        check(count_expansions(warm_trace, warm_output) == 1,
+              "expected 1 warm expansion launch, trace:\n" + warm_trace);
+        check(warm_output > 16 * 1024 && warm_output <= 384 * 1024,
+              "expected persisted output_bytes in (16384, 393216], got " + std::to_string(warm_output));
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -343,6 +508,7 @@ int main(int argc, char** argv) {
         if (recovery) test_recovery();
         if (!boundary && !overflow && !recovery) {
             test_small();
+            test_call_cache_and_inline_retry();
             if (!small) test_pch();
         }
         pp_release_cache();
