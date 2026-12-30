@@ -57,7 +57,7 @@ build/gpucc-client: src/gpucc_client.c src/daemon_security.h | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
 build/test_daemon_security: tests/test_daemon_security.cpp src/daemon_security.h | build
-	$(CXX) -std=c++17 -O2 -Wall -Wextra -Isrc $< -o $@
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread -Isrc $< -o $@
 
 test-daemon-security: build/test_daemon_security build/gpucc-client
 	./build/test_daemon_security ./build/gpucc-client
