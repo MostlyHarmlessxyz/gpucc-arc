@@ -158,6 +158,7 @@ inline void post_ir(Batch& batch, Program& prog, uint32_t tus, uint32_t jobs, Em
         for (size_t s = lane; s < env.num_syms; s += post::group_size) {
             const uint32_t entry = map[size_t(tu) * stride + s];
             auto& sym = env.syms[s];
+            sym.is_referenced &= ~8u;
             if (entry & post::referenced) sym.is_referenced |= 4u;
             if (!(entry >> post::shift)) continue;
             const uint32_t j = (entry >> post::shift) - 1;

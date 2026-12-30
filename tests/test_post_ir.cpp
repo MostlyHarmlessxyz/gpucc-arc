@@ -214,12 +214,56 @@ void invalid_inputs() {
     bad({op(IR_RET), op(IR_RET)});
 }
 
+void clears_stale_asm_flag() {
+    Batch batch;
+    Program prog;
+    batch.sym_cap = 4;
+    std::vector<SymRec> syms(4);
+    syms[0].kind = SYM_FUNC; syms[0].linkage = LINK_GLOBAL; syms[0].is_defined = 1; syms[0].is_referenced = 8u | 2u;
+    syms[1].kind = SYM_FUNC; syms[1].linkage = LINK_STATIC; syms[1].is_defined = 1; syms[1].is_referenced = 8u;
+    syms[2].kind = SYM_FUNC; syms[2].linkage = LINK_GLOBAL; syms[2].is_defined = 1; syms[2].is_referenced = 0u;
+    syms[3].kind = SYM_VAR;  syms[3].linkage = LINK_GLOBAL; syms[3].is_defined = 1; syms[3].is_referenced = 8u | 1u;
+    std::vector<TuEnv> envs(1);
+    envs[0].syms = upload(batch.symbols, syms);
+    envs[0].num_syms = envs[0].max_syms = 4;
+    envs[0].has_real_asm = 1;
+    upload(batch.envs, envs);
+
+    std::vector<FuncJob> jobs(3);
+    for (uint32_t i = 0; i < 3; ++i) jobs[i].sym_id = i;
+    std::vector<IrFuncMeta> meta{{0, 1, 0, 0}, {1, 1, 0, 0}, {2, 1, 0, 0}};
+    std::vector<IrOp> ops{op(IR_RET), op(IR_INLINE_ASM), op(IR_INLINE_ASM)};
+    upload(batch.jobs, jobs);
+    upload(prog.meta, meta);
+    upload(prog.ops, ops);
+    prog.capacity = ops.size();
+
+    post_ir(batch, prog, 1, 3);
+    syms[0].is_referenced = 2u;
+    syms[1].is_referenced = 0u;
+    syms[1].linkage = LINK_LOCAL;
+    syms[1].is_defined = 0;
+    syms[2].is_referenced = 8u;
+    syms[3].is_referenced = 1u;
+    compare("cleared stale asm flags", batch.symbols, syms);
+
+    // Re-run post_ir on the reused TuEnv after removing inline asm from sym 2.
+    ops[2] = op(IR_RET);
+    upload(prog.ops, ops);
+    post_ir(batch, prog, 1, 3);
+    syms[2].is_referenced = 0u;
+    envs[0].has_real_asm = 0;
+    compare("reused TuEnv symbols", batch.symbols, syms);
+    compare("reused TuEnv flags", batch.envs, envs);
+}
+
 } // namespace
 
 int main() try {
     graph();
     no_functions();
     invalid_inputs();
+    clears_stale_asm_flag();
     puts("Post-IR reachability and assembly classification passed");
     return 0;
 } catch (const std::exception& ex) {

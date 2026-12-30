@@ -169,10 +169,16 @@ $(OBJDIR)/test_elf: $(OBJDIR)/test_elf.o $(OBJDIR)/sycl_elf$(IMAGE).o
 test-elf: $(OBJDIR)/test_elf
 	$<
 
+$(OBJDIR)/test_assembly: $(OBJDIR)/test_assembly.o $(OBJDIR)/sycl_assembly$(IMAGE).o
+	$(GPU_CXX) $(GPU_LINK) $^ -o $@
+
+test-assembly: $(OBJDIR)/test_assembly
+	$<
+
 test-codegen: $(OBJDIR)/test_codegen
 	$<
 
-.PHONY: test-decl test-codegen test-elf
+.PHONY: test-decl test-codegen test-elf test-assembly
 
 $(OBJDIR)/test_%.o: tests/test_%.cpp Makefile | $(OBJDIR)
 	$(GPU_CXX) $(GPU_COMPILE) -Isrc -MMD -MP -c $< -o $@
@@ -183,14 +189,14 @@ test-vfs: $(OBJDIR)/test_vfs
 test-finalizer: $(OBJDIR)/test_finalizer
 	$<
 
-INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach ir post_ir host_asm_emit)
+INFRA_TESTS := $(addprefix $(OBJDIR)/test_,runtime collectives algorithms parser_stack type_traversal pch_clone reach ir post_ir assembly host_asm_emit)
 test-infra: $(INFRA_TESTS)
 	@set -e; for t in $^; do echo "==> $$t"; "$$t"; done
 
 test-softfloat: $(OBJDIR)/test_softfloat
 	$<
 
-test-sycl-stages: test-infra test-softfloat test-vfs test-finalizer test-preprocess test-lexer test-index test-frontend test-decl test-codegen test-elf
+test-sycl-stages: test-infra test-softfloat test-vfs test-finalizer test-preprocess test-lexer test-index test-frontend test-decl test-codegen test-elf test-assembly
 test: test-infra test-softfloat test-vfs test-finalizer test-preprocess test-lexer test-index
 .PHONY: test-infra test-softfloat test-vfs test-finalizer test-sycl-stages
 endif

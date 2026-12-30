@@ -138,7 +138,7 @@ struct Writer {
 
     // Aliases targeting a GPU definition are already in its ELF. Only
     // send aliases of host-assembled functions to the matching assembler.
-    void alias(const TuDesc& td, uint32_t sid) {
+    void alias(uint32_t sid) {
         const auto& sym = env.syms[sid];
         uint32_t target = sid;
         for (size_t step = 0; step < env.num_syms && env.syms[target].is_alias; ++step) {
@@ -150,15 +150,11 @@ struct Writer {
             if (id < 0 || uint32_t(id) >= env.num_syms) return;
             target = id;
         }
-        for (size_t j = 0; j < td.func_count; ++j) {
-            const auto& job = in.jobs[td.func_start + j];
-            if (job.sym_id != target || !assembly_job(job)) continue;
-            uint64_t nm = symbol(sid), to = symbol(target);
-            if constexpr (Copy) out.aliases[pos.aliases] = {uint32_t(nm), uint32_t(nm >> 32),
-                uint32_t(to), uint32_t(to >> 32), sym.linkage, sym.is_weak, 0};
-            ++pos.aliases;
-            break;
-        }
+        if (env.syms[target].is_alias || !(env.syms[target].is_referenced & 8u)) return;
+        uint64_t nm = symbol(sid), to = symbol(target);
+        if constexpr (Copy) out.aliases[pos.aliases] = {uint32_t(nm), uint32_t(nm >> 32),
+            uint32_t(to), uint32_t(to >> 32), sym.linkage, sym.is_weak, 0};
+        ++pos.aliases;
     }
 };
 
@@ -213,11 +209,11 @@ inline void gather(sycl::nd_item<1> it, const Input& in, Plan* plans, Packed out
         if constexpr (Copy) {
             if (!sycl::any_of_group(group, use)) continue;
             Writer<false> count{in, env, {}, {}};
-            if (use) count.alias(td, sid);
+            if (use) count.alias(sid);
             Size start{0, prefix(group, base.aliases, count.pos.aliases), 0,
                        prefix(group, base.names, count.pos.names), 0};
-            if (use) Writer<true>{in, env, out, start}.alias(td, sid);
-        } else if (use) total.alias(td, sid);
+            if (use) Writer<true>{in, env, out, start}.alias(sid);
+        } else if (use) total.alias(sid);
     }
     if constexpr (!Copy) {
         auto sum = [&](size_t x) { return sycl::reduce_over_group(group, x, sycl::plus<size_t>()); };
@@ -353,6 +349,10 @@ std::shared_ptr<Assembly> capture_assembly(const Batch& batch, const Program& pr
     download(mini.strs, out.names, size.names);
     download(mini.asms, out.text, size.text);
     return result;
+}
+
+const host_asm::MiniGasWavePack& assembly_mini(const Assembly& inputs) {
+    return inputs.mini;
 }
 
 void finish_assembly(std::shared_ptr<Assembly> inputs, CompiledObjResult& out) {
