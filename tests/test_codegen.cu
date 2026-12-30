@@ -250,6 +250,150 @@ void check_pch_precomputed_pairs() {
         throw std::runtime_error("gpu_release_multi_pch did not reset pairs_matched");
 }
 
+void check_match_pairs() {
+    using Kinds = std::vector<uint8_t>;
+
+    // Empty stream is a no-op even with null pointers.
+    gpu::d::match_pairs(TokenStreamSoA{});
+
+    // Non-empty stream with null pointers must throw invalid_argument.
+    for (int mode = 0; mode < 2; ++mode) {
+        TokenStreamSoA bad{};
+        bad.total_tokens = 1;
+        uint8_t dummy_kind = TK_EOF;
+        uint32_t dummy_match = UINT32_MAX;
+        if (mode == 0) bad.d_match = &dummy_match;
+        else bad.d_kind = &dummy_kind;
+        bool threw = false;
+        try {
+            gpu::d::match_pairs(bad);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw) throw std::runtime_error("match_pairs accepted null stream pointer");
+    }
+
+    auto verify = [](const std::string& label, const Kinds& kinds) {
+        const uint32_t n = static_cast<uint32_t>(kinds.size());
+        // Pre-populate d_match with brace sentinel values and UINT32_MAX elsewhere
+        // to verify brace entries and non-delimiter slots are preserved untouched.
+        constexpr uint32_t poison = 0x5a5a5a5au;
+        constexpr uint32_t brace_tag = 0x42420000u;
+        std::vector<uint32_t> init_match(n + 16, poison);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (kinds[i] == TK_LBRACE || kinds[i] == TK_RBRACE) init_match[i] = brace_tag | (i & 0xffffu);
+            else init_match[i] = UINT32_MAX;
+        }
+
+        // CPU per-kind stack reference, reset at every TK_EOF boundary.
+        std::vector<uint32_t> expected = init_match;
+        std::vector<uint32_t> pstack, bstack;
+        for (uint32_t i = 0; i < n; ++i) {
+            switch (kinds[i]) {
+                case TK_LPAREN: pstack.push_back(i); break;
+                case TK_RPAREN:
+                    if (!pstack.empty()) {
+                        const uint32_t open = pstack.back();
+                        pstack.pop_back();
+                        expected[open] = i;
+                        expected[i] = open;
+                    }
+                    break;
+                case TK_LBRACK: bstack.push_back(i); break;
+                case TK_RBRACK:
+                    if (!bstack.empty()) {
+                        const uint32_t open = bstack.back();
+                        bstack.pop_back();
+                        expected[open] = i;
+                        expected[i] = open;
+                    }
+                    break;
+                case TK_EOF:
+                    pstack.clear();
+                    bstack.clear();
+                    break;
+                default: break;
+            }
+        }
+
+        gpu::DeviceBuffer<uint8_t> d_kind;
+        gpu::DeviceBuffer<uint32_t> d_match;
+        gpu::memcpy(d_kind.ensure(n), kinds.data(), n);
+        gpu::memcpy(d_match.ensure(init_match.size()), init_match.data(),
+                    gpu::checked_bytes<uint32_t>(init_match.size()));
+
+        TokenStreamSoA ts{};
+        ts.total_tokens = ts.cap_tokens = n;
+        ts.d_kind = d_kind.data();
+        ts.d_match = d_match.data();
+        gpu::d::match_pairs(ts);
+
+        std::vector<uint32_t> actual(init_match.size());
+        gpu::memcpy(actual.data(), d_match.data(), gpu::checked_bytes<uint32_t>(actual.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+            if (actual[i] != expected[i]) {
+                fprintf(stderr, "match_pairs(%s) token %u kind %u: expected %u got %u\n",
+                        label.c_str(), i, kinds[i], expected[i], actual[i]);
+                throw std::runtime_error("match_pairs mismatch in " + label);
+            }
+        }
+        for (size_t i = n; i < actual.size(); ++i) {
+            if (actual[i] != poison)
+                throw std::runtime_error("match_pairs wrote past logical end in " + label);
+        }
+    };
+
+    verify("no delimiters", {TK_IDENT, TK_LBRACE, TK_RBRACE, TK_EOF});
+    verify("single open paren", {TK_LPAREN, TK_EOF});
+    verify("single close brack", {TK_RBRACK, TK_EOF});
+    verify("nested parens and brackets",
+           {TK_LBRACE, TK_LPAREN, TK_LPAREN, TK_LBRACK, TK_IDENT, TK_RBRACK, TK_RPAREN,
+            TK_LBRACK, TK_RBRACK, TK_RPAREN, TK_RBRACE, TK_EOF});
+    verify("interleaved parens and brackets",
+           {TK_LPAREN, TK_LBRACK, TK_RPAREN, TK_RBRACK,
+            TK_LBRACK, TK_LPAREN, TK_LBRACK, TK_LPAREN, TK_RBRACK, TK_RPAREN, TK_RBRACK, TK_RPAREN, TK_EOF});
+    verify("unbalanced negative depth",
+           {TK_RPAREN, TK_RPAREN, TK_LPAREN, TK_LPAREN, TK_RPAREN, TK_RPAREN, TK_LPAREN,
+            TK_RBRACK, TK_RBRACK, TK_RBRACK, TK_LBRACK, TK_LBRACK, TK_RBRACK, TK_LBRACK, TK_EOF});
+    verify("multi-TU EOF boundaries",
+           {TK_LPAREN, TK_LBRACK, TK_EOF, TK_RPAREN, TK_RBRACK, TK_LPAREN, TK_RPAREN, TK_EOF,
+            TK_RPAREN, TK_LPAREN, TK_EOF, TK_RPAREN, TK_LBRACK, TK_RBRACK});
+
+    // Tile and 16-token vector crossings with EOFs at exact edges.
+    {
+        Kinds k(15, TK_IDENT);
+        k.insert(k.end(), {TK_LPAREN, TK_RPAREN});
+        k.resize(4095, TK_INT);
+        k.insert(k.end(), {TK_LBRACK, TK_RBRACK});
+        k.resize(8191, TK_IDENT);
+        k.insert(k.end(), {TK_EOF, TK_EOF, TK_LPAREN, TK_EOF, TK_RPAREN, TK_EOF});
+        k.push_back(TK_LPAREN);
+        for (int i = 0; i < 4097; ++i)
+            k.insert(k.end(), {TK_LPAREN, TK_LBRACK, TK_RBRACK, TK_RPAREN});
+        k.insert(k.end(), {TK_RPAREN, TK_EOF});
+        verify("tile and vector crossings", k);
+    }
+
+    // Wide >32-bit key path: >65536 TUs combined with deep nesting (>32768).
+    {
+        Kinds k{TK_LPAREN, TK_EOF};
+        k.insert(k.end(), 32769, TK_LPAREN);
+        k.push_back(TK_LBRACE);
+        k.push_back(TK_RBRACE);
+        k.insert(k.end(), 32769, TK_RPAREN);
+        k.push_back(TK_EOF);
+        k.insert(k.end(), 65534, TK_EOF);
+        k.insert(k.end(), {TK_RBRACK, TK_LBRACK, TK_RBRACK, TK_EOF});
+        verify("wide 64-bit keys", k);
+    }
+
+    // Reuse cache after wide keys, then release and re-run.
+    verify("reuse after wide keys", {TK_LPAREN, TK_LBRACK, TK_RBRACK, TK_RPAREN, TK_EOF});
+    gpu::d::release_match_cache();
+    verify("recreate after release", {TK_LBRACK, TK_LPAREN, TK_RPAREN, TK_RBRACK, TK_EOF});
+    gpu::d::release_match_cache();
+}
+
 } // namespace
 
 int main() try {
@@ -311,6 +455,7 @@ int main() try {
     gpu_frontend_release_cache();
     HostVfsBuilder::free_gpu(vfs);
     check_pch_precomputed_pairs();
+    check_match_pairs();
     puts("Native A750 IR, branches and switch code generation passed");
     return 0;
 } catch (const std::exception& e) {

@@ -14,7 +14,9 @@ namespace gpu::d {
 namespace {
 static_assert(sizeof(IrOp) == 16);
 
-class Match;
+class MatchReduce;
+template <class Key> class MatchEmit;
+template <class Key> class MatchLink;
 class Plan;
 class Stitch;
 class Validate;
@@ -553,7 +555,227 @@ void reject(const FuncJob& job, const Failure& failure) {
     }
 }
 
+constexpr uint32_t MATCH_THREADS = 256;
+constexpr uint32_t MATCH_EPT = 16;
+constexpr uint32_t MATCH_TILE = MATCH_THREADS * MATCH_EPT;
+
+inline unsigned match_bits(uint64_t count) {
+    unsigned bits = 0;
+    for (uint64_t v = count ? count - 1 : 0; v; v >>= 1) ++bits;
+    return bits;
+}
+
+struct MatchCache {
+    AlgorithmScratch scratch;
+    DeviceBuffer<int32_t> pdeltas, bdeltas;
+    DeviceBuffer<uint32_t> counts, eofs;
+    DeviceBuffer<uint8_t> keys, sorted_keys;
+    DeviceBuffer<uint32_t> values, sorted_values;
+
+    void run(const TokenStreamSoA& stream) {
+        auto& q = queue();
+        const uint32_t n = stream.total_tokens;
+        const uint32_t blocks = n / MATCH_TILE + (n % MATCH_TILE != 0);
+        const sycl::nd_range<1> range(size_t(blocks) * MATCH_THREADS, MATCH_THREADS);
+        auto* pdelta = pdeltas.ensure(blocks);
+        auto* bdelta = bdeltas.ensure(blocks);
+        auto* count = counts.ensure(blocks + 1);
+        auto* eof = eofs.ensure(blocks + 1);
+        const uint8_t* d_kind = stream.d_kind;
+        uint32_t* d_match = stream.d_match;
+
+        q.fill(count + blocks, 0u, 1);
+        q.fill(eof + blocks, 0u, 1);
+
+        KernelTimer::record(q.parallel_for<MatchReduce>(range, [=](sycl::nd_item<1> item) {
+            const uint32_t bid = item.get_group_linear_id();
+            const uint32_t lane = item.get_local_linear_id();
+            const uint32_t base = bid * MATCH_TILE + lane * MATCH_EPT;
+            int32_t my_pdelta = 0;
+            int32_t my_bdelta = 0;
+            uint32_t my_cnt = 0;
+            uint32_t my_eof = 0;
+
+            if (base + MATCH_EPT <= n) {
+                const gpu::Uint4 v = *reinterpret_cast<const gpu::Uint4*>(d_kind + base);
+                const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint32_t word = w[wi];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint8_t k = static_cast<uint8_t>(word >> (b * 8));
+                        if (k == TK_LPAREN) { ++my_pdelta; ++my_cnt; }
+                        else if (k == TK_RPAREN) { --my_pdelta; ++my_cnt; }
+                        else if (k == TK_LBRACK) { ++my_bdelta; ++my_cnt; }
+                        else if (k == TK_RBRACK) { --my_bdelta; ++my_cnt; }
+                        else if (k == TK_EOF) { ++my_eof; }
+                    }
+                }
+            } else if (base < n) {
+                const uint32_t lim = n - base;
+                for (uint32_t b = 0; b < lim; ++b) {
+                    const uint8_t k = d_kind[base + b];
+                    if (k == TK_LPAREN) { ++my_pdelta; ++my_cnt; }
+                    else if (k == TK_RPAREN) { --my_pdelta; ++my_cnt; }
+                    else if (k == TK_LBRACK) { ++my_bdelta; ++my_cnt; }
+                    else if (k == TK_RBRACK) { --my_bdelta; ++my_cnt; }
+                    else if (k == TK_EOF) { ++my_eof; }
+                }
+            }
+
+            const auto grp = item.get_group();
+            const int32_t blk_pd = sycl::reduce_over_group(grp, my_pdelta, sycl::plus<int32_t>());
+            const int32_t blk_bd = sycl::reduce_over_group(grp, my_bdelta, sycl::plus<int32_t>());
+            const uint32_t blk_cnt = sycl::reduce_over_group(grp, my_cnt, sycl::plus<uint32_t>());
+            const uint32_t blk_eof = sycl::reduce_over_group(grp, my_eof, sycl::plus<uint32_t>());
+            if (lane == 0) {
+                pdelta[bid] = blk_pd;
+                bdelta[bid] = blk_bd;
+                count[bid] = blk_cnt;
+                eof[bid] = blk_eof;
+            }
+        }));
+
+        exclusive_scan(q, scratch, pdelta, pdelta, blocks);
+        exclusive_scan(q, scratch, bdelta, bdelta, blocks);
+        exclusive_scan(q, scratch, count, count, blocks + 1);
+        exclusive_scan(q, scratch, eof, eof, blocks + 1);
+
+        uint32_t delims = 0, num_eofs = 0;
+        gpu::memcpy(&delims, count + blocks, sizeof(delims));
+        if (delims < 2) return;
+        gpu::memcpy(&num_eofs, eof + blocks, sizeof(num_eofs));
+
+        const unsigned depth_bits = match_bits(uint64_t(delims) * 2ull);
+        const unsigned tu_bits = match_bits(uint64_t(num_eofs) + 1ull);
+        const unsigned key_bits = depth_bits + 1u + tu_bits;
+
+        auto emit_and_link = [&](auto key_tag) {
+            using Key = decltype(key_tag);
+            auto* input = reinterpret_cast<Key*>(keys.ensure(checked_bytes<Key>(delims)));
+            auto* positions = values.ensure(delims);
+            auto* output = reinterpret_cast<Key*>(sorted_keys.ensure(checked_bytes<Key>(delims)));
+            auto* sorted = sorted_values.ensure(delims);
+            const int64_t bias = static_cast<int64_t>(delims);
+
+            KernelTimer::record(q.parallel_for<MatchEmit<Key>>(range, [=](sycl::nd_item<1> item) {
+                const uint32_t bid = item.get_group_linear_id();
+                const uint32_t lane = item.get_local_linear_id();
+                const uint32_t block_base = bid * MATCH_TILE;
+                const uint32_t tbase = block_base + lane * MATCH_EPT;
+                const bool has_eof = eof[bid + 1] != eof[bid];
+
+                uint8_t ks[MATCH_EPT];
+                uint32_t tcnt = 0;
+                int32_t my_pdelta = 0;
+                int32_t my_bdelta = 0;
+                uint32_t my_cnt = 0;
+                uint32_t my_eof = 0;
+
+                if (tbase + MATCH_EPT <= n) {
+                    tcnt = MATCH_EPT;
+                    const gpu::Uint4 v = *reinterpret_cast<const gpu::Uint4*>(d_kind + tbase);
+                    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+                    #pragma unroll
+                    for (int wi = 0; wi < 4; ++wi) {
+                        const uint32_t word = w[wi];
+                        #pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint8_t k = static_cast<uint8_t>(word >> (b * 8));
+                            ks[wi * 4 + b] = k;
+                            if (k == TK_LPAREN) { ++my_pdelta; ++my_cnt; }
+                            else if (k == TK_RPAREN) { --my_pdelta; ++my_cnt; }
+                            else if (k == TK_LBRACK) { ++my_bdelta; ++my_cnt; }
+                            else if (k == TK_RBRACK) { --my_bdelta; ++my_cnt; }
+                            else if (k == TK_EOF) { ++my_eof; }
+                        }
+                    }
+                } else if (tbase < n) {
+                    tcnt = n - tbase;
+                    for (uint32_t b = 0; b < tcnt; ++b) {
+                        const uint8_t k = d_kind[tbase + b];
+                        ks[b] = k;
+                        if (k == TK_LPAREN) { ++my_pdelta; ++my_cnt; }
+                        else if (k == TK_RPAREN) { --my_pdelta; ++my_cnt; }
+                        else if (k == TK_LBRACK) { ++my_bdelta; ++my_cnt; }
+                        else if (k == TK_RBRACK) { --my_bdelta; ++my_cnt; }
+                        else if (k == TK_EOF) { ++my_eof; }
+                    }
+                }
+
+                const auto grp = item.get_group();
+                const int32_t t_pd_off = sycl::exclusive_scan_over_group(grp, my_pdelta, sycl::plus<int32_t>());
+                const int32_t t_bd_off = sycl::exclusive_scan_over_group(grp, my_bdelta, sycl::plus<int32_t>());
+                const uint32_t t_cnt_off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<uint32_t>());
+                const uint32_t t_eof_off = has_eof
+                    ? sycl::exclusive_scan_over_group(grp, my_eof, sycl::plus<uint32_t>())
+                    : 0u;
+
+                int32_t p_raw = pdelta[bid] + t_pd_off;
+                int32_t b_raw = bdelta[bid] + t_bd_off;
+                uint32_t out_pos = count[bid] + t_cnt_off;
+                uint32_t cur_tu = eof[bid] + t_eof_off;
+
+                for (uint32_t b = 0; b < tcnt; ++b) {
+                    const uint8_t k = ks[b];
+                    if (k == TK_LPAREN || k == TK_RPAREN || k == TK_LBRACK || k == TK_RBRACK) {
+                        int32_t kd;
+                        Key kind_bit;
+                        if (k == TK_LPAREN) {
+                            kd = p_raw++;
+                            kind_bit = 0;
+                        } else if (k == TK_RPAREN) {
+                            kd = --p_raw;
+                            kind_bit = 0;
+                        } else if (k == TK_LBRACK) {
+                            kd = b_raw++;
+                            kind_bit = 1;
+                        } else {
+                            kd = --b_raw;
+                            kind_bit = 1;
+                        }
+                        const Key biased = static_cast<Key>(static_cast<int64_t>(kd) + bias);
+                        Key key = (kind_bit << depth_bits) | biased;
+                        if (tu_bits) key |= static_cast<Key>(cur_tu) << (depth_bits + 1u);
+                        input[out_pos] = key;
+                        positions[out_pos] = tbase + b;
+                        ++out_pos;
+                    } else if (k == TK_EOF && has_eof) {
+                        ++cur_tu;
+                    }
+                }
+            }));
+
+            radix_sort_pairs(q, scratch, input, output, positions, sorted, delims, 0, key_bits);
+
+            KernelTimer::record(q.parallel_for<MatchLink<Key>>(sycl::range<1>(delims - 1u),
+                    [=](sycl::id<1> id) {
+                const uint32_t i = id[0];
+                if (output[i] != output[i + 1u]) return;
+                const uint32_t a = sorted[i];
+                const uint32_t b = sorted[i + 1u];
+                const uint8_t ka = d_kind[a];
+                const uint8_t kb = d_kind[b];
+                if ((ka == TK_LPAREN && kb == TK_RPAREN) || (ka == TK_LBRACK && kb == TK_RBRACK)) {
+                    d_match[a] = b;
+                    d_match[b] = a;
+                }
+            }));
+        };
+
+        if (key_bits <= 32u) emit_and_link(uint32_t{});
+        else emit_and_link(uint64_t{});
+    }
+};
+
+std::unique_ptr<MatchCache> match_cache;
+
 } // namespace
+
+void release_match_cache() {
+    match_cache.reset();
+}
 
 // Match once per source stream, including inline-only helpers. Cloned PCH
 // functions must not write the same cells.
@@ -561,24 +783,13 @@ void match_pairs(TokenStreamSoA stream) {
     if (!stream.total_tokens) return;
     if (!stream.d_kind || !stream.d_match)
         throw std::invalid_argument("D1 requires a structurally indexed token stream");
-    KernelTimer::record(queue().parallel_for<Match>(sycl::range<1>(stream.total_tokens),
-            [=](sycl::id<1> id) {
-        const uint32_t p = id[0];
-        const uint8_t open = stream.d_kind[p];
-        if (open != TK_LPAREN && open != TK_LBRACK) return;
-        const uint8_t close = open == TK_LPAREN ? TK_RPAREN : TK_RBRACK;
-        uint32_t depth = 1;
-        for (uint32_t i = p + 1; i < stream.total_tokens; ++i) {
-            auto k = stream.d_kind[i];
-            if (k == TK_EOF) break;
-            if (k == open) ++depth;
-            if (k == close && --depth == 0) {
-                stream.d_match[p] = i;
-                stream.d_match[i] = p;
-                return;
-            }
-        }
-    }));
+    try {
+        if (!match_cache) match_cache = std::make_unique<MatchCache>();
+        match_cache->run(stream);
+    } catch (...) {
+        release_match_cache();
+        throw;
+    }
 }
 
 void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,

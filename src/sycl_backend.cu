@@ -18,6 +18,7 @@ static std::unique_ptr<Pipeline> pipeline;
 
 void gpu_arch_d_release_pool() {
     gpu::d::pipeline.reset();
+    gpu::d::release_match_cache();
 }
 
 bool gpu_restore_parsed_wave(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, CompileProfile& prof,

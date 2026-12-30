@@ -9,6 +9,7 @@ namespace gpu::d {
 struct ParseWork;
 void submit_stack(ParseWork work);
 void match_pairs(TokenStreamSoA stream);
+void release_match_cache();
 
 struct RetryParse {
     bool split = false;
