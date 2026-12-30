@@ -175,6 +175,199 @@ static void test_limits(Project& p) {
     check(!failed.d_data && gpu::memory_budget().allocated_bytes == 0, "failed upload leaked memory");
 }
 
+struct NestedProject {
+    fs::path dir;
+    std::vector<std::string> inputs, includes;
+    std::string builtin;
+
+    void write(const fs::path& rel, const std::string& contents) {
+        fs::create_directories((dir / rel).parent_path());
+        std::ofstream out(dir / rel);
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        out << contents;
+        out.close();
+    }
+
+    NestedProject() {
+        char tmp[] = "/tmp/gpucc-vfs-nested-XXXXXX";
+        check(mkdtemp(tmp), "mkdtemp failed");
+        dir = tmp;
+        builtin = (dir / "builtin").string();
+        write("builtin/forced.h", "#define NESTED_FORCED 11\n");
+
+        includes.push_back((dir / "inc1").string());
+        includes.push_back((dir / "inc2").string());
+        includes.push_back((dir / "inc_missing").string());
+
+        write("inc1/a/b/leaf.h", "#ifndef LEAF_H\n#define LEAF_H\n#define LEAF_VAL 42\n#endif\n");
+        write("inc1/a/mid.h", "#ifndef MID_H\n#define MID_H\n#include \"b/leaf.h\"\n#endif\n");
+        write("inc2/c/d/extra.h", "#ifndef EXTRA_H\n#define EXTRA_H\n#define EXTRA_VAL 9\n#endif\n");
+
+        // 4 independent PCH groups across >= 20 unique directories (exceeds parallel_for min_par=16).
+        for (int k = 0; k < 4; ++k) {
+            std::string sub = "g" + std::to_string(k);
+            write(fs::path("inc1") / sub / "local.h",
+                  "#ifndef LOC_" + sub + "\n#define LOC_" + sub + "\n#include <a/mid.h>\n#endif\n");
+            write(fs::path("inc2") / sub / "ext.h",
+                  "#ifndef EXT_" + sub + "\n#define EXT_" + sub + "\n#include <c/d/extra.h>\n#endif\n");
+            // Distinct sizes so MultiPchPlan anchor order is invariant to TU input permutation.
+            size_t pad = (size_t)(80 + k * 8) * 1024;
+            write(fs::path("inc1") / ("P" + std::to_string(k) + ".h"),
+                  "#ifndef PCH_" + std::to_string(k) + "\n#define PCH_" + std::to_string(k) + "\n"
+                  "#include <" + sub + "/local.h>\n#include <" + sub + "/ext.h>\n/*" +
+                  std::string(pad, 'x') + "*/\n#endif\n");
+            for (int t = 0; t < 16; ++t) {
+                fs::path rel = fs::path("src") / sub / ("d" + std::to_string(t % 4)) /
+                               ("u" + std::to_string(t) + ".c");
+                write(rel, "#include <P" + std::to_string(k) + ".h>\n"
+                           "int u_" + sub + "_" + std::to_string(t) + " = LEAF_VAL + EXTRA_VAL + NESTED_FORCED;\n");
+                inputs.push_back((dir / rel).string());
+            }
+        }
+    }
+
+    ~NestedProject() {
+        std::error_code error;
+        fs::remove_all(dir, error);
+    }
+};
+
+static void test_tracking_matches_serial_reference() {
+    NestedProject p;
+    DaemonVfsCache cache;
+    HostVfsBuilder b;
+    MultiPchPlan plan;
+    auto ids = b.build_host(p.inputs, p.includes, p.builtin, {"CLI=3"}, {"forced.h"},
+                            true, 0, false, &plan, 4, &cache);
+    check(ids.size() == p.inputs.size(), "nested project TU count");
+    check(plan.anchor_fids.size() == 4, "nested project 4 PCHs");
+
+    // Capture pre-existing shard keys before collect_tracking_and_pch_sig populates uncached dirs.
+    std::unordered_set<std::string> ref_dir_set;
+    for (const auto& d : b.inc_dirs) ref_dir_set.insert(d);
+    for (size_t s = 0; s < HostVfsBuilder::DIR_SHARDS; ++s) {
+        for (const auto& kv : b.dir_stat_shards[s].map) ref_dir_set.insert(kv.first);
+    }
+
+    std::vector<VfsTrackedFile> out_files;
+    std::vector<VfsTrackedDir> out_dirs;
+    uint64_t sig_lo = 0, sig_hi = 0;
+    check(b.collect_tracking_and_pch_sig("nested_env", plan, out_files, out_dirs, sig_lo, sig_hi),
+          "collect_tracking_and_pch_sig failed");
+
+    // Independent serial reference for out_files and out_dirs.
+    std::vector<VfsTrackedFile> ref_files;
+    for (size_t i = 0; i < b.files.size(); ++i) {
+        const auto& pl = b.payloads[i];
+        if (!pl.virt_bytes.empty()) continue;
+        check(pl.cached != nullptr, "expected DaemonCachedFile");
+        VfsTrackedFile tf;
+        tf.path.assign(b.paths_buf.data() + b.files[i].path_off, b.files[i].path_len);
+        tf.st_dev     = pl.cached->st_dev;
+        tf.st_ino     = pl.cached->st_ino;
+        tf.st_size    = pl.cached->st_size;
+        tf.mtime_sec  = pl.cached->mtime_sec;
+        tf.mtime_nsec = pl.cached->mtime_nsec;
+        ref_dir_set.insert(HostVfsBuilder::dirname_of(tf.path));
+        ref_files.push_back(std::move(tf));
+    }
+
+    std::vector<VfsTrackedDir> ref_dirs;
+    ref_dirs.reserve(ref_dir_set.size());
+    for (const auto& d : ref_dir_set) {
+        struct stat st{};
+        bool ex = (::stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        ref_dirs.push_back({d, ex, ex ? st.st_mtim.tv_sec : 0, ex ? st.st_mtim.tv_nsec : 0});
+    }
+    std::sort(ref_dirs.begin(), ref_dirs.end(), [](const VfsTrackedDir& a, const VfsTrackedDir& b_dir) {
+        return a.path < b_dir.path;
+    });
+
+    check(out_dirs.size() >= 20, "expected >= 20 tracked dirs to exercise parallel stat");
+    check(out_files.size() == ref_files.size(), "tracked file count mismatch vs serial reference");
+    for (size_t i = 0; i < ref_files.size(); ++i) {
+        check(out_files[i].path == ref_files[i].path &&
+              out_files[i].st_dev == ref_files[i].st_dev &&
+              out_files[i].st_ino == ref_files[i].st_ino &&
+              out_files[i].st_size == ref_files[i].st_size &&
+              out_files[i].mtime_sec == ref_files[i].mtime_sec &&
+              out_files[i].mtime_nsec == ref_files[i].mtime_nsec,
+              "tracked file entry mismatch vs serial reference");
+    }
+
+    check(out_dirs.size() == ref_dirs.size(), "tracked dir count mismatch vs serial reference");
+    for (size_t i = 0; i < ref_dirs.size(); ++i) {
+        if (i > 0) check(out_dirs[i - 1].path < out_dirs[i].path, "out_dirs not sorted lexicographically");
+        check(out_dirs[i].path == ref_dirs[i].path &&
+              out_dirs[i].exists == ref_dirs[i].exists &&
+              out_dirs[i].mtime_sec == ref_dirs[i].mtime_sec &&
+              out_dirs[i].mtime_nsec == ref_dirs[i].mtime_nsec,
+              "tracked dir entry mismatch vs serial reference");
+        size_t s = (size_t)(fnv1a_hash(out_dirs[i].path.data(), (uint32_t)out_dirs[i].path.size()) &
+                            (HostVfsBuilder::DIR_SHARDS - 1));
+        auto it = b.dir_stat_shards[s].map.find(out_dirs[i].path);
+        check(it != b.dir_stat_shards[s].map.end() &&
+              it->second.exists == out_dirs[i].exists &&
+              it->second.mtime_sec == out_dirs[i].mtime_sec &&
+              it->second.mtime_nsec == out_dirs[i].mtime_nsec,
+              "resolved dir stat not cached in dir_stat_shards");
+    }
+
+    // Without daemon_cache, non-virtual files lack DaemonCachedFile and must return false.
+    HostVfsBuilder b_uncached;
+    MultiPchPlan plan_uncached;
+    b_uncached.build_host(p.inputs, p.includes, p.builtin, {"CLI=3"}, {"forced.h"},
+                          true, 0, false, &plan_uncached, 4, nullptr);
+    check(!b_uncached.collect_tracking_and_pch_sig("nested_env", plan_uncached,
+                                                   out_files, out_dirs, sig_lo, sig_hi),
+          "expected false when non-virtual files lack DaemonCachedFile");
+}
+
+static void test_pch_sig_determinism_and_invalidation() {
+    NestedProject p;
+    DaemonVfsCache cache;
+
+    auto compute_sig = [&](const std::vector<std::string>& inputs) {
+        HostVfsBuilder b;
+        MultiPchPlan plan;
+        auto ids = b.build_host(inputs, p.includes, p.builtin, {"CLI=3"}, {"forced.h"},
+                                true, 0, false, &plan, 4, &cache);
+        check(ids.size() == inputs.size() && plan.anchor_fids.size() == 4, "multi-PCH build");
+        std::vector<VfsTrackedFile> tf;
+        std::vector<VfsTrackedDir> td;
+        uint64_t lo = 0, hi = 0;
+        check(b.collect_tracking_and_pch_sig("det_env", plan, tf, td, lo, hi), "collect_tracking_and_pch_sig");
+        return std::make_pair(lo, hi);
+    };
+
+    auto base_sig = compute_sig(p.inputs);
+    check(base_sig.first != 0 || base_sig.second != 0, "non-zero PCH signature");
+    for (int run = 0; run < 8; ++run) {
+        check(compute_sig(p.inputs) == base_sig, "PCH signature varied across repeated parallel runs");
+    }
+
+    // Reversing TU input order must produce the exact same PCH signature.
+    std::vector<std::string> rev_inputs(p.inputs.rbegin(), p.inputs.rend());
+    check(compute_sig(rev_inputs) == base_sig, "PCH signature depended on TU input order");
+
+    // Editing a deeply nested transitive header must invalidate the PCH signature.
+    p.write("inc1/a/b/leaf.h", "#ifndef LEAF_H\n#define LEAF_H\n#define LEAF_VAL 9999\n#endif\n");
+    auto after_hdr_sig = compute_sig(p.inputs);
+    check(after_hdr_sig != base_sig, "transitive header edit did not change PCH signature");
+
+    // Changing an inc_dirs directory mtime must invalidate the PCH signature.
+    auto inc2_path = (p.dir / "inc2").string();
+    struct stat st{};
+    check(::stat(inc2_path.c_str(), &st) == 0, "stat inc2");
+    struct timespec ts[2];
+    ts[0] = st.st_atim;
+    ts[1] = st.st_mtim;
+    ts[1].tv_sec += 2;
+    check(::utimensat(AT_FDCWD, inc2_path.c_str(), ts, 0) == 0, "utimensat inc2");
+    auto after_dir_sig = compute_sig(p.inputs);
+    check(after_dir_sig != after_hdr_sig, "inc_dirs mtime change did not change PCH signature");
+}
+
 static uint64_t reference_tail_weight(const char* ptr, size_t len) {
     uint64_t w = (uint64_t)len;
     if (ptr && len > 0) {
@@ -326,6 +519,8 @@ int main() {
         check(!vfs.d_data && gpu::memory_budget().allocated_bytes == 0, "standalone VFS release");
         test_cache(p);
         test_limits(p);
+        test_tracking_matches_serial_reference();
+        test_pch_sig_determinism_and_invalidation();
         check(gpu::memory_budget().allocated_bytes == 0, "leaked VFS allocation");
         puts("VFS upload, cache and multi-PCH planning tests passed");
         return 0;

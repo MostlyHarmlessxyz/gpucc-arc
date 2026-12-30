@@ -2171,119 +2171,215 @@ struct HostVfsBuilder {
         out_pch_sig_lo = 0;
         out_pch_sig_hi = 0;
 
-        std::unordered_set<std::string> dir_set;
-        dir_set.reserve(inc_dirs.size() + 256);
-        for (const auto& d : inc_dirs) dir_set.insert(d);
+        const size_t nf = files.size();
+        auto path_of = [&](size_t fid) {
+            const auto& f = files[fid];
+            return std::string_view(paths_buf.data() + f.path_off, f.path_len);
+        };
+
+        // Collect unique tracked directories into a flat vector, reusing already-cached
+        // dir_stat_shards entries directly without redundant mutex locks.
+        size_t cached_dir_count = 0;
+        for (size_t s = 0; s < DIR_SHARDS; s++) cached_dir_count += dir_stat_shards[s].map.size();
+        std::unordered_map<std::string_view, size_t> dir_index;
+        dir_index.reserve(inc_dirs.size() + cached_dir_count + 128);
+        out_dirs.reserve(inc_dirs.size() + cached_dir_count + 128);
+
+        std::vector<size_t> uncached_idx;
+        uncached_idx.reserve(inc_dirs.size() + 128);
+
         for (size_t s = 0; s < DIR_SHARDS; s++) {
-            for (const auto& kv : dir_stat_shards[s].map) dir_set.insert(kv.first);
+            for (const auto& kv : dir_stat_shards[s].map) {
+                auto [it, inserted] = dir_index.emplace(std::string_view(kv.first), out_dirs.size());
+                if (inserted) {
+                    out_dirs.push_back({kv.first, kv.second.exists, kv.second.mtime_sec, kv.second.mtime_nsec});
+                }
+            }
         }
 
-        const size_t nf = files.size();
+        auto add_dir = [&](std::string_view d) -> size_t {
+            auto [it, inserted] = dir_index.try_emplace(d, out_dirs.size());
+            if (inserted) {
+                size_t idx = out_dirs.size();
+                out_dirs.push_back({std::string(d), false, 0, 0});
+                uncached_idx.push_back(idx);
+                return idx;
+            }
+            return it->second;
+        };
+
+        std::vector<size_t> inc_dir_indices;
+        inc_dir_indices.reserve(inc_dirs.size());
+        for (const auto& d : inc_dirs) {
+            inc_dir_indices.push_back(add_dir(d));
+        }
         out_files.reserve(nf);
+        std::string_view last_dir;
         for (size_t i = 0; i < nf; i++) {
             const auto& pl = payloads[i];
-            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file (e.g. /__gpucc_pch_0.c)
-            if (!pl.cached) return false;         // only snapshot when backed by DaemonCachedFile stats
-            VfsTrackedFile tf;
-            tf.path.assign(paths_buf.data() + files[i].path_off, files[i].path_len);
+            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file
+            if (!pl.cached) return false;
+            // commit_raw_file already stored the parent in the stable path buffer.
+            const std::string_view dir(paths_buf.data() + files[i].dir_off, files[i].dir_len);
+            if (dir != last_dir) {
+                add_dir(dir);
+                last_dir = dir;
+            }
+            auto& tf = out_files.emplace_back();
+            tf.path.assign(path_of(i));
             tf.st_dev     = pl.cached->st_dev;
             tf.st_ino     = pl.cached->st_ino;
             tf.st_size    = pl.cached->st_size;
             tf.mtime_sec  = pl.cached->mtime_sec;
             tf.mtime_nsec = pl.cached->mtime_nsec;
-            dir_set.insert(dirname_of(tf.path));
-            out_files.push_back(std::move(tf));
         }
 
-        out_dirs.reserve(dir_set.size());
-        for (const auto& d : dir_set) {
-            DirStatInfo dsi = get_dir_stat(d);
-            out_dirs.push_back({d, dsi.exists, dsi.mtime_sec, dsi.mtime_nsec});
+        // Resolve all uncached directory ::stat calls in parallel.
+        global_vfs_pool().parallel_for(uncached_idx.size(), [&](size_t j) {
+            auto& td = out_dirs[uncached_idx[j]];
+            struct stat st{};
+            if (::stat(td.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                td.exists = true;
+                td.mtime_sec = st.st_mtim.tv_sec;
+                td.mtime_nsec = st.st_mtim.tv_nsec;
+            }
+        }, 16);
+
+        // Populate dir_stat_shards with newly resolved directory stats.
+        for (size_t idx : uncached_idx) {
+            const auto& td = out_dirs[idx];
+            size_t s = (size_t)(fnv1a_hash(td.path.data(), (uint32_t)td.path.size()) & (DIR_SHARDS - 1));
+            dir_stat_shards[s].map[td.path] = DirStatInfo{td.exists, td.mtime_sec, td.mtime_nsec};
         }
+
+        // Capture resolved DirStatInfo for inc_dirs before sorting out_dirs so hashing
+        // reuses them directly without calling get_dir_stat again.
+        std::vector<DirStatInfo> inc_dir_stats;
+        inc_dir_stats.reserve(inc_dir_indices.size());
+        for (size_t idx : inc_dir_indices) {
+            const auto& td = out_dirs[idx];
+            inc_dir_stats.push_back({td.exists, td.mtime_sec, td.mtime_nsec});
+        }
+
         std::sort(out_dirs.begin(), out_dirs.end(), [](const VfsTrackedDir& a, const VfsTrackedDir& b) {
             return a.path < b.path;
         });
 
         // Compute 128-bit PCH signature over (env_key, inc_dirs stats, and each PCH's transitive header closure!)
-        uint64_t h1 = 14695981039346656037ULL;
-        uint64_t h2 = 0x9e3779b97f4a7c15ULL;
-        auto mix_bytes = [&](const void* p, size_t n) {
-            const uint8_t* b = (const uint8_t*)p;
-            for (size_t i = 0; i < n; i++) {
-                h1 ^= b[i]; h1 *= 1099511628211ULL;
-                h2 = (h2 ^ ((uint64_t)b[i] + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2))) * 0xbf58476d1ce4e5b9ULL;
+        struct SigHasher {
+            uint64_t h1 = 14695981039346656037ULL;
+            uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+
+            void mix_bytes(const void* p, size_t n) {
+                const uint8_t* b = (const uint8_t*)p;
+                for (size_t i = 0; i < n; i++) {
+                    h1 ^= b[i]; h1 *= 1099511628211ULL;
+                    h2 = (h2 ^ ((uint64_t)b[i] + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2))) * 0xbf58476d1ce4e5b9ULL;
+                }
+            }
+            void mix_u64(uint64_t v) { mix_bytes(&v, sizeof(v)); }
+            void mix_str(std::string_view s) {
+                mix_u64((uint64_t)s.size());
+                mix_bytes(s.data(), s.size());
             }
         };
-        auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
-        auto mix_str = [&](const std::string& s) { mix_u64((uint64_t)s.size()); mix_bytes(s.data(), s.size()); };
 
-        mix_str(env_key);
-        mix_str(predefs);
+        SigHasher sig;
+        sig.mix_str(env_key);
+        sig.mix_str(predefs);
         // Include inc_dirs directory mtimes so adding a shadowing header invalidates PCH too!
-        mix_u64((uint64_t)inc_dirs.size());
-        for (const auto& d : inc_dirs) {
-            DirStatInfo dsi = get_dir_stat(d);
-            mix_str(d);
-            mix_u64(dsi.exists ? 1ULL : 0ULL);
-            mix_u64((uint64_t)dsi.mtime_sec);
-            mix_u64((uint64_t)dsi.mtime_nsec);
+        sig.mix_u64((uint64_t)inc_dirs.size());
+        for (size_t i = 0; i < inc_dirs.size(); i++) {
+            const auto& dsi = inc_dir_stats[i];
+            sig.mix_str(inc_dirs[i]);
+            sig.mix_u64(dsi.exists ? 1ULL : 0ULL);
+            sig.mix_u64((uint64_t)dsi.mtime_sec);
+            sig.mix_u64((uint64_t)dsi.mtime_nsec);
         }
 
         const uint32_t K = (uint32_t)plan.anchor_fids.size();
-        mix_u64(K);
-        std::vector<uint8_t> vis(nf, 0);
-        std::vector<int32_t> stk;
-        std::vector<int32_t> closure;
-        for (uint32_t k = 0; k < K; k++) {
-            std::fill(vis.begin(), vis.end(), 0);
-            stk.clear();
-            closure.clear();
-            for (int32_t ff : built_force_fids) stk.push_back(ff);
-            if (k < plan.anchor_groups.size() && !plan.anchor_groups[k].empty()) {
-                mix_u64((uint64_t)plan.anchor_groups[k].size());
-                for (int32_t af : plan.anchor_groups[k]) {
-                    stk.push_back(af);
-                    std::string ap(paths_buf.data() + files[af].path_off, files[af].path_len);
-                    mix_str(ap);
+        sig.mix_u64(K);
+        if (K > 0) {
+            struct PchSubHash {
+                uint64_t lo = 0;
+                uint64_t hi = 0;
+            };
+            std::vector<PchSubHash> sub_hashes(K);
+            std::atomic<uint32_t> next_k{0};
+
+            // Keep the common single- and dual-PCH plans on the caller thread.
+            // Each worker consumes as many remaining closures as it can.
+            global_vfs_pool().run_workers(K <= 2 ? 1 : K, [&](size_t) {
+                std::vector<uint32_t> vis(nf, 0);
+                std::vector<int32_t> stk;
+                std::vector<int32_t> closure;
+                stk.reserve(64);
+                closure.reserve(64);
+
+                while (true) {
+                    uint32_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+                    if (k >= K) break;
+
+                    const uint32_t gen = k + 1;
+                    SigHasher kh;
+                    stk.clear();
+                    closure.clear();
+                    for (int32_t ff : built_force_fids) stk.push_back(ff);
+                    if (k < plan.anchor_groups.size() && !plan.anchor_groups[k].empty()) {
+                        kh.mix_u64((uint64_t)plan.anchor_groups[k].size());
+                        for (int32_t af : plan.anchor_groups[k]) {
+                            stk.push_back(af);
+                            if (af >= 0 && (size_t)af < nf) {
+                                kh.mix_str(path_of(af));
+                            }
+                        }
+                    } else {
+                        int32_t af = plan.anchor_fids[k];
+                        stk.push_back(af);
+                        if (af >= 0 && (size_t)af < nf) {
+                            kh.mix_str(path_of(af));
+                        }
+                    }
+                    while (!stk.empty()) {
+                        int32_t u = stk.back(); stk.pop_back();
+                        if (u < 0 || (size_t)u >= nf || vis[u] == gen) continue;
+                        vis[u] = gen;
+                        closure.push_back(u);
+                        for (int32_t v : file_direct_incs[u]) {
+                            if (v >= 0 && (size_t)v < nf && vis[v] != gen) stk.push_back(v);
+                        }
+                    }
+                    // Only headers in this closure affect its signature. Sorting the
+                    // entire VFS also charges small PCHs for every unrelated TU.
+                    std::sort(closure.begin(), closure.end(), [&](int32_t a, int32_t b) {
+                        return path_of(a) < path_of(b);
+                    });
+                    kh.mix_u64((uint64_t)closure.size());
+                    for (int32_t fid : closure) {
+                        kh.mix_str(path_of(fid));
+                        if (payloads[fid].cached) {
+                            const auto& cf = *payloads[fid].cached;
+                            kh.mix_u64((uint64_t)cf.st_dev);
+                            kh.mix_u64((uint64_t)cf.st_ino);
+                            kh.mix_u64((uint64_t)cf.st_size);
+                            kh.mix_u64((uint64_t)cf.mtime_sec);
+                            kh.mix_u64((uint64_t)cf.mtime_nsec);
+                        } else {
+                            kh.mix_u64(files[fid].data_len);
+                        }
+                    }
+                    sub_hashes[k] = {kh.h1, kh.h2};
                 }
-            } else {
-                stk.push_back(plan.anchor_fids[k]);
-                std::string ap(paths_buf.data() + files[plan.anchor_fids[k]].path_off, files[plan.anchor_fids[k]].path_len);
-                mix_str(ap);
-            }
-            while (!stk.empty()) {
-                int32_t u = stk.back(); stk.pop_back();
-                if (u < 0 || (size_t)u >= nf || vis[u]) continue;
-                vis[u] = 1;
-                closure.push_back(u);
-                for (int32_t v : file_direct_incs[u]) {
-                    if (v >= 0 && (size_t)v < nf && !vis[v]) stk.push_back(v);
-                }
-            }
-            // Sort closure by path for 100% determinism across different .c file subsets!
-            std::sort(closure.begin(), closure.end(), [&](int32_t a, int32_t b) {
-                std::string_view sa(paths_buf.data() + files[a].path_off, files[a].path_len);
-                std::string_view sb(paths_buf.data() + files[b].path_off, files[b].path_len);
-                return sa < sb;
             });
-            mix_u64((uint64_t)closure.size());
-            for (int32_t fid : closure) {
-                std::string fp(paths_buf.data() + files[fid].path_off, files[fid].path_len);
-                mix_str(fp);
-                if (payloads[fid].cached) {
-                    const auto& cf = *payloads[fid].cached;
-                    mix_u64((uint64_t)cf.st_dev);
-                    mix_u64((uint64_t)cf.st_ino);
-                    mix_u64((uint64_t)cf.st_size);
-                    mix_u64((uint64_t)cf.mtime_sec);
-                    mix_u64((uint64_t)cf.mtime_nsec);
-                } else {
-                    mix_u64(files[fid].data_len);
-                }
+
+            // Combine per-PCH 128-bit sub-hashes in strict index order 0..K-1.
+            for (uint32_t k = 0; k < K; k++) {
+                sig.mix_u64(sub_hashes[k].lo);
+                sig.mix_u64(sub_hashes[k].hi);
             }
         }
-        out_pch_sig_lo = h1;
-        out_pch_sig_hi = h2;
+        out_pch_sig_lo = sig.h1;
+        out_pch_sig_hi = sig.h2;
         return true;
     }
 };
