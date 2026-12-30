@@ -84,7 +84,14 @@ struct Fixture {
 static void test_batch(const char* path) {
     Fixture f;
     const size_t initial = gpu::memory_budget().allocated_bytes;
-    f.run();
+    gpu::set_profiling(true);
+    try {
+        f.run();
+    } catch (...) {
+        gpu::set_profiling(false);
+        throw;
+    }
+    gpu::set_profiling(false);
     auto& o = f.out;
     check(o.elf_buf.size() == o.total_bytes && o.tu_size.size() == n, "vector result");
     check(o.tu_size[0] == 1040 && !o.tu_size[1] && o.tu_size.back(), "object sizes");

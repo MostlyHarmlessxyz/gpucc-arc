@@ -348,9 +348,18 @@ void many_functions_and_aliases() {
     upload(tus, std::vector<TuDesc>{td});
 
     post_ir(batch, prog, 1, uint32_t(b.jobs.size()));
-    gpu::KernelTimer timer;
-    auto result = capture_assembly(batch, prog, ts, {}, tus.data(), 1);
-    const double ms = timer.finish();
+    gpu::set_profiling(true);
+    std::shared_ptr<gpu::d::Assembly> result;
+    double ms = 0.0;
+    try {
+        gpu::KernelTimer timer;
+        result = capture_assembly(batch, prog, ts, {}, tus.data(), 1);
+        ms = timer.finish();
+    } catch (...) {
+        gpu::set_profiling(false);
+        throw;
+    }
+    gpu::set_profiling(false);
     check(ms > 0.0, "expected positive KernelTimer duration for CountAssembly+PackAssembly");
     check(result != nullptr, "expected non-null assembly capture for stress TU");
 

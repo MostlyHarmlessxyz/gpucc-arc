@@ -90,7 +90,10 @@ void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
     // Read the layout once. Check the sum in 64 bits before scanning into
     // 32-bit device offsets or allowing an emitter to write any bytes.
     std::vector<ElfOutputDesc> layout(n);
-    double d2h = elapsed_ms(queue().memcpy(layout.data(), desc, checked_bytes<ElfOutputDesc>(n)));
+    auto layout_event = queue().memcpy(layout.data(), desc, checked_bytes<ElfOutputDesc>(n));
+    double d2h = 0.0;
+    if (gpu::profiling_enabled()) d2h = elapsed_ms(layout_event);
+    else gpu::wait(layout_event);
     std::vector<uint32_t> starts(n), sizes(n), text(n);
     size_t total = 0, code_bytes = 0;
     for (uint32_t t = 0; t < n; ++t) {
@@ -127,7 +130,9 @@ void emit(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
     if (total) {
         if (out.ensure_pinned_ready) out.ensure_pinned_ready(pinned, capacity);
         if (!pinned || capacity < total) owned.resize(total);
-        d2h += elapsed_ms(queue().memcpy(owned.empty() ? pinned : owned.data(), scratch.elf_output.data(), total));
+        auto out_event = queue().memcpy(owned.empty() ? pinned : owned.data(), scratch.elf_output.data(), total);
+        if (gpu::profiling_enabled()) d2h += elapsed_ms(out_event);
+        else gpu::wait(out_event);
     }
     out.tu_off = std::move(starts);
     out.tu_size = std::move(sizes);

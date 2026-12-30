@@ -40,7 +40,7 @@ struct StatePool {
         for (size_t t = 0; t < n; ++t)
             host[t] = {heads + t*h, h, versions + t*m, 0, m, filters + t*PP_BLOOM_WORDS,
                        flags + t*words, 0, 0};
-        gpu::memcpy(dst, host.data(), checked_bytes<PpTuState>(n));
+        gpu::upload_async(dst, host.data(), checked_bytes<PpTuState>(n));
         count = n;
         return dst;
     }

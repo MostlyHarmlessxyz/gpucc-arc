@@ -132,12 +132,22 @@ struct Batch {
             envs[t].wave_src = ts.d_src;
             envs[t].pch_src = pts.d_src;
         }
-        gpu::KernelTimer timer;
-        uint32_t count = gpu::compact_live(ts, pts, upload(dt, tus), upload(de, envs), n, sym_cap,
-                                           upload(dr, raw), upload(dc, counts), job_cap, jobs);
+        gpu::set_profiling(true);
+        uint32_t count = 0;
+        double ms = 0.0;
+        try {
+            gpu::KernelTimer timer;
+            count = gpu::compact_live(ts, pts, upload(dt, tus), upload(de, envs), n, sym_cap,
+                                      upload(dr, raw), upload(dc, counts), job_cap, jobs);
+            ms = timer.finish();
+        } catch (...) {
+            gpu::set_profiling(false);
+            throw;
+        }
+        gpu::set_profiling(false);
         if (count != live.size()) throw std::runtime_error("live count " + std::to_string(count) +
                                                            ", expected " + std::to_string(live.size()));
-        if (!(timer.finish() > 0)) throw std::runtime_error("missing reachability events");
+        if (!(ms > 0)) throw std::runtime_error("missing reachability events");
         std::vector<TuDesc> actual(n);
         gpu::memcpy(actual.data(), dt.data(), n * sizeof(TuDesc));
         uint32_t end = 0;

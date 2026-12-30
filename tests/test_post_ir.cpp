@@ -136,9 +136,18 @@ void graph() {
     upload(program.meta, meta);
     upload(program.ops, ops);
     program.capacity = ops.size();
-    gpu::KernelTimer timer;
-    post_ir(batch, program, n, jobs.size());
-    if (timer.finish() <= 0) throw std::runtime_error("post-IR events missing");
+    gpu::set_profiling(true);
+    double ms = 0.0;
+    try {
+        gpu::KernelTimer timer;
+        post_ir(batch, program, n, jobs.size());
+        ms = timer.finish();
+    } catch (...) {
+        gpu::set_profiling(false);
+        throw;
+    }
+    gpu::set_profiling(false);
+    if (ms <= 0) throw std::runtime_error("post-IR events missing");
 
     for (uint32_t i = 0; i < n; ++i) envs[i].has_real_asm = i == 0 || i == 2 || i == 3;
     for (uint32_t i = 1; i <= chain; ++i) syms[i].is_referenced |= 4;

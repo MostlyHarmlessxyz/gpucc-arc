@@ -82,16 +82,101 @@ inline size_t vram_limit() {
 }
 
 struct Runtime {
+    static constexpr size_t initial_staging_bytes = 4u << 20;
+
     const sycl::device device = select_a750();
+    const sycl::context context{device};
     const DeviceCaps caps = query_caps(device);
     const size_t limit = vram_limit();
-    std::mutex allocation_mutex, error_mutex;
+    std::mutex allocation_mutex, error_mutex, staging_mutex;
     std::unordered_map<void*, size_t> allocations; // device bytes, zero for host USM
     size_t allocated = 0, peak = 0;
     std::exception_ptr pending_error;
-    sycl::queue queue{device, [this](sycl::exception_list errors) {
+    sycl::queue default_queue{context, device, [this](sycl::exception_list errors) {
         for (const auto& error : errors) record_error(error);
-    }, {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}};
+    }, {sycl::property::queue::in_order{}}};
+    std::unique_ptr<sycl::queue> profiling_queue;
+    bool profiling = false;
+    uint8_t* staging_ptr = nullptr;
+    size_t staging_capacity = 0;
+    size_t staging_offset = 0;
+
+    sycl::queue& active_queue() {
+        return profiling ? *profiling_queue : default_queue;
+    }
+
+    void reset_staging() {
+        std::lock_guard<std::mutex> lock(staging_mutex);
+        staging_offset = 0;
+    }
+
+    void set_profiling(bool enabled) {
+        if (enabled == profiling) return;
+        active_queue().wait_and_throw();
+        reset_staging();
+        check_errors();
+        if (enabled && !profiling_queue) {
+            profiling_queue = std::make_unique<sycl::queue>(
+                context, device,
+                [this](sycl::exception_list errors) {
+                    for (const auto& error : errors) record_error(error);
+                },
+                sycl::property_list{sycl::property::queue::in_order{},
+                                    sycl::property::queue::enable_profiling{}});
+        }
+        profiling = enabled;
+    }
+
+    void upload_async(void* dst, const void* src, size_t bytes) {
+        if (!bytes) return;
+        if (!dst || !src) throw std::invalid_argument("null pointer in GPU copy");
+        if (bytes > caps.max_alloc_bytes) {
+            active_queue().memcpy(dst, src, bytes).wait_and_throw();
+            reset_staging();
+            check_errors();
+            return;
+        }
+        const size_t aligned = align_up(bytes, 64);
+        std::lock_guard<std::mutex> lock(staging_mutex);
+        if (aligned > staging_capacity) {
+            if (staging_offset) {
+                active_queue().wait_and_throw();
+                staging_offset = 0;
+                check_errors();
+            }
+            const size_t prev_cap = staging_capacity;
+            if (staging_ptr) {
+                sycl::free(std::exchange(staging_ptr, nullptr), default_queue);
+                staging_capacity = 0;
+            }
+            size_t target = std::max(aligned, initial_staging_bytes);
+            if (prev_cap <= caps.max_alloc_bytes / 2)
+                target = std::max(target, prev_cap * 2);
+            target = std::min(align_up(target, 64), caps.max_alloc_bytes);
+            if (target >= aligned) {
+                try {
+                    staging_ptr = static_cast<uint8_t*>(sycl::aligned_alloc_host(64, target, default_queue));
+                } catch (const sycl::exception&) {
+                    staging_ptr = nullptr;
+                }
+            }
+            if (!staging_ptr) {
+                active_queue().memcpy(dst, src, bytes).wait_and_throw();
+                staging_offset = 0;
+                check_errors();
+                return;
+            }
+            staging_capacity = target;
+        } else if (aligned > staging_capacity - staging_offset) {
+            active_queue().wait_and_throw();
+            staging_offset = 0;
+            check_errors();
+        }
+        uint8_t* staged = staging_ptr + staging_offset;
+        std::memcpy(staged, src, bytes);
+        staging_offset += aligned;
+        active_queue().memcpy(dst, staged, bytes);
+    }
 
     void record_error(std::exception_ptr error) {
         std::lock_guard<std::mutex> lock(error_mutex);
@@ -106,18 +191,22 @@ struct Runtime {
     // USM free is not ordered with earlier submissions. Drain work before
     // release, leaving asynchronous failures for the next explicit wait.
     void release(void* ptr) {
-        queue.wait_and_throw();
+        active_queue().wait_and_throw();
+        reset_staging();
         std::lock_guard<std::mutex> lock(allocation_mutex);
         auto it = allocations.find(ptr);
         if (it == allocations.end()) throw std::invalid_argument("unknown USM allocation");
-        sycl::free(ptr, queue);
+        sycl::free(ptr, default_queue);
         allocated -= it->second;
         allocations.erase(it);
     }
 
     ~Runtime() {
         try {
-            queue.wait_and_throw();
+            default_queue.wait_and_throw();
+            if (profiling_queue) profiling_queue->wait_and_throw();
+            if (staging_ptr) sycl::free(std::exchange(staging_ptr, nullptr), default_queue);
+            staging_capacity = staging_offset = 0;
             check_errors();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "gpucc: SYCL shutdown: %s\n", e.what());
@@ -154,8 +243,10 @@ inline Runtime& runtime() { return *runtime_owner(); }
 
 } // namespace detail
 
-inline sycl::queue& queue() { return detail::runtime().queue; }
+inline sycl::queue& queue() { return detail::runtime().active_queue(); }
 inline const DeviceCaps& caps() { return detail::runtime().caps; }
+inline bool profiling_enabled() { return detail::runtime().profiling; }
+inline void set_profiling(bool enabled) { detail::runtime().set_profiling(enabled); }
 
 inline MemoryBudget memory_budget() {
     auto& r = detail::runtime();
@@ -164,21 +255,27 @@ inline MemoryBudget memory_budget() {
 }
 
 inline void synchronize() {
-    queue().wait_and_throw();
-    detail::runtime().check_errors();
+    auto& r = detail::runtime();
+    r.active_queue().wait_and_throw();
+    r.reset_staging();
+    r.check_errors();
 }
 
 inline void wait(sycl::event event) {
     event.wait_and_throw();
-    detail::runtime().check_errors();
+    auto& r = detail::runtime();
+    r.reset_staging();
+    r.check_errors();
 }
 
 inline sycl::event mark() {
+    if (!profiling_enabled()) return sycl::event{};
     return sycl::ext::oneapi::experimental::submit_profiling_tag(queue());
 }
 
 inline double elapsed_ms(sycl::event first, sycl::event last) {
     gpu::wait(last);
+    if (!profiling_enabled()) return 0.0;
     auto start = first.get_profiling_info<sycl::info::event_profiling::command_start>();
     auto end = last.get_profiling_info<sycl::info::event_profiling::command_end>();
     if (end < start) throw std::invalid_argument("GPU events out of order");
@@ -201,17 +298,22 @@ public:
     ~KernelTimer() { current_ = previous_; }
 
     static sycl::event record(sycl::event event) {
-        if (current_) current_->events_.push_back(event);
+        if (current_ && profiling_enabled()) current_->events_.push_back(event);
         return event;
     }
 
     double finish() const {
+        if (!profiling_enabled()) return 0.0;
         synchronize();
         double total = 0;
         for (const auto& event : events_) total += elapsed_ms(event);
         return total;
     }
 };
+
+inline void upload_async(void* dst, const void* src, size_t bytes) {
+    detail::runtime().upload_async(dst, src, bytes);
+}
 
 inline void memcpy(void* dst, const void* src, size_t bytes) {
     if (!bytes) return;
@@ -247,8 +349,8 @@ inline T* allocate(size_t count, size_t alignment, bool device) {
     alignment = std::max<size_t>(64, alignment);
     void* ptr = nullptr;
     try {
-        ptr = device ? sycl::aligned_alloc_device(alignment, bytes, r.queue)
-                     : sycl::aligned_alloc_host(alignment, bytes, r.queue);
+        ptr = device ? sycl::aligned_alloc_device(alignment, bytes, r.default_queue)
+                     : sycl::aligned_alloc_host(alignment, bytes, r.default_queue);
     } catch (const sycl::exception& e) {
         throw MemoryError("USM allocation of " + std::to_string(bytes) + " B failed: " + e.what());
     }
@@ -256,7 +358,7 @@ inline T* allocate(size_t count, size_t alignment, bool device) {
     try {
         r.allocations.emplace(ptr, device ? bytes : 0);
     } catch (...) {
-        sycl::free(ptr, r.queue);
+        sycl::free(ptr, r.default_queue);
         throw;
     }
     if (device) {

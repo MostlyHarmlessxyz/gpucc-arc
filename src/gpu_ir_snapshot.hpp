@@ -135,14 +135,14 @@ public:
         copy(data + source, ts.d_src, source_size);
         copy(data + descriptors, tus, checked_bytes<TuDesc>(n));
         if (pch) copy(data + mapping, ids, n);
-        gpu::memcpy(data + region_offset, regions.data(), checked_bytes<Region>(region_count));
+        gpu::upload_async(data + region_offset, regions.data(), checked_bytes<Region>(region_count));
         copy_tables<false>();
         if (functions) {
             auto* packed = reinterpret_cast<IrFuncMeta*>(data + meta);
             auto* output = reinterpret_cast<IrOp*>(data + ops);
             const auto* input = program.ops.data();
             const auto* original = program.meta.data();
-            gpu::memcpy(packed, layout.data(), checked_bytes<IrFuncMeta>(functions));
+            gpu::upload_async(packed, layout.data(), checked_bytes<IrFuncMeta>(functions));
             constexpr size_t width = 128;
             KernelTimer::record(queue().parallel_for<PackParsedOps>(
                     sycl::nd_range<1>(size_t(functions) * width, width), [=](sycl::nd_item<1> it) {

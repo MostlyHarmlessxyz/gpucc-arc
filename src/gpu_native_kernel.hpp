@@ -65,7 +65,7 @@ public:
     void run(const Work& work, size_t workers) const {
         static_assert(std::is_trivially_copyable_v<Work>);
         DeviceBuffer<Work> args;
-        gpu::memcpy(args.ensure(1), &work, sizeof(work));
+        gpu::upload_async(args.ensure(1), &work, sizeof(work));
         launch(args.data(), workers);
     }
 };

@@ -54,8 +54,9 @@ void MachineCode::lower(Batch& batch, Program& program, uint32_t n, uint32_t fun
     q.fill(first, UINT32_MAX, lengths);
     q.fill(source, UINT32_MAX, functions);
     CodeSizes sizes{0, 0, 0, UINT32_MAX};
-    gpu::memcpy(stats, &sizes, sizeof(sizes));
-    prof.gpu_ir_opt_regalloc_ms += elapsed_ms(launch_ir_opt(ir));
+    gpu::upload_async(stats, &sizes, sizeof(sizes));
+    auto opt_event = launch_ir_opt(ir);
+    if (gpu::profiling_enabled()) prof.gpu_ir_opt_regalloc_ms += elapsed_ms(opt_event);
 
     // D1 assigned disjoint slices. A function contributes at most one
     // partial tile in addition to its full tiles. Launch only live tiles,

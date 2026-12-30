@@ -334,7 +334,7 @@ std::shared_ptr<Assembly> capture_assembly(const Batch& batch, const Program& pr
         p.count = base;
     }
     if (mini.tus.empty()) return result->full.empty() ? nullptr : result;
-    gpu::memcpy(plan, host.data(), checked_bytes<Plan>(n));
+    gpu::upload_async(plan, host.data(), checked_bytes<Plan>(n));
     DeviceBuffer<host_asm::MiniFuncDesc> funcs;
     DeviceBuffer<host_asm::MiniAliasDesc> aliases;
     DeviceBuffer<IrOp> ops;

@@ -108,7 +108,7 @@ void Batch::declare(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n, uint32_t 
         queue().fill(table, -1, size_t(n) * TU_SYM_HASH_CAP * 2);
         queue().memset(data.data(), 0, size_t(n) * bytes);
         queue().memset(rodata.data(), 0, size_t(n) * bytes);
-        gpu::memcpy(env, host.data(), checked_bytes<TuEnv>(n));
+        gpu::upload_async(env, host.data(), checked_bytes<TuEnv>(n));
         if (pch) clone_pch(*pch, ids, env, list, cnt, n, stride);
     };
     initialize();

@@ -780,6 +780,14 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
 
 #ifdef GPUCC_SYCL
     auto init_start = std::chrono::high_resolution_clock::now();
+    const bool want_profiling = opt.profile || getenv("GPUCC_TRACE") != nullptr;
+    struct ProfilingGuard {
+        ~ProfilingGuard() {
+            try { gpu::set_profiling(false); }
+            catch (...) {}
+        }
+    } profiling_guard;
+    gpu::set_profiling(want_profiling);
     (void)gpu::queue();
     const double init_ms = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - init_start).count();
@@ -1244,8 +1252,8 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
                 h_tus[i].vfs_file_id = local_vfs ? fids[i] : all_tu_fids[original];
                 if (mapping) ids[i] = pch_plan.tu_pch_id.at(original);
             }
-            gpu::memcpy(tus, h_tus.data(), gpu::checked_bytes<TuDesc>(w_count));
-            if (mapping) gpu::memcpy(mapping, ids.data(), w_count);
+            gpu::upload_async(tus, h_tus.data(), gpu::checked_bytes<TuDesc>(w_count));
+            if (mapping) gpu::upload_async(mapping, ids.data(), w_count);
             tw_s1 = std::chrono::high_resolution_clock::now();
             const bool retain_ir = daemon && opt.arch == ARCH_D_IR_PIPELINE &&
                                    w_count == total_tus && !retries && !getenv("GPUCC_NO_IR_REUSE");

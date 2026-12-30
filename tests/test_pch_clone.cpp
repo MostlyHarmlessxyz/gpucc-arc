@@ -264,9 +264,18 @@ void run() {
 } // namespace
 
 int main() try {
-    gpu::KernelTimer timer;
-    run();
-    if (!(timer.finish() > 0)) throw std::runtime_error("PCH GPU events missing");
+    gpu::set_profiling(true);
+    double ms = 0.0;
+    try {
+        gpu::KernelTimer timer;
+        run();
+        ms = timer.finish();
+    } catch (...) {
+        gpu::set_profiling(false);
+        throw;
+    }
+    gpu::set_profiling(false);
+    if (!(ms > 0)) throw std::runtime_error("PCH GPU events missing");
     if (gpu::memory_budget().allocated_bytes) throw std::runtime_error("PCH leaked GPU memory");
     puts("PCH tagging, cloning and capacity checks passed");
     return 0;

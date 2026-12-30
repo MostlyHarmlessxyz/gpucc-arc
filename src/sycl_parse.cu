@@ -610,7 +610,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     checked_offset(total, INT32_MAX);
     auto* ir = ops.ensure(total);
     auto* metadata = meta.ensure(functions);
-    gpu::memcpy(metadata, layout.data(), checked_bytes<IrFuncMeta>(functions));
+    gpu::upload_async(metadata, layout.data(), checked_bytes<IrFuncMeta>(functions));
     auto* sorted = order.ensure(functions);
     auto require_indexed = [](const TokenStreamSoA& stream) {
         if (stream.total_tokens && (!stream.d_kind || !stream.d_match))
@@ -694,13 +694,19 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
             radix_sort_pairs(q, scratch, lengths, ordinals + functions, ordinals, sorted,
                              functions, 0, bits, true);
         }
-        // finish drains this in-order queue but times only the sort kernels.
+        // finish drains this in-order queue when profiling; otherwise drain
+        // explicitly so the three D2H copies complete before host reads.
         // Drain earlier copies even if a later submission throws.
         try {
             q.memcpy(ids.data(), sorted, checked_bytes<uint32_t>(functions));
             q.memcpy(failed.data(), status, status_bytes);
             q.memcpy(choices.data(), plan, checked_bytes<SplitPlan>(functions));
-            sort_ms = sort_timer.finish();
+            if (gpu::profiling_enabled()) {
+                sort_ms = sort_timer.finish();
+            } else {
+                gpu::synchronize();
+                sort_ms = 0.0;
+            }
         } catch (...) {
             q.wait();
             throw;
@@ -802,7 +808,7 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     auto submit = [&](const std::vector<Task>& work, bool compile_chunks, bool use_native) {
         if (work.empty()) return;
         const size_t count = work.size(), active = std::min(count, workers);
-        gpu::memcpy(tasks, work.data(), checked_bytes<Task>(count));
+        gpu::upload_async(tasks, work.data(), checked_bytes<Task>(count));
         void* pool = use_native ? static_cast<void*>(native_scratch.data()) : storage.data();
         ParseWork batch_work{ts, pch_ts, envs, jobs, ir, fragments, metadata, pool, tasks, plan,
                              desc, completed, status, count, active, compile_chunks};
