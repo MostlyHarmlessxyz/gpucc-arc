@@ -57,32 +57,6 @@ inline bool local_retry_safe(const TokenStreamSoA& stream, const FuncJob& job, c
 }
 #endif
 
-// Match once per source stream, including inline-only helpers. Cloned PCH
-// functions must not write the same cells.
-void match_pairs(TokenStreamSoA stream) {
-    if (!stream.total_tokens) return;
-    if (!stream.d_kind || !stream.d_match)
-        throw std::invalid_argument("D1 requires a structurally indexed token stream");
-    KernelTimer::record(queue().parallel_for<Match>(sycl::range<1>(stream.total_tokens),
-            [=](sycl::id<1> id) {
-        const uint32_t p = id[0];
-        const uint8_t open = stream.d_kind[p];
-        if (open != TK_LPAREN && open != TK_LBRACK) return;
-        const uint8_t close = open == TK_LPAREN ? TK_RPAREN : TK_RBRACK;
-        uint32_t depth = 1;
-        for (uint32_t i = p + 1; i < stream.total_tokens; ++i) {
-            auto k = stream.d_kind[i];
-            if (k == TK_EOF) break;
-            if (k == open) ++depth;
-            if (k == close && --depth == 0) {
-                stream.d_match[p] = i;
-                stream.d_match[i] = p;
-                return;
-            }
-        }
-    }));
-}
-
 // Find a complete chain at function scope or directly inside a braced for.
 // A non-final chunk ends just before the 'else' connecting it to the next.
 inline void plan_chain(const TokenStreamSoA& ts, const FuncJob& job, SplitPlan& plan,
@@ -581,8 +555,35 @@ void reject(const FuncJob& job, const Failure& failure) {
 
 } // namespace
 
+// Match once per source stream, including inline-only helpers. Cloned PCH
+// functions must not write the same cells.
+void match_pairs(TokenStreamSoA stream) {
+    if (!stream.total_tokens) return;
+    if (!stream.d_kind || !stream.d_match)
+        throw std::invalid_argument("D1 requires a structurally indexed token stream");
+    KernelTimer::record(queue().parallel_for<Match>(sycl::range<1>(stream.total_tokens),
+            [=](sycl::id<1> id) {
+        const uint32_t p = id[0];
+        const uint8_t open = stream.d_kind[p];
+        if (open != TK_LPAREN && open != TK_LBRACK) return;
+        const uint8_t close = open == TK_LPAREN ? TK_RPAREN : TK_RBRACK;
+        uint32_t depth = 1;
+        for (uint32_t i = p + 1; i < stream.total_tokens; ++i) {
+            auto k = stream.d_kind[i];
+            if (k == TK_EOF) break;
+            if (k == open) ++depth;
+            if (k == close && --depth == 0) {
+                stream.d_match[p] = i;
+                stream.d_match[i] = p;
+                return;
+            }
+        }
+    }));
+}
+
 void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
-                    uint32_t n, uint32_t functions, bool allow_native, bool expand_splits) {
+                    uint32_t n, uint32_t functions, bool allow_native, bool expand_splits,
+                    bool match_ts, bool match_pch) {
     capacity = 0;
     sort_ms = 0;
     if (!functions) return;
@@ -611,8 +612,14 @@ void Program::parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA
     auto* metadata = meta.ensure(functions);
     gpu::memcpy(metadata, layout.data(), checked_bytes<IrFuncMeta>(functions));
     auto* sorted = order.ensure(functions);
-    match_pairs(ts);
-    match_pairs(pch_ts);
+    auto require_indexed = [](const TokenStreamSoA& stream) {
+        if (stream.total_tokens && (!stream.d_kind || !stream.d_match))
+            throw std::invalid_argument("D1 requires a structurally indexed token stream");
+    };
+    if (match_ts) match_pairs(ts);
+    else require_indexed(ts);
+    if (match_pch) match_pairs(pch_ts);
+    else require_indexed(pch_ts);
 
     DeviceBuffer<Failure> errors;
     auto* status = errors.ensure(functions);

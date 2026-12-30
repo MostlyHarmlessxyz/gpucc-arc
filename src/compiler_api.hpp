@@ -128,6 +128,7 @@ struct CompiledObjResult {
 struct GpuPchContext {
 #ifdef GPUCC_SYCL
     std::shared_ptr<void> tables;
+    bool pairs_matched = false;
 #endif
     uint32_t num_pchs      = 0;
     uint32_t pch_max_jobs  = 0;

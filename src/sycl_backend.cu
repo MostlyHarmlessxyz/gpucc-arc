@@ -55,10 +55,12 @@ void gpu_run_backend_arch_d(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
         prof.gpu_decl_pass_ms += declare();
         gpu::KernelTimer timer;
         bool native = true, expanded = true;
+        bool match_ts = true;
+        bool match_pch = pch && !pch->pairs_matched;
         double sort = 0;
         for (;;) {
             try {
-                program.parse(batch, ts, headers, n, functions, native, expanded);
+                program.parse(batch, ts, headers, n, functions, native, expanded, match_ts, match_pch);
                 break;
             } catch (const RetryParse& retry) {
                 // Discard all symbols, strings and static data appended
@@ -66,6 +68,8 @@ void gpu_run_backend_arch_d(const TokenStreamSoA& ts, TuDesc* tus, uint32_t n,
                 if (std::getenv("GPUCC_TRACE"))
                     std::fprintf(stderr, "[TRACE-D1] %s, replaying wave\n",
                                  retry.split ? "switch split failed" : "native stack limit");
+                match_ts = false;
+                match_pch = false;
                 expanded = false;
                 if (!retry.split) native = false;
                 sort += program.sort_ms;

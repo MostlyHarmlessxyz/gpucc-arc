@@ -154,7 +154,7 @@ $(OBJDIR)/sycl_abc.o: $(PARSERS)/gpu_func_codegen.cuh
 $(OBJDIR)/sycl_decl.o $(OBJDIR)/sycl_parse.o $(OBJDIR)/sycl_parse_stack.o $(OBJDIR)/sycl_abc.o: GPU_COMPILE += -I$(PARSERS) -Isrc
 CODEGEN := $(addprefix $(OBJDIR)/,$(addsuffix $(IMAGE).o,frontend sycl_decl sycl_parse sycl_parse_stack sycl_lower))
 
-$(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend$(IMAGE).o $(OBJDIR)/sycl_decl$(IMAGE).o $(XE_DECL)
+$(OBJDIR)/test_decl: $(OBJDIR)/test_decl.o $(OBJDIR)/frontend$(IMAGE).o $(OBJDIR)/sycl_decl$(IMAGE).o $(OBJDIR)/sycl_parse$(IMAGE).o $(OBJDIR)/sycl_parse_stack$(IMAGE).o $(XE_DECL) $(XE_PARSE)
 	$(GPU_CXX) $(GPU_LINK) $^ $(XE_LIBS) -o $@
 
 test-decl: $(OBJDIR)/test_decl

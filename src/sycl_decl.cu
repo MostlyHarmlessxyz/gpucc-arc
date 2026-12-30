@@ -1,4 +1,4 @@
-#include "sycl_d.hpp"
+#include "sycl_program.hpp"
 #include "gpu_decl_worker.hpp"
 #include "gpu_xe_dispatch.hpp"
 #include "gpu_pch_sycl.hpp"
@@ -284,6 +284,7 @@ void gpu_build_multi_pch(const GpuVfs& vfs, const std::vector<int32_t>& fids, ui
         gpu::KernelTimer timer;
         tables->declare(pch.pch_ts, tus, n, flags);
         gpu::tag_pch(tables->envs.data(), tables->raw.data(), tables->counts.data(), n, tables->job_cap);
+        gpu::d::match_pairs(pch.pch_ts);
         ms += timer.finish();
         pch.pch_max_jobs = tables->job_cap;
         pch.max_pch_syms = tables->sym_cap;
@@ -292,6 +293,7 @@ void gpu_build_multi_pch(const GpuVfs& vfs, const std::vector<int32_t>& fids, ui
         pch.d_pch_fcnt = tables->counts.data();
         pch.tables = tables;
         pch.num_pchs = n;
+        pch.pairs_matched = true;
     } catch (...) {
         gpu_release_multi_pch(pch);
         gpu_frontend_invalidate_pp_cache();

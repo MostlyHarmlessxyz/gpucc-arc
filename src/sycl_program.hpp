@@ -8,6 +8,7 @@ namespace gpu::d {
 
 struct ParseWork;
 void submit_stack(ParseWork work);
+void match_pairs(TokenStreamSoA stream);
 
 struct RetryParse {
     bool split = false;
@@ -22,7 +23,8 @@ struct Program {
     double sort_ms = 0;
 
     void parse(Batch& batch, const TokenStreamSoA& ts, const TokenStreamSoA& pch_ts,
-               uint32_t n, uint32_t functions, bool allow_native = false, bool expand_splits = false);
+               uint32_t n, uint32_t functions, bool allow_native = false, bool expand_splits = false,
+               bool match_ts = true, bool match_pch = true);
 };
 
 struct MachineCode {
