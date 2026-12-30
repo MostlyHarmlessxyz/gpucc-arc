@@ -665,7 +665,7 @@ void test_pch() {
                 (group ? "53u" : "37u") + "\n#define INDEX(i) ((i) + BASE)\n"
                 "typedef struct { unsigned char tag; unsigned index; } Pair;\n"
                 "static unsigned seed = BASE * 2u;\n"
-                "static inline int adjust(int x) { return x + BASE; }\n#endif\n");
+                "static inline int adjust(int x) { int step[2]; step[0] = 0; step[1] = 1; return (x + BASE) + step[0]; }\n#endif\n");
     }
     std::vector<std::string> paths;
     for (uint32_t t = 0; t < 32; ++t) {
@@ -675,6 +675,22 @@ void test_pch() {
                                 "int entry(void) { return adjust(local.index); }\n" + pair_prototype));
     }
     p.declare(paths, true);
+    check(p.pch.pairs_matched, "PCH delimiter pairs were not precomputed");
+    const auto pch_kinds = read_device(p.pch.pch_ts.d_kind, p.pch.pch_ts.total_tokens);
+    const auto pch_matches = read_device(p.pch.pch_ts.d_match, p.pch.pch_ts.total_tokens);
+    uint32_t pch_parens = 0, pch_brackets = 0;
+    for (uint32_t i = 0; i < p.pch.pch_ts.total_tokens; ++i) {
+        const uint8_t k = pch_kinds[i];
+        if (k != TK_LPAREN && k != TK_RPAREN && k != TK_LBRACK && k != TK_RBRACK) continue;
+        const uint32_t partner = pch_matches[i];
+        const uint8_t expected = k == TK_LPAREN ? TK_RPAREN : k == TK_RPAREN ? TK_LPAREN
+                               : k == TK_LBRACK ? TK_RBRACK : TK_LBRACK;
+        check(partner < p.pch.pch_ts.total_tokens && pch_matches[partner] == i && pch_kinds[partner] == expected,
+              "bad precomputed PCH delimiter pair at token " + std::to_string(i));
+        if (k == TK_LPAREN) ++pch_parens;
+        if (k == TK_LBRACK) ++pch_brackets;
+    }
+    check(pch_parens > 0 && pch_brackets > 0, "expected precomputed PCH parens and brackets");
     auto count = p.batch.select(p.ts, p.tus.data(), paths.size(), &p.pch);
     check(count == paths.size() * 2, "missing live PCH functions");
     auto jobs = read_device(p.batch.jobs.data(), count);
@@ -693,6 +709,8 @@ void test_pch() {
         symbols.job(jobs[2 * t], t, "adjust", true);
         symbols.job(jobs[2 * t + 1], t, "entry");
     }
+    gpu_release_multi_pch(p.pch);
+    check(!p.pch.pairs_matched, "gpu_release_multi_pch did not reset pairs_matched");
 }
 
 } // namespace

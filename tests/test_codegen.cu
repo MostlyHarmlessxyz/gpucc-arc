@@ -66,6 +66,190 @@ void check_tiles(gpu::d::Batch& batch, gpu::d::Program& program, gpu::d::Machine
         throw std::runtime_error("tile branches or relocation offsets differ from serial encoding");
 }
 
+void check_pch_precomputed_pairs() {
+    struct Scope {
+        std::string root;
+        GpuVfs vfs{};
+        GpuPchContext pch{};
+        TokenStreamSoA ts{};
+        ~Scope() {
+            gpu_frontend_release_cache();
+            if (pch.num_pchs) gpu_release_multi_pch(pch);
+            gpu_release_stream(ts);
+            HostVfsBuilder::free_gpu(vfs);
+            if (!root.empty()) {
+                std::error_code ec;
+                fs::remove_all(root, ec);
+            }
+        }
+    } scope;
+
+    char dir[] = "/tmp/gpucc-codegen-pch-XXXXXX";
+    if (!mkdtemp(dir)) throw std::runtime_error("creating PCH test directory");
+    scope.root = dir;
+    auto write = [&](const std::string& name, const std::string& contents) {
+        const std::string path = scope.root + "/" + name;
+        std::ofstream out(path);
+        out << contents;
+        out.close();
+        if (!out) throw std::runtime_error("writing " + name);
+        return path;
+    };
+
+    write("common.h",
+          "#ifndef COMMON_H\n#define COMMON_H\n/*" + std::string(102400, 'x') + "*/\n"
+          "static inline int unused_pch(int x) { int a[2]; a[0] = x; a[1] = 3; return (a[0] + a[1]); }\n"
+          "static inline int live_pch(int x) { int a[2]; a[0] = x; a[1] = 7; return (a[0] + a[1]); }\n"
+          "#endif\n");
+    std::vector<std::string> paths;
+    for (uint32_t t = 0; t < 16; ++t) {
+        paths.push_back(write("tu" + std::to_string(t) + ".c",
+                              "#include \"common.h\"\n"
+                              "static inline int unused_tu(int x) { int b[2]; b[0] = x; b[1] = 1; return (b[0]); }\n"
+                              "int entry(int x) { return live_pch(x) + " + std::to_string(t) + "; }\n"));
+    }
+
+    HostVfsBuilder builder;
+    MultiPchPlan plan;
+    auto files = builder.build_and_upload(paths, {}, scope.root, {}, scope.vfs, {}, true, CF_NONE,
+                                          false, &plan, 1);
+    if (files.size() != paths.size() || plan.synth_fids.size() != 1 || plan.tu_pch_id.size() != paths.size())
+        throw std::runtime_error("unexpected PCH plan");
+
+    double pch_ms = 0;
+    gpu_build_multi_pch(scope.vfs, plan.synth_fids, CF_NONE, scope.pch, pch_ms);
+    if (!scope.pch.pairs_matched || !scope.pch.pch_ts.total_tokens)
+        throw std::runtime_error("gpu_build_multi_pch did not mark pairs_matched");
+
+    const uint32_t pch_tokens = scope.pch.pch_ts.total_tokens;
+    std::vector<uint8_t> pch_kinds(pch_tokens);
+    std::vector<uint32_t> pch_match(pch_tokens);
+    gpu::memcpy(pch_kinds.data(), scope.pch.pch_ts.d_kind, pch_tokens);
+    gpu::memcpy(pch_match.data(), scope.pch.pch_ts.d_match, gpu::checked_bytes<uint32_t>(pch_tokens));
+    uint32_t paren_count = 0, brack_count = 0;
+    for (uint32_t i = 0; i < pch_tokens; ++i) {
+        const uint8_t k = pch_kinds[i];
+        if (k != TK_LPAREN && k != TK_RPAREN && k != TK_LBRACK && k != TK_RBRACK) continue;
+        const uint32_t partner = pch_match[i];
+        const uint8_t expected = k == TK_LPAREN ? TK_RPAREN : k == TK_RPAREN ? TK_LPAREN
+                               : k == TK_LBRACK ? TK_RBRACK : TK_LBRACK;
+        if (partner >= pch_tokens || pch_match[partner] != i || pch_kinds[partner] != expected)
+            throw std::runtime_error("invalid precomputed PCH delimiter pair");
+        if (k == TK_LPAREN) ++paren_count;
+        if (k == TK_LBRACK) ++brack_count;
+    }
+    if (!paren_count || !brack_count)
+        throw std::runtime_error("missing parens or brackets in PCH stream");
+
+    const uint32_t n = 1;
+    TuDesc desc{};
+    desc.tu_id = 0;
+    desc.vfs_file_id = files[0];
+    gpu::DeviceBuffer<TuDesc> tus;
+    gpu::memcpy(tus.ensure(n), &desc, sizeof(desc));
+    gpu::DeviceBuffer<int8_t> ids;
+    gpu::memcpy(ids.ensure(n), plan.tu_pch_id.data(), n);
+
+    CompileProfile prof{};
+    gpu_run_frontend(scope.vfs, tus.data(), n, scope.ts, prof, ids.data());
+    gpu::d::Batch batch;
+    batch.declare(scope.ts, tus.data(), n, CF_NONE, &scope.pch, ids.data());
+    const uint32_t count = batch.select(scope.ts, tus.data(), n, &scope.pch);
+    if (count != 2) throw std::runtime_error("unexpected PCH+TU job count");
+
+    std::vector<FuncJob> jobs(count);
+    gpu::memcpy(jobs.data(), batch.jobs.data(), gpu::checked_bytes<FuncJob>(count));
+    const FuncJob* pch_job = nullptr;
+    const FuncJob* tu_job = nullptr;
+    for (const auto& j : jobs) {
+        if (j.func_flags & 256u) pch_job = &j;
+        else tu_job = &j;
+    }
+    if (!pch_job || !tu_job) throw std::runtime_error("expected one PCH job and one TU job");
+
+    uint32_t pch_sentinel_pos = UINT32_MAX;
+    for (uint32_t i = 0; i < pch_tokens; ++i) {
+        if (pch_kinds[i] == TK_LPAREN && (i < pch_job->body_start || i > pch_job->body_end)) {
+            pch_sentinel_pos = i;
+            break;
+        }
+    }
+    if (pch_sentinel_pos == UINT32_MAX) throw std::runtime_error("missing unused PCH paren");
+    constexpr uint32_t sentinel = 0xdeadbeefu;
+    gpu::memcpy(scope.pch.pch_ts.d_match + pch_sentinel_pos, &sentinel, sizeof(sentinel));
+
+    // Wave 1: match_ts=true, match_pch=false (reusing precomputed PCH pairs).
+    gpu::d::Program program;
+    program.parse(batch, scope.ts, scope.pch.pch_ts, n, count, false, false, true, false);
+    uint32_t observed = 0;
+    gpu::memcpy(&observed, scope.pch.pch_ts.d_match + pch_sentinel_pos, sizeof(observed));
+    if (observed != sentinel)
+        throw std::runtime_error("Program::parse wrote to pch_ts.d_match when match_pch=false");
+
+    std::vector<uint8_t> tu_kinds(scope.ts.total_tokens);
+    gpu::memcpy(tu_kinds.data(), scope.ts.d_kind, scope.ts.total_tokens);
+    uint32_t tu_sentinel_pos = UINT32_MAX;
+    for (uint32_t i = 0; i < scope.ts.total_tokens; ++i) {
+        if (tu_kinds[i] == TK_LPAREN && (i < tu_job->body_start || i > tu_job->body_end)) {
+            tu_sentinel_pos = i;
+            break;
+        }
+    }
+    if (tu_sentinel_pos == UINT32_MAX) throw std::runtime_error("missing unused TU paren");
+    gpu::memcpy(scope.ts.d_match + tu_sentinel_pos, &sentinel, sizeof(sentinel));
+
+    // Simulated RetryParse replay: match_ts=false, match_pch=false.
+    batch.declare(scope.ts, tus.data(), n, CF_NONE, &scope.pch, ids.data());
+    const uint32_t replay_count = batch.select(scope.ts, tus.data(), n, &scope.pch);
+    if (replay_count != count) throw std::runtime_error("replay job count mismatch");
+    program.parse(batch, scope.ts, scope.pch.pch_ts, n, replay_count, false, false, false, false);
+    gpu::memcpy(&observed, scope.pch.pch_ts.d_match + pch_sentinel_pos, sizeof(observed));
+    if (observed != sentinel)
+        throw std::runtime_error("Program::parse replay wrote to pch_ts.d_match");
+    gpu::memcpy(&observed, scope.ts.d_match + tu_sentinel_pos, sizeof(observed));
+    if (observed != sentinel)
+        throw std::runtime_error("Program::parse replay wrote to ts.d_match");
+
+    gpu::d::MachineCode code;
+    code.lower(batch, program, n, replay_count, prof);
+    gpu::memcpy(jobs.data(), batch.jobs.data(), gpu::checked_bytes<FuncJob>(replay_count));
+    const FuncJob* lowered_pch = nullptr;
+    for (const auto& j : jobs)
+        if (j.func_flags & 256u) lowered_pch = &j;
+    if (!lowered_pch || lowered_pch->error_code || !lowered_pch->code_len || lowered_pch->reloc_count)
+        throw std::runtime_error("invalid lowered PCH function");
+    std::vector<uint8_t> text(lowered_pch->code_len);
+    gpu::memcpy(text.data(), code.text.data() + lowered_pch->code_off, lowered_pch->code_len);
+    for (int arg : {-5, 0, 35}) {
+        if (execute(text, arg) != arg + 7)
+            throw std::runtime_error("lowered PCH function returned wrong result");
+    }
+
+    // Verify Plan still rejects a corrupted live d_match entry with bad_delimiter.
+    uint32_t live_paren = UINT32_MAX;
+    for (uint32_t i = pch_job->body_start; i <= pch_job->body_end; ++i) {
+        if (pch_kinds[i] == TK_LPAREN) {
+            live_paren = i;
+            break;
+        }
+    }
+    if (live_paren == UINT32_MAX) throw std::runtime_error("missing live PCH paren");
+    const uint32_t corrupt = UINT32_MAX;
+    gpu::memcpy(scope.pch.pch_ts.d_match + live_paren, &corrupt, sizeof(corrupt));
+    bool rejected = false;
+    try {
+        program.parse(batch, scope.ts, scope.pch.pch_ts, n, replay_count, false, false, false, false);
+    } catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()).find("unmatched delimiter") != std::string::npos;
+    }
+    if (!rejected)
+        throw std::runtime_error("Plan failed to reject corrupt d_match with bad_delimiter");
+
+    gpu_release_multi_pch(scope.pch);
+    if (scope.pch.pairs_matched)
+        throw std::runtime_error("gpu_release_multi_pch did not reset pairs_matched");
+}
+
 } // namespace
 
 int main() try {
@@ -126,6 +310,7 @@ int main() try {
     gpu_release_stream(ts);
     gpu_frontend_release_cache();
     HostVfsBuilder::free_gpu(vfs);
+    check_pch_precomputed_pairs();
     puts("Native A750 IR, branches and switch code generation passed");
     return 0;
 } catch (const std::exception& e) {
