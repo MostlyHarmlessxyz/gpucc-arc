@@ -368,8 +368,145 @@ static void test_pch_sig_determinism_and_invalidation() {
     check(after_dir_sig != after_hdr_sig, "inc_dirs mtime change did not change PCH signature");
 }
 
+static uint64_t reference_tail_weight(const char* ptr, size_t len) {
+    uint64_t w = (uint64_t)len;
+    if (ptr && len > 0) {
+        auto has = [&](const char* needle, size_t nlen) -> bool {
+            return ::memmem(ptr, len, needle, nlen) != nullptr;
+        };
+        if (has("STATIC_CALL", 11) || has("PCI_FIXUP", 9) || has("console_initcall", 16) ||
+            has("SYSCALL_DEFINE", 14) || has("asm(\"", 5) || has("asm (\"", 6) ||
+            has("__asm__(\"", 9) || has("__asm__ (\"", 10) || has("__asm(\"", 7)) {
+            w += 100000000ULL;
+        } else if (has("asm", 3) || has("BUG", 3) || has("WARN", 4) ||
+                   has("static_branch", 13) || has("static_key", 10) || has("cpu_has", 7) ||
+                   has("ALTERNATIVE", 11) || has("set_bit", 7) || has("clear_bit", 9) ||
+                   has("change_bit", 10) || has("test_and_", 9) || has("cmpxchg", 7) ||
+                   has("xchg", 4) || has("atomic_", 7) || has("spin_", 5) ||
+                   has("local_irq", 9) || has("get_user", 8) || has("put_user", 8) ||
+                   has("copy_from_user", 14) || has("copy_to_user", 12) ||
+                   has("per_cpu", 7) || has("this_cpu", 8) ||
+                   has("rdmsr", 5) || has("wrmsr", 5) || has("cpuid", 5) || has("rdtsc", 5) ||
+                   has("barrier(", 8) || has("smp_mb", 6) || has("inb(", 4) || has("outb(", 5) ||
+                   has("inw(", 4) || has("outw(", 5) || has("inl(", 4) || has("outl(", 5)) {
+            w += 10000000ULL;
+        }
+    }
+    return w;
+}
+
+static void test_tail_weights() {
+    static const char* kTier1[] = {
+        "STATIC_CALL", "PCI_FIXUP", "console_initcall", "SYSCALL_DEFINE",
+        "asm(\"", "asm (\"", "__asm__(\"", "__asm__ (\"", "__asm(\""
+    };
+    static const char* kTier2[] = {
+        "asm", "BUG", "WARN", "static_branch", "static_key", "cpu_has",
+        "ALTERNATIVE", "set_bit", "clear_bit", "change_bit", "test_and_",
+        "cmpxchg", "xchg", "atomic_", "spin_", "local_irq", "get_user",
+        "put_user", "copy_from_user", "copy_to_user", "per_cpu", "this_cpu",
+        "rdmsr", "wrmsr", "cpuid", "rdtsc", "barrier(", "smp_mb",
+        "inb(", "outb(", "inw(", "outw(", "inl(", "outl("
+    };
+
+    HostVfsBuilder b;
+    std::vector<int32_t> fids;
+    std::vector<uint64_t> expected;
+
+    auto add_case = [&](std::string content, bool use_virt_only = false) {
+        HostVfsBuilder::FilePayload pl;
+        pl.len = content.size();
+        if (use_virt_only) {
+            pl.virt_bytes = std::move(content);
+            pl.ptr = nullptr;
+        } else {
+            if (!content.empty()) {
+                pl.owned_bytes.alloc_uninit(content.size());
+                memcpy(pl.owned_bytes.data(), content.data(), content.size());
+            }
+            pl.ptr = pl.owned_bytes.data();
+        }
+        int32_t fid = (int32_t)b.payloads.size();
+        b.payloads.push_back(std::move(pl));
+        const auto& stored = b.payloads.back();
+        const char* p = stored.ptr ? stored.ptr : stored.virt_bytes.data();
+        fids.push_back(fid);
+        expected.push_back(reference_tail_weight(p, stored.len));
+    };
+
+    // All 9 Tier-1 patterns: exact buffer, start of buffer, end of buffer, truncated near-match at end.
+    for (const char* pat : kTier1) {
+        std::string s(pat);
+        add_case(s);
+        add_case(s + " int x = 1;\n");
+        add_case(std::string("int x = 1;\n") + s);
+        add_case(std::string("int x = 1;\n") + s.substr(0, s.size() - 1));
+    }
+
+    // All 34 Tier-2 patterns: exact buffer, start of buffer, end of buffer, truncated near-match at end.
+    for (const char* pat : kTier2) {
+        std::string s(pat);
+        add_case(s);
+        add_case(s + " int y = 2;\n");
+        add_case(std::string("int y = 2;\n") + s);
+        add_case(std::string("int y = 2;\n") + s.substr(0, s.size() - 1));
+    }
+
+    // Pure-C files and false-positive 2-byte prefixes (as, co, in, ou, st, cp, rd, __).
+    add_case("int add(int a, int b) { return a + b; }\n");
+    add_case("static const int count = 42; int index = 0; int out = count + index;\n");
+    add_case("void __foo(void) { int rdx = 0; int cpy = 1; }\n");
+
+    // Overlapping prefixes and Tier-2-before-Tier-1 / Tier-1-before-Tier-2 ordering.
+    add_case("asm volatile (\"nop\"); /* later */ asm(\"ret\");");
+    add_case("asm(\"ret\"); /* later */ asm volatile (\"nop\");");
+    add_case("copy_from_user(a, b, n); console_initcall(fn);");
+    add_case("console_initcall(fn); copy_from_user(a, b, n);");
+    add_case("copy_to_user(a, b, n); copy_from_user(a, b, n);");
+    add_case("BUG(); WARN(); __asm__ (\"nop\");");
+    add_case("__asm(\"nop\");");
+    add_case("inb(0x80); inw(0x80); inl(0x80); outb(0, 0x80); outw(0, 0x80); outl(0, 0x80);");
+
+    // Short buffers (len < 3) and exact 3-byte buffers.
+    add_case("");
+    add_case("a");
+    add_case("as");
+    add_case("BU");
+    add_case("abc");
+
+    // Embedded NUL byte before pattern and virt_bytes fallback (ptr == nullptr).
+    add_case(std::string("int a;\0STATIC_CALL", 18));
+    add_case(std::string("int a;\0cpuid", 12), /*use_virt_only=*/true);
+
+    // Invalid fid entries (negative and out-of-range) must yield 0.
+    fids.push_back(-1);
+    expected.push_back(0);
+    fids.push_back((int32_t)b.payloads.size());
+    expected.push_back(0);
+    fids.push_back(999999);
+    expected.push_back(0);
+
+    // Exercise parallel_for (>= 32 items) and verify exact equivalence with the 43-pass memmem oracle.
+    std::vector<uint64_t> actual;
+    b.compute_tu_tail_weights(fids, actual);
+    check(actual.size() == expected.size(), "tail weight output size mismatch");
+    for (size_t i = 0; i < actual.size(); ++i) {
+        check(actual[i] == expected[i], "tail weight mismatch vs 43-pass memmem oracle");
+    }
+
+    // Also exercise serial path (< 32 items).
+    std::vector<int32_t> small_fids(fids.begin(), fids.begin() + 10);
+    std::vector<uint64_t> small_actual;
+    b.compute_tu_tail_weights(small_fids, small_actual);
+    check(small_actual.size() == small_fids.size(), "small tail weight output size mismatch");
+    for (size_t i = 0; i < small_actual.size(); ++i) {
+        check(small_actual[i] == expected[i], "small tail weight mismatch vs 43-pass memmem oracle");
+    }
+}
+
 int main() {
     try {
+        test_tail_weights();
         check(setenv("GPUCC_VRAM_BUDGET_MB", "1", 1) == 0, "cannot set test budget");
         Project p;
         HostVfsBuilder b;
