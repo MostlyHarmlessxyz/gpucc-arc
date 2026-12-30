@@ -2172,20 +2172,10 @@ struct HostVfsBuilder {
         out_pch_sig_hi = 0;
 
         const size_t nf = files.size();
-        out_files.reserve(nf);
-        for (size_t i = 0; i < nf; i++) {
-            const auto& pl = payloads[i];
-            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file (e.g. /__gpucc_pch_0.c)
-            if (!pl.cached) return false;         // only snapshot when backed by DaemonCachedFile stats
-            VfsTrackedFile tf;
-            tf.path.assign(paths_buf.data() + files[i].path_off, files[i].path_len);
-            tf.st_dev     = pl.cached->st_dev;
-            tf.st_ino     = pl.cached->st_ino;
-            tf.st_size    = pl.cached->st_size;
-            tf.mtime_sec  = pl.cached->mtime_sec;
-            tf.mtime_nsec = pl.cached->mtime_nsec;
-            out_files.push_back(std::move(tf));
-        }
+        auto path_of = [&](size_t fid) {
+            const auto& f = files[fid];
+            return std::string_view(paths_buf.data() + f.path_off, f.path_len);
+        };
 
         // Collect unique tracked directories into a flat vector, reusing already-cached
         // dir_stat_shards entries directly without redundant mutex locks.
@@ -2208,7 +2198,7 @@ struct HostVfsBuilder {
         }
 
         auto add_dir = [&](std::string_view d) -> size_t {
-            auto [it, inserted] = dir_index.emplace(d, out_dirs.size());
+            auto [it, inserted] = dir_index.try_emplace(d, out_dirs.size());
             if (inserted) {
                 size_t idx = out_dirs.size();
                 out_dirs.push_back({std::string(d), false, 0, 0});
@@ -2218,20 +2208,30 @@ struct HostVfsBuilder {
             return it->second;
         };
 
-        auto dirname_view = [](std::string_view p) -> std::string_view {
-            auto pos = p.find_last_of('/');
-            if (pos == std::string_view::npos) return ".";
-            if (pos == 0) return "/";
-            return p.substr(0, pos);
-        };
-
         std::vector<size_t> inc_dir_indices;
         inc_dir_indices.reserve(inc_dirs.size());
         for (const auto& d : inc_dirs) {
             inc_dir_indices.push_back(add_dir(d));
         }
-        for (const auto& tf : out_files) {
-            add_dir(dirname_view(tf.path));
+        out_files.reserve(nf);
+        std::string_view last_dir;
+        for (size_t i = 0; i < nf; i++) {
+            const auto& pl = payloads[i];
+            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file
+            if (!pl.cached) return false;
+            // commit_raw_file already stored the parent in the stable path buffer.
+            const std::string_view dir(paths_buf.data() + files[i].dir_off, files[i].dir_len);
+            if (dir != last_dir) {
+                add_dir(dir);
+                last_dir = dir;
+            }
+            auto& tf = out_files.emplace_back();
+            tf.path.assign(path_of(i));
+            tf.st_dev     = pl.cached->st_dev;
+            tf.st_ino     = pl.cached->st_ino;
+            tf.st_size    = pl.cached->st_size;
+            tf.mtime_sec  = pl.cached->mtime_sec;
+            tf.mtime_nsec = pl.cached->mtime_nsec;
         }
 
         // Resolve all uncached directory ::stat calls in parallel.
@@ -2300,17 +2300,6 @@ struct HostVfsBuilder {
         const uint32_t K = (uint32_t)plan.anchor_fids.size();
         sig.mix_u64(K);
         if (K > 0) {
-            // Precompute deterministic lexicographical path-order rank once across all nf files.
-            std::vector<uint32_t> order(nf);
-            for (size_t i = 0; i < nf; i++) order[i] = (uint32_t)i;
-            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-                std::string_view sa(paths_buf.data() + files[a].path_off, files[a].path_len);
-                std::string_view sb(paths_buf.data() + files[b].path_off, files[b].path_len);
-                return sa < sb;
-            });
-            std::vector<uint32_t> path_rank(nf);
-            for (size_t r = 0; r < nf; r++) path_rank[order[r]] = (uint32_t)r;
-
             struct PchSubHash {
                 uint64_t lo = 0;
                 uint64_t hi = 0;
@@ -2318,7 +2307,9 @@ struct HostVfsBuilder {
             std::vector<PchSubHash> sub_hashes(K);
             std::atomic<uint32_t> next_k{0};
 
-            global_vfs_pool().run_workers(K, [&](size_t) {
+            // Keep the common single- and dual-PCH plans on the caller thread.
+            // Each worker consumes as many remaining closures as it can.
+            global_vfs_pool().run_workers(K <= 2 ? 1 : K, [&](size_t) {
                 std::vector<uint32_t> vis(nf, 0);
                 std::vector<int32_t> stk;
                 std::vector<int32_t> closure;
@@ -2339,14 +2330,14 @@ struct HostVfsBuilder {
                         for (int32_t af : plan.anchor_groups[k]) {
                             stk.push_back(af);
                             if (af >= 0 && (size_t)af < nf) {
-                                kh.mix_str(std::string_view(paths_buf.data() + files[af].path_off, files[af].path_len));
+                                kh.mix_str(path_of(af));
                             }
                         }
                     } else {
                         int32_t af = plan.anchor_fids[k];
                         stk.push_back(af);
                         if (af >= 0 && (size_t)af < nf) {
-                            kh.mix_str(std::string_view(paths_buf.data() + files[af].path_off, files[af].path_len));
+                            kh.mix_str(path_of(af));
                         }
                     }
                     while (!stk.empty()) {
@@ -2358,13 +2349,14 @@ struct HostVfsBuilder {
                             if (v >= 0 && (size_t)v < nf && vis[v] != gen) stk.push_back(v);
                         }
                     }
-                    // Sort closure by precomputed path rank for 100% determinism across different .c file subsets!
+                    // Only headers in this closure affect its signature. Sorting the
+                    // entire VFS also charges small PCHs for every unrelated TU.
                     std::sort(closure.begin(), closure.end(), [&](int32_t a, int32_t b) {
-                        return path_rank[a] < path_rank[b];
+                        return path_of(a) < path_of(b);
                     });
                     kh.mix_u64((uint64_t)closure.size());
                     for (int32_t fid : closure) {
-                        kh.mix_str(std::string_view(paths_buf.data() + files[fid].path_off, files[fid].path_len));
+                        kh.mix_str(path_of(fid));
                         if (payloads[fid].cached) {
                             const auto& cf = *payloads[fid].cached;
                             kh.mix_u64((uint64_t)cf.st_dev);
