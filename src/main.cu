@@ -881,7 +881,10 @@ int CompileRequest::run(const CliOpts& opt, bool private_outdir) {
             enable_pch ? &pch_plan : nullptr, max_pchs,
             daemon ? &daemon->vfs_cache : nullptr);
         if (all_tu_fids.empty() && !opt.inputs.empty()) return 1;
-        if (all_tu_fids.size() > opt.batch_size) {
+        const bool need_tail_weights =
+            all_tu_fids.size() > opt.batch_size &&
+            (daemon != nullptr || (opt.emit_archive.empty() && !getenv("GPUCC_NO_TAIL_SCHED")));
+        if (need_tail_weights) {
             vfs_b.compute_tu_tail_weights(all_tu_fids, tu_tail_weights);
         }
 

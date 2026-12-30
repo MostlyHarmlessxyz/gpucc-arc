@@ -2007,42 +2007,153 @@ struct HostVfsBuilder {
 #endif
     }
 
-    // Fast parallel CPU-tail weight estimation for multi-wave Tail-Wave Scheduling (<1ms over 1,648 TUs!)
+    struct TailWeightPattern {
+        const char* text;
+        uint8_t len;
+        uint8_t tier; // 1 = +100000000ULL, 2 = +10000000ULL
+    };
+
+    struct TailWeightBucket {
+        uint8_t start = 0;
+        uint8_t count = 0;
+        uint8_t tier1_count = 0;
+    };
+
+    struct TailWeightScanner {
+        static constexpr size_t NUM_PATTERNS = 43;
+        uint8_t lookup[65536];
+        TailWeightBucket buckets[NUM_PATTERNS + 1]; // index 0 = empty sentinel
+        TailWeightPattern entries[NUM_PATTERNS];
+
+        static uint16_t prefix_key(const char* p) {
+            uint16_t k;
+            memcpy(&k, p, sizeof(k));
+            return k;
+        }
+
+        TailWeightScanner() : lookup{}, buckets{}, entries{} {
+            static constexpr TailWeightPattern kPatterns[NUM_PATTERNS] = {
+                // Tier-1 patterns (9)
+                {"STATIC_CALL",      11, 1},
+                {"PCI_FIXUP",         9, 1},
+                {"console_initcall", 16, 1},
+                {"SYSCALL_DEFINE",   14, 1},
+                {"asm(\"",            5, 1},
+                {"asm (\"",           6, 1},
+                {"__asm__(\"",        9, 1},
+                {"__asm__ (\"",      10, 1},
+                {"__asm(\"",          7, 1},
+                // Tier-2 patterns (34)
+                {"asm",               3, 2},
+                {"BUG",               3, 2},
+                {"WARN",              4, 2},
+                {"static_branch",    13, 2},
+                {"static_key",       10, 2},
+                {"cpu_has",           7, 2},
+                {"ALTERNATIVE",      11, 2},
+                {"set_bit",           7, 2},
+                {"clear_bit",         9, 2},
+                {"change_bit",       10, 2},
+                {"test_and_",         9, 2},
+                {"cmpxchg",           7, 2},
+                {"xchg",              4, 2},
+                {"atomic_",           7, 2},
+                {"spin_",             5, 2},
+                {"local_irq",         9, 2},
+                {"get_user",          8, 2},
+                {"put_user",          8, 2},
+                {"copy_from_user",   14, 2},
+                {"copy_to_user",     12, 2},
+                {"per_cpu",           7, 2},
+                {"this_cpu",          8, 2},
+                {"rdmsr",             5, 2},
+                {"wrmsr",             5, 2},
+                {"cpuid",             5, 2},
+                {"rdtsc",             5, 2},
+                {"barrier(",          8, 2},
+                {"smp_mb",            6, 2},
+                {"inb(",              4, 2},
+                {"outb(",             5, 2},
+                {"inw(",              4, 2},
+                {"outw(",             5, 2},
+                {"inl(",              4, 2},
+                {"outl(",             5, 2},
+            };
+
+            uint8_t num_buckets = 0;
+            uint16_t bucket_keys[NUM_PATTERNS + 1] = {};
+            for (const auto& pat : kPatterns) {
+                uint16_t key = prefix_key(pat.text);
+                if (lookup[key] == 0) {
+                    ++num_buckets;
+                    lookup[key] = num_buckets;
+                    bucket_keys[num_buckets] = key;
+                }
+            }
+
+            // Pack entries grouped by bucket, with Tier-1 patterns before Tier-2 patterns.
+            uint8_t out_idx = 0;
+            for (uint8_t b = 1; b <= num_buckets; ++b) {
+                buckets[b].start = out_idx;
+                uint16_t key = bucket_keys[b];
+                uint8_t t1 = 0;
+                for (uint8_t tier = 1; tier <= 2; ++tier) {
+                    for (const auto& pat : kPatterns) {
+                        if (pat.tier == tier && prefix_key(pat.text) == key) {
+                            entries[out_idx++] = pat;
+                            if (tier == 1) ++t1;
+                        }
+                    }
+                }
+                buckets[b].count = (uint8_t)(out_idx - buckets[b].start);
+                buckets[b].tier1_count = t1;
+            }
+        }
+
+        uint64_t scan_bonus(const char* ptr, size_t len) const {
+            if (!ptr || len < 3) return 0;
+            bool has_tier2 = false;
+            const size_t limit = len - 2;
+            for (size_t pos = 0; pos < limit; ++pos) {
+                uint8_t bidx = lookup[prefix_key(ptr + pos)];
+                if (bidx == 0) continue;
+                const TailWeightBucket& b = buckets[bidx];
+                const uint8_t end_k = has_tier2 ? b.tier1_count : b.count;
+                if (end_k == 0) continue;
+                const char third = ptr[pos + 2];
+                for (uint8_t k = 0; k < end_k; ++k) {
+                    const TailWeightPattern& pat = entries[b.start + k];
+                    if (third == pat.text[2] && pos + pat.len <= len &&
+                        (pat.len == 3 || memcmp(ptr + pos + 3, pat.text + 3, pat.len - 3) == 0)) {
+                        if (k < b.tier1_count) return 100000000ULL;
+                        has_tier2 = true;
+                        break;
+                    }
+                }
+            }
+            return has_tier2 ? 10000000ULL : 0;
+        }
+    };
+
+    static const TailWeightScanner& tail_weight_scanner() {
+        static const TailWeightScanner scanner;
+        return scanner;
+    }
+
+    // Parallel single-pass 2-byte indexed CPU-tail weight estimation for multi-wave Tail-Wave Scheduling.
     // Heaviest / top-level-asm / inline-asm TUs get high weight (scheduled into Waves 0..W-2, hidden behind GPU),
     // while smallest pure-GPU TUs get lowest weight (scheduled into the final wave for minimal unhidden tail!).
     void compute_tu_tail_weights(const std::vector<int32_t>& tu_fids, std::vector<uint64_t>& out_w) const {
         const size_t n = tu_fids.size();
         out_w.assign(n, 0);
+        const TailWeightScanner& scanner = tail_weight_scanner();
         global_vfs_pool().parallel_for(n, [&](size_t i) {
             int32_t fid = tu_fids[i];
             if (fid < 0 || (size_t)fid >= payloads.size()) return;
             const auto& pl = payloads[(size_t)fid];
             const char* ptr = pl.ptr ? pl.ptr : pl.virt_bytes.data();
             size_t len = pl.len;
-            uint64_t w = (uint64_t)len;
-            if (ptr && len > 0) {
-                auto has = [&](const char* needle, size_t nlen) -> bool {
-                    return ::memmem(ptr, len, needle, nlen) != nullptr;
-                };
-                if (has("STATIC_CALL", 11) || has("PCI_FIXUP", 9) || has("console_initcall", 16) ||
-                    has("SYSCALL_DEFINE", 14) || has("asm(\"", 5) || has("asm (\"", 6) ||
-                    has("__asm__(\"", 9) || has("__asm__ (\"", 10) || has("__asm(\"", 7)) {
-                    w += 100000000ULL;
-                } else if (has("asm", 3) || has("BUG", 3) || has("WARN", 4) ||
-                           has("static_branch", 13) || has("static_key", 10) || has("cpu_has", 7) ||
-                           has("ALTERNATIVE", 11) || has("set_bit", 7) || has("clear_bit", 9) ||
-                           has("change_bit", 10) || has("test_and_", 9) || has("cmpxchg", 7) ||
-                           has("xchg", 4) || has("atomic_", 7) || has("spin_", 5) ||
-                           has("local_irq", 9) || has("get_user", 8) || has("put_user", 8) ||
-                           has("copy_from_user", 14) || has("copy_to_user", 12) ||
-                           has("per_cpu", 7) || has("this_cpu", 8) ||
-                           has("rdmsr", 5) || has("wrmsr", 5) || has("cpuid", 5) || has("rdtsc", 5) ||
-                           has("barrier(", 8) || has("smp_mb", 6) || has("inb(", 4) || has("outb(", 5) ||
-                           has("inw(", 4) || has("outw(", 5) || has("inl(", 4) || has("outl(", 5)) {
-                    w += 10000000ULL;
-                }
-            }
-            out_w[i] = w;
+            out_w[i] = (uint64_t)len + scanner.scan_bonus(ptr, len);
         }, 32);
     }
 
